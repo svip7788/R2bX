@@ -1,0 +1,1182 @@
+use std::io;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result};
+use md5::{Digest as Md5Digest, Md5};
+use rustc_hash::FxHashMap;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, BufWriter};
+use tokio::net::TcpStream;
+use tokio::sync::{mpsc, Notify};
+use tokio::task::JoinHandle;
+use tokio_rustls::TlsAcceptor;
+use tracing::{debug, warn};
+
+use r2bx_common::addr::{
+    normalize_ip, parse_socksaddr, parse_uot_addr, write_uot_addr, Destination, Host,
+};
+use r2bx_common::config::NodeOptions;
+use r2bx_common::limiter::{ConnGuard, LimitCheck, NodeLimiter};
+use r2bx_common::probe::{match_probe_response, PROBE_PORT};
+use r2bx_common::ratelimit::BucketHolder;
+use r2bx_common::sniffer::{sniff_tcp, sniff_udp};
+use r2bx_common::sshguard::SSH_PORT;
+use r2bx_common::types::AnyTlsConfig;
+use r2bx_common::user_table::{UserSlot, UserTable};
+
+use crate::cert::build_tls_server_config;
+use crate::copy::{pump_tcp_readable, DEFAULT_CONN_IDLE};
+use crate::outbound::{bind_tcp_listener, bind_udp, dial_tcp, resolve_dest, send_udp_to, DialConfig};
+use crate::proxy_proto::read_proxy_protocol;
+
+const CMD_WASTE: u8 = 0;
+const CMD_SYN: u8 = 1;
+const CMD_PSH: u8 = 2;
+const CMD_FIN: u8 = 3;
+const CMD_SETTINGS: u8 = 4;
+const CMD_ALERT: u8 = 5;
+const CMD_UPDATE_PADDING_SCHEME: u8 = 6;
+const CMD_SYNACK: u8 = 7;
+const CMD_HEART_REQUEST: u8 = 8;
+const CMD_HEART_RESPONSE: u8 = 9;
+const CMD_SERVER_SETTINGS: u8 = 10;
+
+const MAX_FRAME_PAYLOAD: usize = 0xffff;
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(4);
+const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(30);
+const SNIFF_TIMEOUT: Duration = Duration::from_millis(200);
+const PROBE_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_STREAMS_PER_SESSION: usize = 1024;
+const MAX_UOT_BUF: usize = 128 * 1024;
+
+struct OutFrame {
+    cmd: u8,
+    sid: u32,
+    data: Vec<u8>,
+}
+
+struct SharedCfg {
+    tag: String,
+    padding_scheme: String,
+    padding_md5: String,
+    fallback_dest: Option<String>,
+    enable_proxy_protocol: bool,
+    disable_sniffing: bool,
+    dial_cfg: DialConfig,
+    users: Arc<UserTable>,
+    limiter: Arc<NodeLimiter>,
+}
+
+pub async fn spawn_server(
+    tag: String,
+    listen_addr: SocketAddr,
+    cfg: AnyTlsConfig,
+    options: NodeOptions,
+    dial_cfg: DialConfig,
+    users: Arc<UserTable>,
+    limiter: Arc<NodeLimiter>,
+    shutdown: Arc<Notify>,
+) -> Result<JoinHandle<()>> {
+    let alpn = if cfg.has_fallback() {
+        vec![b"http/1.1".to_vec()]
+    } else {
+        Vec::new()
+    };
+
+    let tls_cfg = build_tls_server_config(&options.cert_config, alpn)
+        .with_context(|| format!("build AnyTLS TLS config for {tag}"))?;
+    let acceptor = TlsAcceptor::from(tls_cfg);
+
+    let listener = bind_tcp_listener(listen_addr)
+        .with_context(|| format!("bind AnyTLS TCP listener {listen_addr}"))?;
+
+    let padding_scheme = cfg.padding_scheme.join("\n");
+    let padding_md5 = if padding_scheme.is_empty() {
+        String::new()
+    } else {
+        hex::encode(Md5::digest(padding_scheme.as_bytes()))
+    };
+    let fallback_dest = if cfg.has_fallback() {
+        Some(format!("{}:{}", cfg.fallback_addr, cfg.fallback_port))
+    } else {
+        None
+    };
+
+    let shared = Arc::new(SharedCfg {
+        tag,
+        padding_scheme,
+        padding_md5,
+        fallback_dest,
+        enable_proxy_protocol: options.enable_proxy_protocol,
+        disable_sniffing: options.disable_sniffing,
+        dial_cfg,
+        users,
+        limiter,
+    });
+
+    let task = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = shutdown.notified() => break,
+                res = listener.accept() => {
+                    match res {
+                        Ok((mut tcp, mut peer)) => {
+                            let _ = tcp.set_nodelay(true);
+                            let acceptor = acceptor.clone();
+                            let shared = shared.clone();
+                            tokio::spawn(async move {
+                                if shared.enable_proxy_protocol {
+                                    match tokio::time::timeout(
+                                        HANDSHAKE_TIMEOUT,
+                                        read_proxy_protocol(&mut tcp, peer),
+                                    ).await {
+                                        Ok(Ok(real_peer)) => peer = real_peer,
+                                        _ => return,
+                                    }
+                                }
+                                let tls_stream = match tokio::time::timeout(
+                                    HANDSHAKE_TIMEOUT,
+                                    acceptor.accept(tcp),
+                                ).await {
+                                    Ok(Ok(s)) => s,
+                                    Ok(Err(e)) => {
+                                        debug!(tag = %shared.tag, %peer, "anytls tls accept failed: {e}");
+                                        return;
+                                    }
+                                    Err(_) => return,
+                                };
+                                if let Err(e) = handle_session(tls_stream, peer, shared).await {
+                                    debug!(%peer, "anytls session ended: {e}");
+                                }
+                            });
+                        }
+                        Err(e) => {
+                            warn!(tag = %shared.tag, "anytls accept error: {e}");
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    Ok(task)
+}
+
+struct StreamEntry {
+    tx: mpsc::Sender<Vec<u8>>,
+    cancel: Arc<Notify>,
+}
+
+async fn handle_session<S>(stream: S, peer: SocketAddr, cfg: Arc<SharedCfg>) -> io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let (rd, wr) = tokio::io::split(stream);
+    let mut reader = BufReader::with_capacity(8192, rd);
+
+    // 1. Read 34-byte auth header: 32B SHA-256(password) + 2B BE padlen
+    let mut head = [0u8; 34];
+    let mut read_n = 0usize;
+    let auth_res = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
+        while read_n < 34 {
+            let n = reader.read(&mut head[read_n..]).await?;
+            if n == 0 {
+                break;
+            }
+            read_n += n;
+        }
+        Ok::<(), io::Error>(())
+    })
+    .await;
+
+    if auth_res.is_err() || read_n < 34 {
+        if read_n > 0 {
+            if let Some(fb) = &cfg.fallback_dest {
+                return run_fallback(reader, wr, &head[..read_n], fb).await;
+            }
+        }
+        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "short auth header"));
+    }
+
+    let hash: [u8; 32] = head[..32].try_into().unwrap();
+    let Some(user) = cfg.users.get_by_sha256(&hash) else {
+        if let Some(fb) = &cfg.fallback_dest {
+            return run_fallback(reader, wr, &head, fb).await;
+        }
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "invalid user"));
+    };
+
+    let padlen = u16::from_be_bytes([head[32], head[33]]) as usize;
+    if padlen > 0 {
+        discard_exact(&mut reader, padlen).await?;
+    }
+
+    // 2. Spawn single writer task so all streams push frames lock-free with coalesced flushes.
+    let (frame_tx, mut frame_rx) = mpsc::channel::<OutFrame>(256);
+    let session_closed = Arc::new(Notify::new());
+    let writer_closed = session_closed.clone();
+    let writer_task = tokio::spawn(async move {
+        let mut bw = BufWriter::with_capacity(16 * 1024, wr);
+        let mut hdr = [0u8; 7];
+        while let Some(frame) = frame_rx.recv().await {
+            if write_single_frame(&mut bw, &mut hdr, &frame).await.is_err() {
+                break;
+            }
+            while let Ok(next) = frame_rx.try_recv() {
+                if write_single_frame(&mut bw, &mut hdr, &next).await.is_err() {
+                    writer_closed.notify_waiters();
+                    return;
+                }
+            }
+            if bw.flush().await.is_err() {
+                break;
+            }
+        }
+        let _ = bw.shutdown().await;
+        writer_closed.notify_waiters();
+    });
+
+    // 3. Session read loop: NEVER dials, NEVER sniffs, NEVER sleeps on rate-limit.
+    //    All per-stream I/O runs in dedicated lightweight tasks to eliminate HOL blocking.
+    let mut peer_version: u8 = 1;
+    let mut handshake_done = false;
+    let mut streams: FxHashMap<u32, StreamEntry> = FxHashMap::default();
+    let mut fhdr = [0u8; 7];
+    let mut last_read = Instant::now();
+    let mut heartbeat_sent_at: Option<Instant> = None;
+
+    let loop_res: io::Result<()> = loop {
+        // Reclaim closed stream entries opportunistically so map stays bounded.
+        if streams.len() > 64 {
+            streams.retain(|_, e| !e.tx.is_closed());
+        }
+
+        let wait_dur = if let Some(hb) = heartbeat_sent_at {
+            HEARTBEAT_TIMEOUT.saturating_sub(hb.elapsed())
+        } else {
+            DEFAULT_CONN_IDLE.saturating_sub(last_read.elapsed())
+        };
+
+        let read_hdr = tokio::select! {
+            _ = session_closed.notified() => break Ok(()),
+            res = tokio::time::timeout(wait_dur, reader.read_exact(&mut fhdr)) => res,
+        };
+
+        match read_hdr {
+            Err(_) => {
+                if heartbeat_sent_at.is_some() {
+                    break Err(io::Error::new(io::ErrorKind::TimedOut, "anytls heartbeat timeout"));
+                }
+                heartbeat_sent_at = Some(Instant::now());
+                if !send_frame_or_closed(
+                    &frame_tx,
+                    &session_closed,
+                    OutFrame {
+                        cmd: CMD_HEART_REQUEST,
+                        sid: 0,
+                        data: Vec::new(),
+                    },
+                )
+                .await
+                {
+                    break Ok(());
+                }
+                continue;
+            }
+            Ok(Err(e)) => break Err(e),
+            Ok(Ok(_)) => {
+                last_read = Instant::now();
+                heartbeat_sent_at = None;
+            }
+        }
+
+        let cmd = fhdr[0];
+        let sid = u32::from_be_bytes([fhdr[1], fhdr[2], fhdr[3], fhdr[4]]);
+        let len = u16::from_be_bytes([fhdr[5], fhdr[6]]) as usize;
+
+        match cmd {
+            CMD_WASTE => {
+                if len > 0 {
+                    discard_exact(&mut reader, len).await?;
+                }
+            }
+            CMD_SETTINGS => {
+                let mut data = vec![0u8; len];
+                if len > 0 {
+                    reader.read_exact(&mut data).await?;
+                }
+                if handshake_done {
+                    continue;
+                }
+                let mut client_padding_md5 = String::new();
+                if let Ok(text) = std::str::from_utf8(&data) {
+                    for line in text.lines() {
+                        if let Some((k, v)) = line.split_once('=') {
+                            match k {
+                                "v" => {
+                                    if let Ok(ver) = v.parse::<u8>() {
+                                        peer_version = ver;
+                                    }
+                                }
+                                "padding-md5" => client_padding_md5 = v.to_ascii_lowercase(),
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                if peer_version >= 2
+                    && !send_frame_or_closed(
+                        &frame_tx,
+                        &session_closed,
+                        OutFrame {
+                            cmd: CMD_SERVER_SETTINGS,
+                            sid: 0,
+                            data: b"v=2".to_vec(),
+                        },
+                    )
+                    .await
+                {
+                    break Ok(());
+                }
+                if !cfg.padding_scheme.is_empty() && cfg.padding_md5 != client_padding_md5 {
+                    let _ = send_frame_or_closed(
+                        &frame_tx,
+                        &session_closed,
+                        OutFrame {
+                            cmd: CMD_UPDATE_PADDING_SCHEME,
+                            sid: 0,
+                            data: cfg.padding_scheme.as_bytes().to_vec(),
+                        },
+                    )
+                    .await;
+                }
+                handshake_done = true;
+            }
+            CMD_HEART_REQUEST => {
+                if len > 0 {
+                    discard_exact(&mut reader, len).await?;
+                }
+                let _ = send_frame_or_closed(
+                    &frame_tx,
+                    &session_closed,
+                    OutFrame {
+                        cmd: CMD_HEART_RESPONSE,
+                        sid: 0,
+                        data: Vec::new(),
+                    },
+                )
+                .await;
+            }
+            CMD_HEART_RESPONSE => {
+                if len > 0 {
+                    discard_exact(&mut reader, len).await?;
+                }
+            }
+            CMD_SYN => {
+                if !handshake_done {
+                    let _ = send_frame_or_closed(
+                        &frame_tx,
+                        &session_closed,
+                        OutFrame {
+                            cmd: CMD_ALERT,
+                            sid: 0,
+                            data: b"client did not send its settings".to_vec(),
+                        },
+                    )
+                    .await;
+                    break Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "client did not send settings",
+                    ));
+                }
+                if len > 0 {
+                    discard_exact(&mut reader, len).await?;
+                    reject_stream(&frame_tx, peer_version, sid, "unexpected syn body").await;
+                    continue;
+                }
+                streams.retain(|_, e| !e.tx.is_closed());
+                if streams.len() >= MAX_STREAMS_PER_SESSION {
+                    reject_stream(&frame_tx, peer_version, sid, "too many streams").await;
+                    continue;
+                }
+                if !streams.contains_key(&sid) {
+                    let (st_tx, st_rx) = mpsc::channel::<Vec<u8>>(64);
+                    let st_cancel = Arc::new(Notify::new());
+                    streams.insert(
+                        sid,
+                        StreamEntry {
+                            tx: st_tx,
+                            cancel: st_cancel.clone(),
+                        },
+                    );
+                    let s_cfg = cfg.clone();
+                    let s_user = user.clone();
+                    let s_frame_tx = frame_tx.clone();
+                    let s_sess_closed = session_closed.clone();
+                    tokio::spawn(async move {
+                        run_stream_task(
+                            sid,
+                            peer.ip(),
+                            peer_version,
+                            s_user,
+                            s_cfg,
+                            st_rx,
+                            s_frame_tx,
+                            st_cancel,
+                            s_sess_closed,
+                        )
+                        .await;
+                    });
+                }
+            }
+            CMD_PSH => {
+                if len == 0 {
+                    if let Some(e) = streams.remove(&sid) {
+                        e.cancel.notify_waiters();
+                    }
+                    break Err(io::Error::new(io::ErrorKind::InvalidData, "empty PSH frame"));
+                }
+                let mut payload = vec![0u8; len];
+                reader.read_exact(&mut payload).await?;
+
+                if let Some(entry) = streams.get(&sid) {
+                    let tx = entry.tx.clone();
+                    let sent = tokio::select! {
+                        _ = session_closed.notified() => break Ok(()),
+                        res = tx.send(payload) => res.is_ok(),
+                    };
+                    if !sent {
+                        streams.remove(&sid);
+                    }
+                }
+            }
+            CMD_FIN => {
+                if len > 0 {
+                    discard_exact(&mut reader, len).await?;
+                }
+                if let Some(e) = streams.remove(&sid) {
+                    // Dropping `e.tx` signals clean EOF to the stream task without aborting in-flight downlink.
+                    drop(e.tx);
+                }
+            }
+            _ => {
+                if len > 0 {
+                    discard_exact(&mut reader, len).await?;
+                }
+            }
+        }
+    };
+
+    session_closed.notify_waiters();
+    for (_, e) in streams.drain() {
+        e.cancel.notify_waiters();
+    }
+    drop(frame_tx);
+    let _ = writer_task.await;
+    loop_res
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_stream_task(
+    sid: u32,
+    client_ip: IpAddr,
+    peer_version: u8,
+    user: Arc<UserSlot>,
+    cfg: Arc<SharedCfg>,
+    mut up_rx: mpsc::Receiver<Vec<u8>>,
+    frame_tx: mpsc::Sender<OutFrame>,
+    st_cancel: Arc<Notify>,
+    session_closed: Arc<Notify>,
+) {
+    // Wait for first CMD_PSH containing the SOCKS5 destination address.
+    let first_psh = tokio::select! {
+        _ = session_closed.notified() => return,
+        _ = st_cancel.notified() => return,
+        res = tokio::time::timeout(HANDSHAKE_TIMEOUT, up_rx.recv()) => match res {
+            Ok(Some(p)) => p,
+            _ => return,
+        }
+    };
+
+    let (host, port, consumed) = match parse_socksaddr(&first_psh) {
+        Ok(v) => v,
+        Err(e) => {
+            reject_stream(&frame_tx, peer_version, sid, &format!("bad socksaddr: {e}")).await;
+            return;
+        }
+    };
+    let mut initial = first_psh[consumed..].to_vec();
+
+    // 1. Check limiter (BT ban, device limit, excess IP, conn limit)
+    let (bucket, guard, lim_cancel) =
+        match cfg.limiter.check_and_register(user.uid, client_ip, true) {
+            LimitCheck::Allowed {
+                bucket,
+                guard,
+                cancel,
+            } => (bucket, guard, cancel),
+            LimitCheck::Rejected(reason) => {
+                reject_stream(&frame_tx, peer_version, sid, &format!("limited: {reason}")).await;
+                return;
+            }
+        };
+
+    // 2. UoT v2 UDP stream
+    if let Host::Domain(ref d) = host {
+        if d == "sp.v2.udp-over-tcp.arpa" {
+            send_synack(&frame_tx, peer_version, sid, "").await;
+            run_uot_v2_stream(
+                sid,
+                client_ip,
+                initial,
+                user,
+                bucket,
+                guard,
+                cfg,
+                up_rx,
+                frame_tx,
+                lim_cancel,
+                st_cancel,
+                session_closed,
+            )
+            .await;
+            return;
+        } else if d.contains("udp-over-tcp.arpa") {
+            reject_stream(&frame_tx, peer_version, sid, "unsupported udp-over-tcp").await;
+            return;
+        }
+    }
+
+    // 3. Immediately acknowledge stream open (v2 SYNACK) so clients waiting for SYNACK
+    //    proceed to send TLS ClientHello / HTTP payload without stalling on sniff/dial.
+    send_synack(&frame_tx, peer_version, sid, "").await;
+
+    let mut dest = Destination::tcp(host, port);
+
+    // 4. If first PSH only carried the destination address, wait briefly (<=200ms)
+    //    for the first business bytes so SNI/HTTP/BT sniffing and HTTP probe fast-reply work.
+    let need_peek = initial.is_empty() && (!cfg.disable_sniffing || port == PROBE_PORT);
+    if need_peek {
+        let peeked = tokio::select! {
+            _ = session_closed.notified() => return,
+            _ = lim_cancel.notified() => return,
+            _ = st_cancel.notified() => return,
+            res = tokio::time::timeout(SNIFF_TIMEOUT, up_rx.recv()) => res,
+        };
+        match peeked {
+            Ok(Some(chunk)) => initial = chunk,
+            Ok(None) => {
+                let _ = frame_tx
+                    .send(OutFrame {
+                        cmd: CMD_FIN,
+                        sid,
+                        data: Vec::new(),
+                    })
+                    .await;
+                return;
+            }
+            Err(_) => {} // Server-speaks-first protocol (e.g. SSH/SMTP): proceed to dial directly.
+        }
+    }
+
+    // 5. Zero-copy first-packet sniffing
+    if !cfg.disable_sniffing && !initial.is_empty() {
+        if let Some(sniff) = sniff_tcp(&initial) {
+            if sniff.protocol == "bittorrent" && !cfg.limiter.allow_bt() {
+                cfg.limiter
+                    .ban_bittorrent(user.uid, &client_ip.to_string(), &dest.to_string());
+                let _ = frame_tx
+                    .send(OutFrame {
+                        cmd: CMD_FIN,
+                        sid,
+                        data: Vec::new(),
+                    })
+                    .await;
+                return;
+            }
+            if cfg.limiter.check_protocol_rule(sniff.protocol) {
+                let _ = frame_tx
+                    .send(OutFrame {
+                        cmd: CMD_FIN,
+                        sid,
+                        data: Vec::new(),
+                    })
+                    .await;
+                return;
+            }
+            if let Some(dom) = sniff.domain {
+                dest.host = Host::Domain(dom);
+            }
+        }
+    }
+
+    // 6. Domain rule & SSH port-22 guard
+    let target_host = dest.host_str();
+    if cfg.limiter.check_domain_rule(&target_host) {
+        let _ = frame_tx
+            .send(OutFrame {
+                cmd: CMD_FIN,
+                sid,
+                data: Vec::new(),
+            })
+            .await;
+        return;
+    }
+    if dest.port == SSH_PORT && cfg.limiter.check_ssh(user.uid, &client_ip.to_string(), &target_host)
+    {
+        let _ = frame_tx
+            .send(OutFrame {
+                cmd: CMD_FIN,
+                sid,
+                data: Vec::new(),
+            })
+            .await;
+        return;
+    }
+
+    // 7. Plaintext HTTP latency probe fast-reply (port 80 `/generate_204`, `cp.cloudflare.com`, etc.)
+    if dest.port == PROBE_PORT && !initial.is_empty() {
+        if let Some(resp) = match_probe_response(&target_host, &initial) {
+            run_probe_keepalive(
+                sid,
+                &target_host,
+                initial,
+                resp,
+                &mut up_rx,
+                &frame_tx,
+                &lim_cancel,
+                &session_closed,
+            )
+            .await;
+            return;
+        }
+    }
+
+    // 8. Per-user egress / relay outbound selection
+    let override_outbound = match cfg.limiter.resolve_user_egress(user.uid) {
+        Ok(Some(ob)) => Some(ob),
+        Ok(None) => cfg.limiter.match_relay_outbound(&target_host),
+        Err(()) => {
+            let _ = frame_tx
+                .send(OutFrame {
+                    cmd: CMD_FIN,
+                    sid,
+                    data: Vec::new(),
+                })
+                .await;
+            return;
+        }
+    };
+
+    // 9. Dial outbound TCP (inside per-stream task -> zero HOL blocking!)
+    let stream = tokio::select! {
+        _ = session_closed.notified() => return,
+        _ = lim_cancel.notified() => return,
+        _ = st_cancel.notified() => return,
+        res = dial_tcp(&dest, &cfg.dial_cfg, override_outbound.as_ref()) => match res {
+            Ok(s) => s,
+            Err(e) => {
+                debug!(%dest, "anytls dial failed: {e}");
+                let _ = frame_tx.send(OutFrame { cmd: CMD_FIN, sid, data: Vec::new() }).await;
+                return;
+            }
+        }
+    };
+
+    let (rd, mut wr) = stream.into_split();
+    if !initial.is_empty() {
+        user.add_up(initial.len() as u64);
+        if let Some(bh) = &bucket {
+            bh.wait(initial.len()).await;
+        }
+        if wr.write_all(&initial).await.is_err() {
+            let _ = frame_tx
+                .send(OutFrame {
+                    cmd: CMD_FIN,
+                    sid,
+                    data: Vec::new(),
+                })
+                .await;
+            return;
+        }
+    }
+
+    // Shared cancellation across uplink & downlink
+    let done_cancel = Arc::new(Notify::new());
+    let up_done = done_cancel.clone();
+    let up_lim = lim_cancel.clone();
+    let up_sess = session_closed.clone();
+    let up_user = user.clone();
+    let up_bucket = bucket.clone();
+
+    let up_task = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = up_sess.notified() => break,
+                _ = up_lim.notified() => break,
+                _ = up_done.notified() => break,
+                chunk = up_rx.recv() => match chunk {
+                    Some(data) => {
+                        up_user.add_up(data.len() as u64);
+                        if let Some(bh) = &up_bucket {
+                            bh.wait(data.len()).await;
+                        }
+                        if wr.write_all(&data).await.is_err() {
+                            break;
+                        }
+                    }
+                    None => {
+                        let _ = wr.shutdown().await;
+                        break;
+                    }
+                }
+            }
+        }
+    });
+
+    // Downlink buffer-on-read pump (holds 0 bytes of buffer while idle!)
+    let _guard: ConnGuard = guard;
+    let down_cancel = Arc::new(Notify::new());
+    {
+        let dc = down_cancel.clone();
+        let lc = lim_cancel.clone();
+        let sc = session_closed.clone();
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = lc.notified() => dc.notify_waiters(),
+                _ = sc.notified() => dc.notify_waiters(),
+            }
+        });
+    }
+
+    let _ = pump_tcp_readable(
+        rd,
+        user,
+        bucket,
+        down_cancel,
+        DEFAULT_CONN_IDLE,
+        |chunk| {
+            let tx = frame_tx.clone();
+            async move {
+                for part in chunk.chunks(MAX_FRAME_PAYLOAD) {
+                    tx.send(OutFrame {
+                        cmd: CMD_PSH,
+                        sid,
+                        data: part.to_vec(),
+                    })
+                    .await
+                    .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "session closed"))?;
+                }
+                Ok(())
+            }
+        },
+    )
+    .await;
+
+    done_cancel.notify_waiters();
+    let _ = up_task.await;
+    let _ = frame_tx
+        .send(OutFrame {
+            cmd: CMD_FIN,
+            sid,
+            data: Vec::new(),
+        })
+        .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_probe_keepalive(
+    sid: u32,
+    target_host: &str,
+    mut pending: Vec<u8>,
+    first_resp: Vec<u8>,
+    up_rx: &mut mpsc::Receiver<Vec<u8>>,
+    frame_tx: &mpsc::Sender<OutFrame>,
+    lim_cancel: &Arc<Notify>,
+    session_closed: &Arc<Notify>,
+) {
+    // Advance past the first complete HTTP header
+    if let Some(end) = pending.windows(4).position(|w| w == b"\r\n\r\n") {
+        pending.drain(..end + 4);
+    } else {
+        pending.clear();
+    }
+    if frame_tx
+        .send(OutFrame {
+            cmd: CMD_PSH,
+            sid,
+            data: first_resp,
+        })
+        .await
+        .is_err()
+    {
+        return;
+    }
+
+    // Keep-alive loop (mihomo unified-delay sends a second GET on the same connection)
+    loop {
+        if let Some(end) = pending.windows(4).position(|w| w == b"\r\n\r\n") {
+            let req_slice = &pending[..end + 4];
+            let Some(resp) = match_probe_response(target_host, req_slice) else {
+                break;
+            };
+            pending.drain(..end + 4);
+            if frame_tx
+                .send(OutFrame {
+                    cmd: CMD_PSH,
+                    sid,
+                    data: resp,
+                })
+                .await
+                .is_err()
+            {
+                break;
+            }
+            continue;
+        }
+        if pending.len() > 8192 {
+            break;
+        }
+        let next = tokio::select! {
+            _ = session_closed.notified() => break,
+            _ = lim_cancel.notified() => break,
+            res = tokio::time::timeout(PROBE_IDLE_TIMEOUT, up_rx.recv()) => res,
+        };
+        match next {
+            Ok(Some(chunk)) => pending.extend_from_slice(&chunk),
+            _ => break,
+        }
+    }
+    let _ = frame_tx
+        .send(OutFrame {
+            cmd: CMD_FIN,
+            sid,
+            data: Vec::new(),
+        })
+        .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_uot_v2_stream(
+    sid: u32,
+    client_ip: IpAddr,
+    mut buf: Vec<u8>,
+    user: Arc<UserSlot>,
+    bucket: Option<Arc<BucketHolder>>,
+    _guard: ConnGuard,
+    cfg: Arc<SharedCfg>,
+    mut up_rx: mpsc::Receiver<Vec<u8>>,
+    frame_tx: mpsc::Sender<OutFrame>,
+    lim_cancel: Arc<Notify>,
+    st_cancel: Arc<Notify>,
+    session_closed: Arc<Notify>,
+) {
+    // 1. Parse sing-box UoT v2 request header (`sing/common/uot/protocol.go::ReadRequest`):
+    //    1B isConnect + M.SocksaddrSerializer (1=IPv4, 3=Domain, 4=IPv6).
+    //    (Note: per-packet headers when !isConnect use uot.AddrParser 0=IPv4, 1=IPv6, 2=Domain.)
+    let (is_connect, default_dest) = loop {
+        if buf.len() >= 2 {
+            let connect_flag = buf[0] != 0;
+            match parse_socksaddr(&buf[1..]) {
+                Ok((h, p, consumed)) => {
+                    buf.drain(..1 + consumed);
+                    break (connect_flag, Destination::udp(h, p));
+                }
+                Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {}
+                Err(_) => {
+                    let _ = frame_tx
+                        .send(OutFrame {
+                            cmd: CMD_FIN,
+                            sid,
+                            data: Vec::new(),
+                        })
+                        .await;
+                    return;
+                }
+            }
+        }
+        if buf.len() > MAX_UOT_BUF {
+            let _ = frame_tx
+                .send(OutFrame {
+                    cmd: CMD_FIN,
+                    sid,
+                    data: Vec::new(),
+                })
+                .await;
+            return;
+        }
+        let chunk = tokio::select! {
+            _ = session_closed.notified() => return,
+            _ = lim_cancel.notified() => return,
+            _ = st_cancel.notified() => return,
+            res = tokio::time::timeout(HANDSHAKE_TIMEOUT, up_rx.recv()) => match res {
+                Ok(Some(c)) => c,
+                _ => return,
+            }
+        };
+        buf.extend_from_slice(&chunk);
+    };
+
+    let ipv6 = matches!(default_dest.host, Host::Ip(IpAddr::V6(_)));
+    let Ok(sock) = bind_udp(cfg.dial_cfg.send_ip, ipv6).await else {
+        let _ = frame_tx
+            .send(OutFrame {
+                cmd: CMD_FIN,
+                sid,
+                data: Vec::new(),
+            })
+            .await;
+        return;
+    };
+    let sock = Arc::new(sock);
+
+    // Downlink UDP reader task
+    let done = Arc::new(Notify::new());
+    let down_done = done.clone();
+    let down_sock = sock.clone();
+    let down_tx = frame_tx.clone();
+    let down_user = user.clone();
+    let down_bucket = bucket.clone();
+    let down_lim = lim_cancel.clone();
+    let down_sess = session_closed.clone();
+
+    let down_task = tokio::spawn(async move {
+        let mut rbuf = vec![0u8; 65535];
+        loop {
+            let res = tokio::select! {
+                _ = down_sess.notified() => break,
+                _ = down_lim.notified() => break,
+                _ = down_done.notified() => break,
+                r = tokio::time::timeout(DEFAULT_CONN_IDLE, down_sock.recv_from(&mut rbuf)) => r,
+            };
+            match res {
+                Ok(Ok((n, from))) => {
+                    down_user.add_down(n as u64);
+                    if let Some(bh) = &down_bucket {
+                        bh.wait(n).await;
+                    }
+                    let mut frame_body = Vec::with_capacity(n + 24);
+                    if !is_connect {
+                        let _ = write_uot_addr(&Host::Ip(normalize_ip(from.ip())), from.port(), &mut frame_body);
+                    }
+                    frame_body.extend_from_slice(&(n as u16).to_be_bytes());
+                    frame_body.extend_from_slice(&rbuf[..n]);
+                    for part in frame_body.chunks(MAX_FRAME_PAYLOAD) {
+                        if down_tx
+                            .send(OutFrame {
+                                cmd: CMD_PSH,
+                                sid,
+                                data: part.to_vec(),
+                            })
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                }
+                _ => break,
+            }
+        }
+    });
+
+    // Uplink UoT packet decode & send loop
+    let mut cached_connect_addr: Option<SocketAddr> = None;
+    loop {
+        // Drain complete packets currently in `buf`
+        let mut malformed = false;
+        loop {
+            let (pkt_dest, hdr_len) = if is_connect {
+                (default_dest.clone(), 0usize)
+            } else {
+                match parse_uot_addr(&buf) {
+                    Ok((h, p, c)) => (Destination::udp(h, p), c),
+                    Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => break,
+                    Err(_) => {
+                        malformed = true;
+                        break;
+                    }
+                }
+            };
+            if buf.len() < hdr_len + 2 {
+                break;
+            }
+            let plen = u16::from_be_bytes([buf[hdr_len], buf[hdr_len + 1]]) as usize;
+            if buf.len() < hdr_len + 2 + plen {
+                break;
+            }
+            let payload = buf[hdr_len + 2..hdr_len + 2 + plen].to_vec();
+            buf.drain(..hdr_len + 2 + plen);
+
+            if !cfg.disable_sniffing {
+                if let Some(s) = sniff_udp(&payload) {
+                    if s.protocol == "bittorrent" && !cfg.limiter.allow_bt() {
+                        cfg.limiter
+                            .ban_bittorrent(user.uid, &client_ip.to_string(), &pkt_dest.to_string());
+                        malformed = true;
+                        break;
+                    }
+                }
+            }
+
+            user.add_up(payload.len() as u64);
+            if let Some(bh) = &bucket {
+                bh.wait(payload.len()).await;
+            }
+
+            let target_addr = if is_connect {
+                if let Some(a) = cached_connect_addr {
+                    Some(a)
+                } else {
+                    let resolved = resolve_dest(&pkt_dest, cfg.dial_cfg.dns_strategy).await.ok();
+                    cached_connect_addr = resolved;
+                    resolved
+                }
+            } else {
+                resolve_dest(&pkt_dest, cfg.dial_cfg.dns_strategy).await.ok()
+            };
+
+            if let Some(addr) = target_addr {
+                let _ = send_udp_to(&sock, &payload, addr).await;
+            }
+        }
+
+        if malformed || buf.len() > MAX_UOT_BUF {
+            break;
+        }
+
+        let next = tokio::select! {
+            _ = session_closed.notified() => break,
+            _ = lim_cancel.notified() => break,
+            _ = st_cancel.notified() => break,
+            res = tokio::time::timeout(DEFAULT_CONN_IDLE, up_rx.recv()) => res,
+        };
+        match next {
+            Ok(Some(chunk)) => buf.extend_from_slice(&chunk),
+            _ => break,
+        }
+    }
+
+    done.notify_waiters();
+    let _ = down_task.await;
+    let _ = frame_tx
+        .send(OutFrame {
+            cmd: CMD_FIN,
+            sid,
+            data: Vec::new(),
+        })
+        .await;
+}
+
+async fn send_frame_or_closed(
+    tx: &mpsc::Sender<OutFrame>,
+    closed: &Notify,
+    frame: OutFrame,
+) -> bool {
+    tokio::select! {
+        _ = closed.notified() => false,
+        res = tx.send(frame) => res.is_ok(),
+    }
+}
+
+async fn send_synack(tx: &mpsc::Sender<OutFrame>, peer_version: u8, sid: u32, err_msg: &str) {
+    if peer_version < 2 {
+        return;
+    }
+    let _ = tx
+        .send(OutFrame {
+            cmd: CMD_SYNACK,
+            sid,
+            data: err_msg.as_bytes().to_vec(),
+        })
+        .await;
+}
+
+async fn reject_stream(tx: &mpsc::Sender<OutFrame>, peer_version: u8, sid: u32, reason: &str) {
+    if peer_version >= 2 {
+        send_synack(tx, peer_version, sid, reason).await;
+    } else {
+        let _ = tx
+            .send(OutFrame {
+                cmd: CMD_FIN,
+                sid,
+                data: Vec::new(),
+            })
+            .await;
+    }
+}
+
+async fn write_single_frame<W: AsyncWrite + Unpin>(
+    w: &mut BufWriter<W>,
+    hdr: &mut [u8; 7],
+    frame: &OutFrame,
+) -> io::Result<()> {
+    hdr[0] = frame.cmd;
+    hdr[1..5].copy_from_slice(&frame.sid.to_be_bytes());
+    hdr[5..7].copy_from_slice(&(frame.data.len() as u16).to_be_bytes());
+    w.write_all(hdr).await?;
+    if !frame.data.is_empty() {
+        w.write_all(&frame.data).await?;
+    }
+    Ok(())
+}
+
+async fn discard_exact<R: AsyncRead + Unpin>(r: &mut R, mut remaining: usize) -> io::Result<()> {
+    let mut sink = [0u8; 1024];
+    while remaining > 0 {
+        let take = remaining.min(sink.len());
+        r.read_exact(&mut sink[..take]).await?;
+        remaining -= take;
+    }
+    Ok(())
+}
+
+/// Forward an unauthenticated probe (including already-read head bytes) to the local fallback site.
+async fn run_fallback<R, W>(
+    mut client_rd: BufReader<R>,
+    mut client_wr: W,
+    head: &[u8],
+    fallback_dest: &str,
+) -> io::Result<()>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let fb = tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(fallback_dest))
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "fallback dial timeout"))??;
+    let _ = fb.set_nodelay(true);
+    let (mut fb_rd, mut fb_wr) = fb.into_split();
+    fb_wr.write_all(head).await?;
+
+    let c2f = async {
+        let mut buf = [0u8; 8192];
+        loop {
+            match tokio::time::timeout(DEFAULT_CONN_IDLE, client_rd.read(&mut buf)).await {
+                Ok(Ok(0)) => break,
+                Ok(Ok(n)) => fb_wr.write_all(&buf[..n]).await?,
+                Ok(Err(e)) => return Err(e),
+                Err(_) => break,
+            }
+        }
+        let _ = fb_wr.shutdown().await;
+        Ok::<(), io::Error>(())
+    };
+    let f2c = async {
+        let mut buf = [0u8; 8192];
+        loop {
+            match tokio::time::timeout(DEFAULT_CONN_IDLE, fb_rd.read(&mut buf)).await {
+                Ok(Ok(0)) => break,
+                Ok(Ok(n)) => client_wr.write_all(&buf[..n]).await?,
+                Ok(Err(e)) => return Err(e),
+                Err(_) => break,
+            }
+        }
+        let _ = client_wr.shutdown().await;
+        Ok::<(), io::Error>(())
+    };
+    let _ = tokio::try_join!(c2f, f2c);
+    Ok(())
+}

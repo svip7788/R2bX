@@ -1,0 +1,698 @@
+use std::collections::{HashMap, HashSet};
+use std::net::IpAddr;
+use std::time::{Duration, Instant};
+
+use anyhow::{anyhow, bail, Context, Result};
+use reqwest::header::{HeaderMap, HeaderValue, IF_NONE_MATCH, USER_AGENT};
+use reqwest::{Client as HttpClient, StatusCode};
+use rustc_hash::FxHashMap;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+
+use r2bx_common::config::ApiConfig;
+use r2bx_common::types::{
+    AnyTlsConfig, DynamicSpeedLimit, Hysteria2Config, IPWatch, NodeInfo, NodeRules,
+    PanelCertConfig, ProtocolConfig, RealityExtraConfig, RelayRule, SecurityMode, TlsSettings,
+    UserEgress, UserInfo, UserTraffic, ViolationItem, VlessConfig,
+};
+
+use crate::ws::HandshakeResponse;
+
+const DEFAULT_FULL_REFRESH: Duration = Duration::from_secs(300);
+const DELTA_FULL_REFRESH: Duration = Duration::from_secs(6 * 3600);
+const HOT_RELOAD_KEYS: &[&str] = &[
+    "dynamic_speed_limit",
+    "ip_watch",
+    "conn_limit",
+    "user_egress",
+];
+
+#[derive(Debug, Default, Clone, Deserialize)]
+pub struct AliveMap {
+    #[serde(default)]
+    pub alive: HashMap<i64, usize>,
+    #[serde(default)]
+    pub device_ipv4_prefix: u8,
+    #[serde(default)]
+    pub excess: HashMap<i64, Vec<String>>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct UserListMsgpack {
+    #[serde(default)]
+    users: Vec<UserInfo>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct UserListJson {
+    #[serde(default)]
+    ver: String,
+    #[serde(default)]
+    delta: bool,
+    #[serde(default)]
+    total: usize,
+    #[serde(default)]
+    users: Vec<UserInfo>,
+    #[serde(default)]
+    add: Vec<UserInfo>,
+    #[serde(default)]
+    remove: Vec<i64>,
+}
+
+#[derive(Debug, Serialize)]
+struct ReportRequest<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    traffic: Option<HashMap<i64, [u64; 2]>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    alive: Option<&'a HashMap<i64, Vec<String>>>,
+}
+
+#[derive(Debug)]
+pub struct UnsupportedReportError;
+
+impl std::fmt::Display for UnsupportedReportError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "v2 report endpoint unsupported")
+    }
+}
+impl std::error::Error for UnsupportedReportError {}
+
+/// Per-node HTTP client for Xboard-pro (supports both standalone V1 and machine-mode V2).
+pub struct PanelClient {
+    http: HttpClient,
+    pub api_host: String,
+    pub token: String,
+    pub node_type: String,
+    pub node_id: i64,
+    pub machine_id: i64,
+
+    node_etag: String,
+    node_body_hash: String,
+    user_etag: String,
+    user_ver: String,
+    last_full_fetch: Option<Instant>,
+    cached_users: Vec<UserInfo>,
+}
+
+pub(crate) fn build_http_client(send_ip: &str, timeout_secs: u64) -> Result<HttpClient> {
+    let mut headers = HeaderMap::new();
+    headers.insert(USER_AGENT, HeaderValue::from_static(crate::USER_AGENT));
+    let timeout = Duration::from_secs(if timeout_secs == 0 { 15 } else { timeout_secs });
+    let mut builder = HttpClient::builder()
+        .default_headers(headers)
+        .timeout(timeout)
+        .pool_max_idle_per_host(4);
+    if !send_ip.is_empty() {
+        if let Ok(ip) = send_ip.parse::<IpAddr>() {
+            builder = builder.local_address(ip);
+        }
+    }
+    builder.build().context("build reqwest client")
+}
+
+impl PanelClient {
+    pub fn new(cfg: &ApiConfig, machine_id: i64) -> Result<Self> {
+        let http = build_http_client(&cfg.api_send_ip, cfg.timeout)?;
+        Ok(Self {
+            http,
+            api_host: cfg.api_host.trim_end_matches('/').to_string(),
+            token: cfg.key.clone(),
+            node_type: cfg.node_type.to_ascii_lowercase(),
+            node_id: cfg.node_id,
+            machine_id,
+            node_etag: String::new(),
+            node_body_hash: String::new(),
+            user_etag: String::new(),
+            user_ver: String::new(),
+            last_full_fetch: None,
+            cached_users: Vec::new(),
+        })
+    }
+
+    fn api_path(&self, v1_path: &str) -> String {
+        if self.machine_id <= 0 {
+            format!("{}{}", self.api_host, v1_path)
+        } else {
+            let tail = v1_path.rsplit('/').next().unwrap_or("");
+            format!("{}/api/v2/server/{}", self.api_host, tail)
+        }
+    }
+
+    fn auth_query(&self) -> Vec<(&'static str, String)> {
+        if self.machine_id > 0 {
+            vec![
+                ("machine_id", self.machine_id.to_string()),
+                ("node_id", self.node_id.to_string()),
+                ("token", self.token.clone()),
+            ]
+        } else {
+            vec![
+                ("node_type", self.node_type.clone()),
+                ("node_id", self.node_id.to_string()),
+                ("token", self.token.clone()),
+            ]
+        }
+    }
+
+    pub fn reset_node_cache(&mut self) {
+        self.node_etag.clear();
+        self.node_body_hash.clear();
+    }
+
+    pub async fn handshake(&self) -> Result<HandshakeResponse> {
+        let url = format!("{}/api/v2/server/handshake", self.api_host);
+        let resp = self
+            .http
+            .post(&url)
+            .query(&self.auth_query())
+            .send()
+            .await
+            .with_context(|| format!("POST {url}"))?;
+        let status = resp.status();
+        let body = resp.bytes().await?;
+        if !status.is_success() {
+            bail!("handshake failed: {status} {}", String::from_utf8_lossy(&body));
+        }
+        serde_json::from_slice(&body).context("decode handshake response")
+    }
+
+    /// Fetch node info. Returns `Ok(None)` when unchanged (304 or identical body hash).
+    pub async fn get_node_info(&mut self) -> Result<Option<NodeInfo>> {
+        let url = self.api_path("/api/v1/server/UniProxy/config");
+        let mut req = self.http.get(&url).query(&self.auth_query());
+        if !self.node_etag.is_empty() {
+            req = req.header(IF_NONE_MATCH, &self.node_etag);
+        }
+        let resp = req.send().await.with_context(|| format!("GET {url}"))?;
+        if resp.status() == StatusCode::NOT_MODIFIED {
+            return Ok(None);
+        }
+        let status = resp.status();
+        let etag = resp
+            .headers()
+            .get("etag")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        let body = resp.bytes().await?;
+        if !status.is_success() {
+            bail!("get_node_info failed: {status} {}", String::from_utf8_lossy(&body));
+        }
+        let hash = hex::encode(Sha256::digest(&body));
+        if hash == self.node_body_hash {
+            return Ok(None);
+        }
+        self.node_body_hash = hash;
+        self.node_etag = etag;
+        let info = parse_node_info(self.node_id, &self.node_type, &body)?;
+        Ok(Some(info))
+    }
+
+    /// Parse raw JSON config pushed via WebSocket `sync.config`.
+    pub fn parse_ws_config(&self, raw: &[u8]) -> Result<NodeInfo> {
+        parse_node_info(self.node_id, &self.node_type, raw)
+    }
+
+    /// Fetch user list (supports msgpack, ETag 304, and Xboard-pro `ver` delta sync).
+    /// Returns `Ok(None)` when unchanged (304).
+    pub async fn get_user_list(&mut self) -> Result<Option<Vec<UserInfo>>> {
+        let url = self.api_path("/api/v1/server/UniProxy/user");
+        let refresh_window = if self.user_ver.is_empty() {
+            DEFAULT_FULL_REFRESH
+        } else {
+            DELTA_FULL_REFRESH
+        };
+        let fresh = self
+            .last_full_fetch
+            .map(|t| t.elapsed() < refresh_window)
+            .unwrap_or(false);
+        let ver = if fresh && !self.user_ver.is_empty() {
+            self.user_ver.clone()
+        } else {
+            "0".to_string()
+        };
+
+        let mut query = self.auth_query();
+        query.push(("ver", ver.clone()));
+        let mut req = self
+            .http
+            .get(&url)
+            .query(&query)
+            .header("X-Response-Format", "msgpack");
+        if fresh && !self.user_etag.is_empty() {
+            req = req.header(IF_NONE_MATCH, &self.user_etag);
+        }
+
+        let resp = req.send().await.with_context(|| format!("GET {url}"))?;
+        if resp.status() == StatusCode::NOT_MODIFIED {
+            return Ok(None);
+        }
+        let status = resp.status();
+        let etag = resp
+            .headers()
+            .get("etag")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        let content_type = resp
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        let body = resp.bytes().await?;
+        if !status.is_success() {
+            bail!("get_user_list failed: {status} {}", String::from_utf8_lossy(&body));
+        }
+
+        if content_type.contains("application/x-msgpack") {
+            let parsed: UserListMsgpack =
+                rmp_serde::from_slice(&body).context("decode msgpack user list")?;
+            self.user_ver.clear();
+            self.user_etag = etag;
+            self.last_full_fetch = Some(Instant::now());
+            self.cached_users = parsed.users.clone();
+            return Ok(Some(parsed.users));
+        }
+
+        let parsed: UserListJson =
+            serde_json::from_slice(&body).context("decode json user list")?;
+        if parsed.delta {
+            if ver == "0" {
+                bail!("unexpected delta user list without base version");
+            }
+            let merged = apply_user_delta(&self.cached_users, &parsed.add, &parsed.remove);
+            if merged.len() != parsed.total {
+                self.user_ver.clear();
+                bail!(
+                    "user list delta mismatch: have {}, panel has {}",
+                    merged.len(),
+                    parsed.total
+                );
+            }
+            self.user_ver = parsed.ver;
+            self.cached_users = merged.clone();
+            return Ok(Some(merged));
+        }
+
+        self.user_ver = parsed.ver;
+        self.user_etag = etag;
+        self.last_full_fetch = Some(Instant::now());
+        self.cached_users = parsed.users.clone();
+        Ok(Some(parsed.users))
+    }
+
+    pub fn set_cached_users(&mut self, users: Vec<UserInfo>) {
+        self.cached_users = users;
+        self.last_full_fetch = Some(Instant::now());
+    }
+
+    pub async fn get_user_alive(&self) -> Result<AliveMap> {
+        let url = self.api_path("/api/v1/server/UniProxy/alivelist");
+        let resp = self
+            .http
+            .get(&url)
+            .query(&self.auth_query())
+            .send()
+            .await
+            .with_context(|| format!("GET {url}"))?;
+        let status = resp.status();
+        let body = resp.bytes().await?;
+        if !status.is_success() {
+            bail!("get_user_alive failed: {status}");
+        }
+        serde_json::from_slice(&body).context("decode alivelist")
+    }
+
+    /// Merged V2 report (traffic + alive). Returns `UnsupportedReportError` on 404/405/501.
+    pub async fn report_v2(
+        &self,
+        traffic: &[UserTraffic],
+        alive: &HashMap<i64, Vec<String>>,
+    ) -> Result<()> {
+        let traffic_map = if traffic.is_empty() {
+            None
+        } else {
+            let mut m: HashMap<i64, [u64; 2]> = HashMap::with_capacity(traffic.len());
+            for t in traffic {
+                let entry = m.entry(t.uid).or_insert([0, 0]);
+                entry[0] += t.upload;
+                entry[1] += t.download;
+            }
+            Some(m)
+        };
+        let req = ReportRequest {
+            traffic: traffic_map,
+            alive: if alive.is_empty() { None } else { Some(alive) },
+        };
+        let url = format!("{}/api/v2/server/report", self.api_host);
+        let resp = self
+            .http
+            .post(&url)
+            .query(&self.auth_query())
+            .json(&req)
+            .send()
+            .await
+            .with_context(|| format!("POST {url}"))?;
+        let status = resp.status();
+        if matches!(
+            status,
+            StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED | StatusCode::NOT_IMPLEMENTED
+        ) {
+            return Err(anyhow!(UnsupportedReportError));
+        }
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            bail!("report_v2 failed: {status} {body}");
+        }
+        Ok(())
+    }
+
+    pub async fn report_user_traffic_v1(&self, traffic: &[UserTraffic]) -> Result<()> {
+        let mut m: HashMap<i64, [u64; 2]> = HashMap::with_capacity(traffic.len());
+        for t in traffic {
+            let entry = m.entry(t.uid).or_insert([0, 0]);
+            entry[0] += t.upload;
+            entry[1] += t.download;
+        }
+        let url = self.api_path("/api/v1/server/UniProxy/push");
+        let resp = self
+            .http
+            .post(&url)
+            .query(&self.auth_query())
+            .json(&m)
+            .send()
+            .await
+            .with_context(|| format!("POST {url}"))?;
+        if !resp.status().is_success() {
+            bail!("report_user_traffic_v1 failed: {}", resp.status());
+        }
+        Ok(())
+    }
+
+    pub async fn report_online_users_v1(&self, alive: &HashMap<i64, Vec<String>>) -> Result<()> {
+        let url = self.api_path("/api/v1/server/UniProxy/alive");
+        let resp = self
+            .http
+            .post(&url)
+            .query(&self.auth_query())
+            .json(alive)
+            .send()
+            .await
+            .with_context(|| format!("POST {url}"))?;
+        if !resp.status().is_success() {
+            bail!("report_online_users_v1 failed: {}", resp.status());
+        }
+        Ok(())
+    }
+
+    pub async fn report_violations(&self, items: &[ViolationItem]) -> Result<()> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        let url = self.api_path("/api/v1/server/UniProxy/violation");
+        let resp = self
+            .http
+            .post(&url)
+            .query(&self.auth_query())
+            .json(items)
+            .send()
+            .await
+            .with_context(|| format!("POST {url}"))?;
+        if !resp.status().is_success() {
+            bail!("report_violations failed: {}", resp.status());
+        }
+        Ok(())
+    }
+}
+
+fn apply_user_delta(base: &[UserInfo], add: &[UserInfo], remove: &[i64]) -> Vec<UserInfo> {
+    let mut drop_ids: HashSet<i64> = HashSet::with_capacity(remove.len() + add.len());
+    for &id in remove {
+        drop_ids.insert(id);
+    }
+    for u in add {
+        drop_ids.insert(u.id);
+    }
+    let mut out = Vec::with_capacity(base.len() + add.len());
+    for u in base {
+        if !drop_ids.contains(&u.id) {
+            out.push(u.clone());
+        }
+    }
+    out.extend(add.iter().cloned());
+    out
+}
+
+pub fn parse_node_info(node_id: i64, node_type: &str, body: &[u8]) -> Result<NodeInfo> {
+    let v: Value = serde_json::from_slice(body).context("parse node config json")?;
+    let core_hash = compute_core_hash(&v);
+
+    let server_port = v
+        .get("server_port")
+        .and_then(|x| x.as_u64())
+        .unwrap_or(0) as u16;
+    let server_name = v
+        .get("server_name")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .to_string();
+
+    let (security, protocol) = match node_type {
+        "anytls" => {
+            let padding_scheme = v
+                .get("padding_scheme")
+                .and_then(|x| x.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|s| s.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let fallback_addr = v
+                .get("fallback_addr")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string();
+            let fallback_port = v
+                .get("fallback_port")
+                .and_then(|x| x.as_u64())
+                .unwrap_or(0) as u16;
+            (
+                SecurityMode::Tls,
+                ProtocolConfig::AnyTls(AnyTlsConfig {
+                    padding_scheme,
+                    fallback_addr,
+                    fallback_port,
+                    server_name,
+                }),
+            )
+        }
+        "hysteria2" => {
+            let ignore_client_bandwidth = v
+                .get("ignore_client_bandwidth")
+                .and_then(|x| x.as_bool())
+                .unwrap_or(false);
+            let up_mbps = v.get("up_mbps").and_then(|x| x.as_u64()).unwrap_or(0);
+            let down_mbps = v.get("down_mbps").and_then(|x| x.as_u64()).unwrap_or(0);
+            let obfs_type = v
+                .get("obfs")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string();
+            let obfs_password = v
+                .get("obfs-password")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string();
+            (
+                SecurityMode::Tls,
+                ProtocolConfig::Hysteria2(Hysteria2Config {
+                    ignore_client_bandwidth,
+                    up_mbps,
+                    down_mbps,
+                    obfs_type,
+                    obfs_password,
+                    server_name,
+                }),
+            )
+        }
+        "vless" => {
+            let tls_val = v.get("tls").and_then(|x| x.as_u64()).unwrap_or(0);
+            let sec = match tls_val {
+                1 => SecurityMode::Tls,
+                2 => SecurityMode::Reality,
+                _ => SecurityMode::None,
+            };
+            let tls_raw = v
+                .get("tls_settings")
+                .filter(|x| !x.is_null())
+                .or_else(|| v.get("tlsSettings"));
+            let tls_settings: TlsSettings = tls_raw
+                .and_then(|x| serde_json::from_value(x.clone()).ok())
+                .unwrap_or_default();
+            let reality_config: RealityExtraConfig = v
+                .get("reality_config")
+                .or_else(|| v.get("realityConfig"))
+                .and_then(|x| serde_json::from_value(x.clone()).ok())
+                .unwrap_or_default();
+            let flow = v
+                .get("flow")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string();
+            let network = v
+                .get("network")
+                .and_then(|x| x.as_str())
+                .unwrap_or("tcp")
+                .to_string();
+            let net_raw = v
+                .get("network_settings")
+                .filter(|x| !x.is_null())
+                .or_else(|| v.get("networkSettings"));
+            let accept_proxy_protocol = net_raw
+                .and_then(|x| x.get("acceptProxyProtocol"))
+                .and_then(|x| x.as_bool())
+                .unwrap_or(false);
+            (
+                sec,
+                ProtocolConfig::Vless(VlessConfig {
+                    flow,
+                    network,
+                    tls_settings,
+                    reality_config,
+                    accept_proxy_protocol,
+                }),
+            )
+        }
+        other => bail!("unsupported protocol in rust core: {other}"),
+    };
+
+    let mut rules = NodeRules {
+        allow_bt: v.get("allow_bt").and_then(|x| x.as_bool()).unwrap_or(false),
+        ..NodeRules::default()
+    };
+    if let Some(routes) = v.get("routes").and_then(|x| x.as_array()) {
+        for r in routes {
+            let action = r.get("action").and_then(|x| x.as_str()).unwrap_or("");
+            let matches = parse_route_matches(r.get("match"));
+            match action {
+                "block" => {
+                    for m in matches {
+                        if let Some(proto) = m.strip_prefix("protocol:") {
+                            rules.protocol.push(proto.to_string());
+                        } else {
+                            rules
+                                .regexp
+                                .push(m.strip_prefix("regexp:").unwrap_or(&m).to_string());
+                        }
+                    }
+                }
+                "proxy" => {
+                    let outbound = r
+                        .get("action_value")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    let id = r.get("id").and_then(|x| x.as_i64()).unwrap_or(0);
+                    if !outbound.is_empty() && !matches.is_empty() {
+                        rules.relay.push(RelayRule {
+                            id,
+                            matches,
+                            outbound,
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let push_interval = Duration::from_secs(parse_interval(
+        v.get("base_config").and_then(|b| b.get("push_interval")),
+    ));
+    let pull_interval = Duration::from_secs(parse_interval(
+        v.get("base_config").and_then(|b| b.get("pull_interval")),
+    ));
+
+    let cert_config = v
+        .get("cert_config")
+        .and_then(|x| serde_json::from_value::<PanelCertConfig>(x.clone()).ok())
+        .filter(|c| !c.cert_mode.is_empty() && c.cert_mode != "none");
+    let dynamic_speed_limit = v
+        .get("dynamic_speed_limit")
+        .and_then(|x| serde_json::from_value::<DynamicSpeedLimit>(x.clone()).ok());
+    let ip_watch = v
+        .get("ip_watch")
+        .and_then(|x| serde_json::from_value::<IPWatch>(x.clone()).ok());
+    let conn_limit = v
+        .get("conn_limit")
+        .and_then(|x| x.as_u64())
+        .map(|n| n as usize);
+    let user_egress = v
+        .get("user_egress")
+        .and_then(|x| serde_json::from_value::<UserEgress>(x.clone()).ok());
+
+    Ok(NodeInfo {
+        id: node_id,
+        node_type: node_type.to_string(),
+        server_port,
+        security,
+        push_interval,
+        pull_interval,
+        rules,
+        cert_config,
+        dynamic_speed_limit,
+        ip_watch,
+        conn_limit,
+        user_egress,
+        core_hash,
+        protocol,
+    })
+}
+
+fn compute_core_hash(v: &Value) -> String {
+    let Some(obj) = v.as_object() else {
+        return String::new();
+    };
+    let mut map = serde_json::Map::new();
+    for (k, val) in obj {
+        if !HOT_RELOAD_KEYS.contains(&k.as_str()) {
+            map.insert(k.clone(), val.clone());
+        }
+    }
+    match serde_json::to_vec(&Value::Object(map)) {
+        Ok(bytes) => hex::encode(Sha256::digest(&bytes)),
+        Err(_) => String::new(),
+    }
+}
+
+fn parse_route_matches(val: Option<&Value>) -> Vec<String> {
+    match val {
+        Some(Value::String(s)) => s
+            .split(',')
+            .map(|p| p.trim().to_string())
+            .filter(|p| !p.is_empty())
+            .collect(),
+        Some(Value::Array(arr)) => arr
+            .iter()
+            .filter_map(|x| x.as_str().map(|s| s.trim().to_string()))
+            .filter(|p| !p.is_empty())
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn parse_interval(val: Option<&Value>) -> u64 {
+    match val {
+        Some(Value::Number(n)) => n.as_u64().or_else(|| n.as_f64().map(|f| f as u64)).unwrap_or(0),
+        Some(Value::String(s)) => s.parse().unwrap_or(0),
+        _ => 0,
+    }
+}
+
+pub fn to_fx_map<V>(m: HashMap<i64, V>) -> FxHashMap<i64, V> {
+    m.into_iter().collect()
+}

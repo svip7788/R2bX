@@ -1,0 +1,370 @@
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::Arc;
+use std::time::Duration;
+
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::{ClientConfig, DigitallySignedStruct, Error as TlsError, SignatureScheme};
+use sha2::{Digest, Sha256};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
+use tokio_rustls::TlsConnector;
+
+use r2bx_common::addr::{parse_uot_addr, write_socksaddr, write_uot_addr, Host};
+use r2bx_common::config::{CertConfig, LimitConfig, NodeOptions};
+use r2bx_common::limiter::NodeLimiter;
+use r2bx_common::types::{AnyTlsConfig, NodeInfo, NodeRules, ProtocolConfig, SecurityMode, UserInfo};
+use r2bx_core::Engine;
+
+#[derive(Debug)]
+struct NoVerify;
+
+impl ServerCertVerifier for NoVerify {
+    fn verify_server_cert(
+        &self,
+        _: &CertificateDer<'_>,
+        _: &[CertificateDer<'_>],
+        _: &ServerName<'_>,
+        _: &[u8],
+        _: UnixTime,
+    ) -> Result<ServerCertVerified, TlsError> {
+        Ok(ServerCertVerified::assertion())
+    }
+    fn verify_tls12_signature(
+        &self,
+        _: &[u8],
+        _: &CertificateDer<'_>,
+        _: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, TlsError> {
+        Ok(HandshakeSignatureValid::assertion())
+    }
+    fn verify_tls13_signature(
+        &self,
+        _: &[u8],
+        _: &CertificateDer<'_>,
+        _: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, TlsError> {
+        Ok(HandshakeSignatureValid::assertion())
+    }
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        rustls::crypto::aws_lc_rs::default_provider()
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+fn insecure_tls_connector() -> TlsConnector {
+    r2bx_core::cert::init_crypto_provider();
+    let cfg = ClientConfig::builder()
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(NoVerify))
+        .with_no_client_auth();
+    TlsConnector::from(Arc::new(cfg))
+}
+
+#[tokio::test]
+async fn anytls_v2_proxy_and_fallback_e2e() {
+    // 1. Start an upstream echo server
+    let echo_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let echo_addr = echo_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = echo_listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                while let Ok(n) = s.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                    let _ = s.write_all(&buf[..n]).await;
+                }
+            });
+        }
+    });
+
+    // 2. Start a fake local fallback HTTP server
+    let fb_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let fb_addr = fb_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = fb_listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 512];
+                let _ = s.read(&mut buf).await;
+                let _ = s
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\nFALLBACK")
+                    .await;
+            });
+        }
+    });
+
+    // 3. Pick a free port for AnyTLS
+    let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let anytls_port = probe.local_addr().unwrap().port();
+    drop(probe);
+
+    let engine = Engine::new();
+    let limiter = NodeLimiter::new(&LimitConfig::default());
+    let options = NodeOptions {
+        listen_ip: "127.0.0.1".to_string(),
+        send_ip: "0.0.0.0".to_string(),
+        cert_config: CertConfig {
+            cert_mode: "self".to_string(),
+            cert_domain: "localhost".to_string(),
+            ..CertConfig::default()
+        },
+        ..NodeOptions::default()
+    };
+    let node_info = NodeInfo {
+        id: 1,
+        node_type: "anytls".to_string(),
+        server_port: anytls_port,
+        security: SecurityMode::Tls,
+        push_interval: Duration::from_secs(60),
+        pull_interval: Duration::from_secs(60),
+        rules: NodeRules::default(),
+        cert_config: None,
+        dynamic_speed_limit: None,
+        ip_watch: None,
+        conn_limit: None,
+        user_egress: None,
+        core_hash: "test".to_string(),
+        protocol: ProtocolConfig::AnyTls(AnyTlsConfig {
+            padding_scheme: vec!["stop=4".to_string()],
+            fallback_addr: "127.0.0.1".to_string(),
+            fallback_port: fb_addr.port(),
+            server_name: "localhost".to_string(),
+        }),
+    };
+
+    let tag = "test-anytls".to_string();
+    engine
+        .add_node(tag.clone(), &node_info, &options, limiter)
+        .await
+        .unwrap();
+    let user_uuid = "11111111-2222-3333-4444-555555555555";
+    engine
+        .replace_users(
+            &tag,
+            &[UserInfo {
+                id: 42,
+                uuid: user_uuid.to_string(),
+                speed_limit: 0,
+                device_limit: 0,
+                conn_limit: 0,
+            }],
+        )
+        .unwrap();
+
+    let connector = insecure_tls_connector();
+    let server_name = ServerName::try_from("localhost").unwrap();
+
+    // 4. Test valid AnyTLS v2 session + echo + traffic accounting
+    {
+        let tcp = TcpStream::connect(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), anytls_port))
+            .await
+            .unwrap();
+        let mut tls = connector.connect(server_name.clone(), tcp).await.unwrap();
+
+        // Auth header: sha256(uuid) + padlen=4 + 4 waste bytes
+        let hash = Sha256::digest(user_uuid.as_bytes());
+        let mut auth = Vec::new();
+        auth.extend_from_slice(&hash);
+        auth.extend_from_slice(&4u16.to_be_bytes());
+        auth.extend_from_slice(b"ABCD");
+        tls.write_all(&auth).await.unwrap();
+
+        // cmdSettings (4), sid=0, "v=2\npadding-md5=deadbeef"
+        let settings = b"v=2\npadding-md5=deadbeef";
+        let mut f = vec![4u8];
+        f.extend_from_slice(&0u32.to_be_bytes());
+        f.extend_from_slice(&(settings.len() as u16).to_be_bytes());
+        f.extend_from_slice(settings);
+        tls.write_all(&f).await.unwrap();
+
+        // Expect cmdServerSettings (10) "v=2" and cmdUpdatePaddingScheme (6) "stop=4"
+        let mut hdr = [0u8; 7];
+        tls.read_exact(&mut hdr).await.unwrap();
+        assert_eq!(hdr[0], 10);
+        let len = u16::from_be_bytes([hdr[5], hdr[6]]) as usize;
+        let mut body = vec![0u8; len];
+        tls.read_exact(&mut body).await.unwrap();
+        assert_eq!(&body, b"v=2");
+
+        tls.read_exact(&mut hdr).await.unwrap();
+        assert_eq!(hdr[0], 6);
+        let len = u16::from_be_bytes([hdr[5], hdr[6]]) as usize;
+        let mut body = vec![0u8; len];
+        tls.read_exact(&mut body).await.unwrap();
+        assert_eq!(&body, b"stop=4");
+
+        // Open stream sid=1 via cmdSYN (1) + cmdPSH (2) with socksaddr + payload
+        let mut syn = vec![1u8];
+        syn.extend_from_slice(&1u32.to_be_bytes());
+        syn.extend_from_slice(&0u16.to_be_bytes());
+        tls.write_all(&syn).await.unwrap();
+
+        let mut psh_body = Vec::new();
+        write_socksaddr(&Host::Ip(echo_addr.ip()), echo_addr.port(), &mut psh_body).unwrap();
+        psh_body.extend_from_slice(b"hello-rust-anytls!");
+        let mut psh = vec![2u8];
+        psh.extend_from_slice(&1u32.to_be_bytes());
+        psh.extend_from_slice(&(psh_body.len() as u16).to_be_bytes());
+        psh.extend_from_slice(&psh_body);
+        tls.write_all(&psh).await.unwrap();
+
+        // Expect cmdSYNACK (7) with len=0
+        tls.read_exact(&mut hdr).await.unwrap();
+        assert_eq!(hdr[0], 7);
+        assert_eq!(u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]), 1);
+        assert_eq!(u16::from_be_bytes([hdr[5], hdr[6]]), 0);
+
+        // Expect echoed cmdPSH (2)
+        tls.read_exact(&mut hdr).await.unwrap();
+        assert_eq!(hdr[0], 2);
+        let len = u16::from_be_bytes([hdr[5], hdr[6]]) as usize;
+        let mut echoed = vec![0u8; len];
+        tls.read_exact(&mut echoed).await.unwrap();
+        assert_eq!(&echoed, b"hello-rust-anytls!");
+    }
+
+    // Verify lock-free traffic counters recorded both upload and download
+    let traffic = engine.take_traffic(&tag, 0);
+    assert_eq!(traffic.len(), 1);
+    assert_eq!(traffic[0].uid, 42);
+    assert_eq!(traffic[0].upload, b"hello-rust-anytls!".len() as u64);
+    assert_eq!(traffic[0].download, b"hello-rust-anytls!".len() as u64);
+
+    // 5. Test 2-frame open (SYN + PSH(addr only) -> SYNACK -> PSH(HTTP probe)) + UoT v2 UDP echo
+    {
+        // Start local UDP echo server
+        let udp_srv = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let udp_addr = udp_srv.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            while let Ok((n, from)) = udp_srv.recv_from(&mut buf).await {
+                let _ = udp_srv.send_to(&buf[..n], from).await;
+            }
+        });
+
+        let tcp = TcpStream::connect(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), anytls_port))
+            .await
+            .unwrap();
+        let mut tls = connector.connect(server_name.clone(), tcp).await.unwrap();
+
+        let hash = Sha256::digest(user_uuid.as_bytes());
+        let mut auth = Vec::new();
+        auth.extend_from_slice(&hash);
+        auth.extend_from_slice(&0u16.to_be_bytes());
+        tls.write_all(&auth).await.unwrap();
+
+        let settings = b"v=2";
+        let mut f = vec![4u8];
+        f.extend_from_slice(&0u32.to_be_bytes());
+        f.extend_from_slice(&(settings.len() as u16).to_be_bytes());
+        f.extend_from_slice(settings);
+        tls.write_all(&f).await.unwrap();
+
+        // Read cmdServerSettings + cmdUpdatePaddingScheme
+        let mut hdr = [0u8; 7];
+        for _ in 0..2 {
+            tls.read_exact(&mut hdr).await.unwrap();
+            let len = u16::from_be_bytes([hdr[5], hdr[6]]) as usize;
+            let mut skip = vec![0u8; len];
+            tls.read_exact(&mut skip).await.unwrap();
+        }
+
+        // Stream 1: 2-frame HTTP latency probe (port 80 cp.cloudflare.com)
+        let mut syn = vec![1u8];
+        syn.extend_from_slice(&1u32.to_be_bytes());
+        syn.extend_from_slice(&0u16.to_be_bytes());
+        tls.write_all(&syn).await.unwrap();
+
+        let mut addr_only = Vec::new();
+        write_socksaddr(&Host::Domain("cp.cloudflare.com".to_string()), 80, &mut addr_only).unwrap();
+        let mut psh1 = vec![2u8];
+        psh1.extend_from_slice(&1u32.to_be_bytes());
+        psh1.extend_from_slice(&(addr_only.len() as u16).to_be_bytes());
+        psh1.extend_from_slice(&addr_only);
+        tls.write_all(&psh1).await.unwrap();
+
+        // Must get SYNACK immediately BEFORE sending HTTP request!
+        tls.read_exact(&mut hdr).await.unwrap();
+        assert_eq!(hdr[0], 7);
+        assert_eq!(u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]), 1);
+        assert_eq!(u16::from_be_bytes([hdr[5], hdr[6]]), 0);
+
+        // Now send HTTP probe in PSH #2
+        let http_req = b"GET /generate_204 HTTP/1.1\r\nHost: cp.cloudflare.com\r\n\r\n";
+        let mut psh2 = vec![2u8];
+        psh2.extend_from_slice(&1u32.to_be_bytes());
+        psh2.extend_from_slice(&(http_req.len() as u16).to_be_bytes());
+        psh2.extend_from_slice(http_req);
+        tls.write_all(&psh2).await.unwrap();
+
+        // Expect fast 204 response directly from Rust engine
+        tls.read_exact(&mut hdr).await.unwrap();
+        assert_eq!(hdr[0], 2);
+        let len = u16::from_be_bytes([hdr[5], hdr[6]]) as usize;
+        let mut probe_resp = vec![0u8; len];
+        tls.read_exact(&mut probe_resp).await.unwrap();
+        let resp_str = String::from_utf8_lossy(&probe_resp);
+        assert!(resp_str.starts_with("HTTP/1.1 204 No Content"), "got: {resp_str}");
+
+        // Stream 2: UoT v2 non-connect UDP echo using exact sing-box uot.AddrParser (0x00=IPv4)
+        let mut syn2 = vec![1u8];
+        syn2.extend_from_slice(&2u32.to_be_bytes());
+        syn2.extend_from_slice(&0u16.to_be_bytes());
+        tls.write_all(&syn2).await.unwrap();
+
+        let mut uot_open = Vec::new();
+        write_socksaddr(&Host::Domain("sp.v2.udp-over-tcp.arpa".to_string()), 0, &mut uot_open).unwrap();
+        // UoT v2 request header: isConnect=0 + M.SocksaddrSerializer (0.0.0.0:0)
+        uot_open.push(0);
+        write_socksaddr(&Host::Ip(IpAddr::V4(Ipv4Addr::UNSPECIFIED)), 0, &mut uot_open).unwrap();
+        // One framed UDP packet: uot_addr(udp_addr) + 2B len + payload
+        let udp_payload = b"hello-uot-v2!";
+        write_uot_addr(&Host::Ip(udp_addr.ip()), udp_addr.port(), &mut uot_open).unwrap();
+        uot_open.extend_from_slice(&(udp_payload.len() as u16).to_be_bytes());
+        uot_open.extend_from_slice(udp_payload);
+
+        let mut uot_psh = vec![2u8];
+        uot_psh.extend_from_slice(&2u32.to_be_bytes());
+        uot_psh.extend_from_slice(&(uot_open.len() as u16).to_be_bytes());
+        uot_psh.extend_from_slice(&uot_open);
+        tls.write_all(&uot_psh).await.unwrap();
+
+        // Expect SYNACK for sid=2
+        tls.read_exact(&mut hdr).await.unwrap();
+        assert_eq!(hdr[0], 7);
+        assert_eq!(u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]), 2);
+
+        // Expect UoT PSH echo for sid=2
+        tls.read_exact(&mut hdr).await.unwrap();
+        assert_eq!(hdr[0], 2);
+        assert_eq!(u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]), 2);
+        let len = u16::from_be_bytes([hdr[5], hdr[6]]) as usize;
+        let mut uot_resp = vec![0u8; len];
+        tls.read_exact(&mut uot_resp).await.unwrap();
+        let (from_host, from_port, consumed) = parse_uot_addr(&uot_resp).unwrap();
+        assert_eq!(from_host, Host::Ip(udp_addr.ip()));
+        assert_eq!(from_port, udp_addr.port());
+        let rlen = u16::from_be_bytes([uot_resp[consumed], uot_resp[consumed + 1]]) as usize;
+        assert_eq!(&uot_resp[consumed + 2..consumed + 2 + rlen], udp_payload);
+    }
+
+    // 6. Test unauthenticated probe -> transparently forwarded to fallback site
+    {
+        let tcp = TcpStream::connect(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), anytls_port))
+            .await
+            .unwrap();
+        let mut tls = connector.connect(server_name, tcp).await.unwrap();
+        tls.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .unwrap();
+        let mut resp = vec![0u8; 128];
+        let n = tls.read(&mut resp).await.unwrap();
+        let text = String::from_utf8_lossy(&resp[..n]);
+        assert!(text.contains("FALLBACK"), "expected fallback response, got: {text}");
+    }
+
+    engine.close_all();
+}

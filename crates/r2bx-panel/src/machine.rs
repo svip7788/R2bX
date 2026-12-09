@@ -1,0 +1,155 @@
+use anyhow::{bail, Context, Result};
+use reqwest::Client as HttpClient;
+use serde::{Deserialize, Serialize};
+
+use r2bx_common::config::MachineConfig;
+
+use crate::client::build_http_client;
+use crate::ws::HandshakeResponse;
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct MachineNode {
+    pub id: i64,
+    #[serde(rename = "type", default)]
+    pub kind: String,
+    #[serde(default)]
+    pub node_type: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub proxy_protocol: bool,
+}
+
+impl MachineNode {
+    pub fn effective_type(&self) -> &str {
+        if !self.node_type.is_empty() {
+            &self.node_type
+        } else {
+            &self.kind
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct MachineBaseConfig {
+    #[serde(default)]
+    pub push_interval: u64,
+    #[serde(default)]
+    pub pull_interval: u64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct MachineNodesResponse {
+    #[serde(default)]
+    pub nodes: Vec<MachineNode>,
+    #[serde(default)]
+    pub base_config: MachineBaseConfig,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Usage {
+    pub total: u64,
+    pub used: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct NetSpeed {
+    pub in_speed: f64,
+    pub out_speed: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct V2bXStatus {
+    pub status: String,
+    pub version: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MachineStatus {
+    pub cpu: f64,
+    pub mem: Usage,
+    pub swap: Usage,
+    pub disk: Usage,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub net: Option<NetSpeed>,
+    pub v2bx: V2bXStatus,
+}
+
+pub struct MachineClient {
+    http: HttpClient,
+    pub api_host: String,
+    pub machine_id: i64,
+    pub token: String,
+}
+
+impl MachineClient {
+    pub fn new(cfg: &MachineConfig) -> Result<Self> {
+        if !cfg.enabled() {
+            bail!("machine config incomplete");
+        }
+        let http = build_http_client(&cfg.api_send_ip, cfg.timeout)?;
+        Ok(Self {
+            http,
+            api_host: cfg.api_host.trim_end_matches('/').to_string(),
+            machine_id: cfg.machine_id,
+            token: cfg.token.clone(),
+        })
+    }
+
+    fn auth_query(&self) -> [(&'static str, String); 2] {
+        [
+            ("machine_id", self.machine_id.to_string()),
+            ("token", self.token.clone()),
+        ]
+    }
+
+    pub async fn fetch_nodes(&self) -> Result<MachineNodesResponse> {
+        let url = format!("{}/api/v2/server/machine/nodes", self.api_host);
+        let resp = self
+            .http
+            .post(&url)
+            .query(&self.auth_query())
+            .send()
+            .await
+            .with_context(|| format!("POST {url}"))?;
+        let status = resp.status();
+        let body = resp.bytes().await?;
+        if !status.is_success() {
+            bail!("fetch_nodes failed: {status} {}", String::from_utf8_lossy(&body));
+        }
+        serde_json::from_slice(&body).context("decode machine nodes")
+    }
+
+    pub async fn report_status(&self, s: &MachineStatus) -> Result<()> {
+        let url = format!("{}/api/v2/server/machine/status", self.api_host);
+        let resp = self
+            .http
+            .post(&url)
+            .query(&self.auth_query())
+            .json(s)
+            .send()
+            .await
+            .with_context(|| format!("POST {url}"))?;
+        if !resp.status().is_success() {
+            bail!("report_status failed: {}", resp.status());
+        }
+        Ok(())
+    }
+
+    pub async fn handshake(&self) -> Result<HandshakeResponse> {
+        let url = format!("{}/api/v2/server/handshake", self.api_host);
+        let resp = self
+            .http
+            .post(&url)
+            .query(&self.auth_query())
+            .send()
+            .await
+            .with_context(|| format!("POST {url}"))?;
+        let status = resp.status();
+        let body = resp.bytes().await?;
+        if !status.is_success() {
+            bail!("machine handshake failed: {status} {}", String::from_utf8_lossy(&body));
+        }
+        serde_json::from_slice(&body).context("decode handshake")
+    }
+}

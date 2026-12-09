@@ -1,0 +1,237 @@
+use std::collections::HashMap;
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SecurityMode {
+    None,
+    Tls,
+    Reality,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UserInfo {
+    pub id: i64,
+    pub uuid: String,
+    #[serde(default)]
+    pub speed_limit: u64,
+    #[serde(default)]
+    pub device_limit: usize,
+    #[serde(default)]
+    pub conn_limit: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UserTraffic {
+    pub uid: i64,
+    pub upload: u64,
+    pub download: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OnlineUser {
+    pub uid: i64,
+    pub ip: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ViolationItem {
+    pub uid: i64,
+    pub kind: String,
+    pub ip: String,
+    pub dest: String,
+    pub detail: String,
+    pub at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PanelCertConfig {
+    #[serde(default)]
+    pub cert_mode: String,
+    #[serde(default)]
+    pub cert_file: String,
+    #[serde(default)]
+    pub key_file: String,
+    #[serde(default)]
+    pub cert_domain: String,
+    #[serde(default)]
+    pub provider: String,
+    #[serde(default)]
+    pub email: String,
+    #[serde(default)]
+    pub reject_unknown_sni: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DynamicSpeedLimit {
+    #[serde(default)]
+    pub enable: bool,
+    #[serde(default)]
+    pub periods: String,
+    #[serde(default)]
+    pub trigger_time: u64,
+    #[serde(default)]
+    pub trigger_speed: u64,
+    #[serde(default)]
+    pub limit_speed: u64,
+    #[serde(default)]
+    pub limit_time: u64,
+    #[serde(default)]
+    pub white_user_ids: String,
+    #[serde(default)]
+    pub global: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IPWatch {
+    #[serde(default)]
+    pub enable: bool,
+    #[serde(default)]
+    pub targets: Vec<String>,
+    #[serde(default)]
+    pub threshold: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EgressOutbound {
+    pub id: i64,
+    pub outbound: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UserEgress {
+    #[serde(default)]
+    pub outbounds: Vec<EgressOutbound>,
+    #[serde(default)]
+    pub users: HashMap<String, i64>,
+    #[serde(default)]
+    pub strict: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct RelayRule {
+    pub id: i64,
+    pub matches: Vec<String>,
+    pub outbound: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct NodeRules {
+    pub allow_bt: bool,
+    pub regexp: Vec<String>,
+    pub protocol: Vec<String>,
+    pub relay: Vec<RelayRule>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TlsSettings {
+    #[serde(default)]
+    pub server_name: String,
+    #[serde(default)]
+    pub dest: String,
+    #[serde(default, deserialize_with = "de_string_or_int")]
+    pub server_port: String,
+    #[serde(default)]
+    pub short_id: String,
+    #[serde(default)]
+    pub private_key: String,
+    #[serde(rename = "mldsa65Seed", default)]
+    pub mldsa65_seed: String,
+    #[serde(default, deserialize_with = "de_u64_or_string")]
+    pub xver: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct AnyTlsConfig {
+    pub padding_scheme: Vec<String>,
+    pub fallback_addr: String,
+    pub fallback_port: u16,
+    pub server_name: String,
+}
+
+impl AnyTlsConfig {
+    pub fn has_fallback(&self) -> bool {
+        !self.fallback_addr.is_empty() && self.fallback_port > 0
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Hysteria2Config {
+    pub ignore_client_bandwidth: bool,
+    pub up_mbps: u64,
+    pub down_mbps: u64,
+    pub obfs_type: String,
+    pub obfs_password: String,
+    pub server_name: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RealityExtraConfig {
+    #[serde(rename = "Xver", alias = "xver", default, deserialize_with = "de_u64_or_string")]
+    pub xver: u64,
+    #[serde(rename = "MinClientVer", alias = "min_client_ver", default)]
+    pub min_client_ver: String,
+    #[serde(rename = "MaxClientVer", alias = "max_client_ver", default)]
+    pub max_client_ver: String,
+    #[serde(rename = "MaxTimeDiff", alias = "max_time_diff", default)]
+    pub max_time_diff: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct VlessConfig {
+    pub flow: String,
+    pub network: String,
+    pub tls_settings: TlsSettings,
+    pub reality_config: RealityExtraConfig,
+    pub accept_proxy_protocol: bool,
+}
+
+#[derive(Debug, Clone)]
+pub enum ProtocolConfig {
+    AnyTls(AnyTlsConfig),
+    Hysteria2(Hysteria2Config),
+    Vless(VlessConfig),
+}
+
+#[derive(Debug, Clone)]
+pub struct NodeInfo {
+    pub id: i64,
+    pub node_type: String,
+    pub server_port: u16,
+    pub security: SecurityMode,
+    pub push_interval: Duration,
+    pub pull_interval: Duration,
+    pub rules: NodeRules,
+    pub cert_config: Option<PanelCertConfig>,
+    pub dynamic_speed_limit: Option<DynamicSpeedLimit>,
+    pub ip_watch: Option<IPWatch>,
+    pub conn_limit: Option<usize>,
+    pub user_egress: Option<UserEgress>,
+    pub core_hash: String,
+    pub protocol: ProtocolConfig,
+}
+
+fn de_string_or_int<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let v = serde_json::Value::deserialize(deserializer)?;
+    match v {
+        serde_json::Value::String(s) => Ok(s),
+        serde_json::Value::Number(n) => Ok(n.to_string()),
+        _ => Ok(String::new()),
+    }
+}
+
+fn de_u64_or_string<'de, D>(deserializer: D) -> Result<u64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let v = serde_json::Value::deserialize(deserializer)?;
+    match v {
+        serde_json::Value::Number(n) => Ok(n.as_u64().unwrap_or(0)),
+        serde_json::Value::String(s) => Ok(s.parse().unwrap_or(0)),
+        _ => Ok(0),
+    }
+}

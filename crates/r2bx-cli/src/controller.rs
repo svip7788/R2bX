@@ -1,0 +1,429 @@
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use tokio::sync::{mpsc, Notify};
+use tokio::task::JoinHandle;
+use tracing::{error, info, warn};
+
+use r2bx_common::config::NodeConfig;
+use r2bx_common::limiter::NodeLimiter;
+use r2bx_common::types::NodeInfo;
+use r2bx_core::Engine;
+use r2bx_panel::client::{to_fx_map, PanelClient};
+use r2bx_panel::ws::{
+    spawn_ws_client, WSDevicesData, WSEvent, WSSpeedLimitData, WSSpeedShareData, WSUserDeltaData,
+    WSUsersData, WSHandle,
+};
+
+pub struct NodeController {
+    pub tag: String,
+    engine: Arc<Engine>,
+    shutdown: Arc<Notify>,
+    ws_evt_tx: mpsc::Sender<WSEvent>,
+    task: JoinHandle<()>,
+}
+
+impl NodeController {
+    pub async fn start(
+        mut cfg: NodeConfig,
+        machine_id: i64,
+        engine: Arc<Engine>,
+        shared_ws: Option<WSHandle>,
+    ) -> Result<Self> {
+        let node_id = cfg.api.node_id;
+        let tag = format!("[{}]-{}:{}", cfg.api.api_host, cfg.api.node_type, node_id);
+        let mut client = PanelClient::new(&cfg.api, machine_id)?;
+
+        // 1. Fetch initial node info, user list, alive list
+        let info = client
+            .get_node_info()
+            .await
+            .context("initial get_node_info")?
+            .ok_or_else(|| anyhow::anyhow!("empty initial node info"))?;
+        apply_panel_cert_override(&mut cfg, &info);
+
+        let users = client
+            .get_user_list()
+            .await
+            .context("initial get_user_list")?
+            .unwrap_or_default();
+
+        let limiter = NodeLimiter::new(&cfg.options.limit_config);
+        apply_node_policies(&limiter, &info, &cfg);
+        limiter.sync_users(&users);
+
+        if let Ok(alive) = client.get_user_alive().await {
+            limiter.update_alive_counts(
+                to_fx_map(alive.alive),
+                alive.device_ipv4_prefix,
+                to_fx_map(alive.excess),
+            );
+        }
+
+        // 2. Start inbound in Rust engine
+        engine
+            .add_node(tag.clone(), &info, &cfg.options, limiter.clone())
+            .await?;
+        engine.replace_users(&tag, &users)?;
+
+        info!(
+            tag = %tag,
+            port = info.server_port,
+            users = users.len(),
+            "Node controller started"
+        );
+
+        let shutdown = Arc::new(Notify::new());
+        let (ws_evt_tx, ws_evt_rx) = mpsc::channel::<WSEvent>(128);
+
+        // Standalone mode: optionally establish per-node WebSocket
+        let own_ws = if shared_ws.is_none() {
+            match client.handshake().await {
+                Ok(hs) if hs.websocket.enabled && !hs.websocket.ws_url.is_empty() => {
+                    let (handle, mut rx) =
+                        spawn_ws_client(hs.websocket.ws_url, cfg.api.key.clone(), 0, node_id);
+                    let fwd_tx = ws_evt_tx.clone();
+                    tokio::spawn(async move {
+                        while let Some(evt) = rx.recv().await {
+                            let _ = fwd_tx.try_send(evt);
+                        }
+                    });
+                    Some(handle)
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+
+        let ws_handle = shared_ws.or(own_ws.clone());
+        let task = tokio::spawn(run_node_loop(
+            tag.clone(),
+            cfg,
+            client,
+            info,
+            engine.clone(),
+            limiter,
+            ws_handle,
+            own_ws,
+            ws_evt_rx,
+            shutdown.clone(),
+        ));
+
+        Ok(Self {
+            tag,
+            engine,
+            shutdown,
+            ws_evt_tx,
+            task,
+        })
+    }
+
+    /// Deliver a machine-level WS event routed to this node.
+    pub fn push_ws_event(&self, evt: WSEvent) {
+        let _ = self.ws_evt_tx.try_send(evt);
+    }
+
+    pub async fn close(self) {
+        self.shutdown.notify_waiters();
+        let _ = self.task.await;
+        self.engine.del_node(&self.tag);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_node_loop(
+    tag: String,
+    mut cfg: NodeConfig,
+    mut client: PanelClient,
+    mut cur_info: NodeInfo,
+    engine: Arc<Engine>,
+    limiter: Arc<NodeLimiter>,
+    ws_handle: Option<WSHandle>,
+    own_ws: Option<WSHandle>,
+    mut ws_evt_rx: mpsc::Receiver<WSEvent>,
+    shutdown: Arc<Notify>,
+) {
+    let mut push_interval = normalize_interval(cur_info.push_interval, 60);
+    let mut pull_interval = normalize_interval(cur_info.pull_interval, 60);
+    let mut push_tick = tokio::time::interval(push_interval);
+    let mut pull_tick = tokio::time::interval(pull_interval);
+    push_tick.tick().await;
+    pull_tick.tick().await;
+
+    let mut v2_report_supported = true;
+    let min_report_bytes = (cfg.options.min_report_traffic.max(0) as u64) * 1024;
+
+    loop {
+        tokio::select! {
+            _ = shutdown.notified() => break,
+            Some(evt) = ws_evt_rx.recv() => {
+                handle_ws_event(
+                    &tag,
+                    &mut cfg,
+                    &mut client,
+                    &mut cur_info,
+                    &engine,
+                    &limiter,
+                    evt,
+                ).await;
+                let new_push = normalize_interval(cur_info.push_interval, 60);
+                let new_pull = normalize_interval(cur_info.pull_interval, 60);
+                if new_push != push_interval {
+                    push_interval = new_push;
+                    push_tick = tokio::time::interval(push_interval);
+                    push_tick.tick().await;
+                }
+                if new_pull != pull_interval {
+                    pull_interval = new_pull;
+                    pull_tick = tokio::time::interval(pull_interval);
+                    pull_tick.tick().await;
+                }
+            }
+            _ = push_tick.tick() => {
+                report_cycle(
+                    &tag,
+                    &client,
+                    &engine,
+                    &limiter,
+                    ws_handle.as_ref(),
+                    min_report_bytes,
+                    &mut v2_report_supported,
+                ).await;
+            }
+            _ = pull_tick.tick() => {
+                let ws_online = ws_handle.as_ref().map(|w| w.is_connected()).unwrap_or(false);
+                // Always keep HTTP polling alive as fallback (slower when WS is online).
+                if let Ok(Some(new_info)) = client.get_node_info().await {
+                    apply_node_update(&tag, &mut cfg, &mut cur_info, new_info, &engine, &limiter).await;
+                }
+                if !ws_online {
+                    if let Ok(Some(users)) = client.get_user_list().await {
+                        let _ = engine.replace_users(&tag, &users);
+                    }
+                    if let Ok(alive) = client.get_user_alive().await {
+                        limiter.update_alive_counts(
+                            to_fx_map(alive.alive),
+                            alive.device_ipv4_prefix,
+                            to_fx_map(alive.excess),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(ws) = own_ws {
+        ws.close();
+    }
+}
+
+async fn handle_ws_event(
+    tag: &str,
+    cfg: &mut NodeConfig,
+    client: &mut PanelClient,
+    cur_info: &mut NodeInfo,
+    engine: &Arc<Engine>,
+    limiter: &Arc<NodeLimiter>,
+    evt: WSEvent,
+) {
+    match evt.event.as_str() {
+        "sync.config" => {
+            if let Some(raw_cfg) = evt.data.get("config") {
+                if let Ok(bytes) = serde_json::to_vec(raw_cfg) {
+                    if let Ok(new_info) = client.parse_ws_config(&bytes) {
+                        apply_node_update(tag, cfg, cur_info, new_info, engine, limiter).await;
+                    }
+                }
+            } else {
+                // Empty `sync.config` (e.g. after WS reconnect): pull fresh config + users via HTTP.
+                client.reset_node_cache();
+                if let Ok(Some(new_info)) = client.get_node_info().await {
+                    apply_node_update(tag, cfg, cur_info, new_info, engine, limiter).await;
+                }
+                if let Ok(Some(users)) = client.get_user_list().await {
+                    let _ = engine.replace_users(tag, &users);
+                }
+            }
+        }
+        "sync.users" => {
+            if let Ok(d) = serde_json::from_value::<WSUsersData>(evt.data) {
+                client.set_cached_users(d.users.clone());
+                let _ = engine.replace_users(tag, &d.users);
+            }
+        }
+        "sync.user.delta" => {
+            if let Ok(d) = serde_json::from_value::<WSUserDeltaData>(evt.data) {
+                match d.action.as_str() {
+                    "add" | "update" => {
+                        let _ = engine.upsert_users(tag, &d.users);
+                    }
+                    "remove" | "delete" => {
+                        let uids: Vec<i64> = d.users.iter().map(|u| u.id).collect();
+                        let _ = engine.remove_uids(tag, &uids);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        "sync.devices" => {
+            if let Ok(d) = serde_json::from_value::<WSDevicesData>(evt.data) {
+                let mut users_map = rustc_hash::FxHashMap::default();
+                for (k, v) in d.users {
+                    if let Ok(uid) = k.parse::<i64>() {
+                        users_map.insert(uid, v);
+                    }
+                }
+                let excess_fx = to_fx_map(d.excess.clone());
+                limiter.update_ws_devices(users_map, excess_fx);
+                for (uid, keys) in d.excess {
+                    let set: HashSet<String> = keys.into_iter().collect();
+                    let closed = limiter.close_user_excess_conns(uid, &set);
+                    if closed > 0 {
+                        info!(tag, uid, closed, "Kicked excess device connections");
+                    }
+                }
+            }
+        }
+        "speed.limit" => {
+            if let Ok(d) = serde_json::from_value::<WSSpeedLimitData>(evt.data) {
+                for u in d.users {
+                    limiter.apply_dynamic_speed_limit(u.id, u.limit_speed, u.limit_time);
+                }
+            }
+        }
+        "speed.share" => {
+            if let Ok(d) = serde_json::from_value::<WSSpeedShareData>(evt.data) {
+                for u in d.users {
+                    let _ = limiter.update_speed_share(u.id, u.divisor, u.ttl);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+async fn apply_node_update(
+    tag: &str,
+    cfg: &mut NodeConfig,
+    cur_info: &mut NodeInfo,
+    new_info: NodeInfo,
+    engine: &Arc<Engine>,
+    limiter: &Arc<NodeLimiter>,
+) {
+    let need_rebuild = cur_info.core_hash != new_info.core_hash;
+    apply_panel_cert_override(cfg, &new_info);
+    apply_node_policies(limiter, &new_info, cfg);
+
+    if need_rebuild {
+        info!(tag, "Core node config changed, rebuilding inbound");
+        let snapshot_users = engine.snapshot_users(tag);
+        if let Err(e) = engine
+            .add_node(tag.to_string(), &new_info, &cfg.options, limiter.clone())
+            .await
+        {
+            error!(tag, "Rebuild inbound failed: {e:#}");
+            return;
+        }
+        if !snapshot_users.is_empty() {
+            let _ = engine.replace_users(tag, &snapshot_users);
+        }
+    } else {
+        info!(tag, "Hot-reloaded node policies without rebuilding inbound");
+    }
+    *cur_info = new_info;
+}
+
+fn apply_node_policies(limiter: &NodeLimiter, info: &NodeInfo, cfg: &NodeConfig) {
+    limiter.update_rules(&info.rules);
+    limiter.update_dynamic_config(info.dynamic_speed_limit.clone());
+    limiter.update_egress(info.user_egress.as_ref());
+    if let Some(cl) = info.conn_limit {
+        limiter.set_conn_limit(cl);
+    } else {
+        limiter.set_conn_limit(cfg.options.limit_config.conn_limit);
+    }
+}
+
+fn apply_panel_cert_override(cfg: &mut NodeConfig, info: &NodeInfo) {
+    if let Some(pc) = &info.cert_config {
+        cfg.options.cert_config.cert_mode = pc.cert_mode.clone();
+        if !pc.cert_file.is_empty() {
+            cfg.options.cert_config.cert_file = pc.cert_file.clone();
+        }
+        if !pc.key_file.is_empty() {
+            cfg.options.cert_config.key_file = pc.key_file.clone();
+        }
+        if !pc.cert_domain.is_empty() {
+            cfg.options.cert_config.cert_domain = pc.cert_domain.clone();
+        }
+        cfg.options.cert_config.reject_unknown_sni = pc.reject_unknown_sni;
+    }
+}
+
+async fn report_cycle(
+    tag: &str,
+    client: &PanelClient,
+    engine: &Arc<Engine>,
+    limiter: &Arc<NodeLimiter>,
+    ws: Option<&WSHandle>,
+    min_report_bytes: u64,
+    v2_supported: &mut bool,
+) {
+    let traffic = engine.take_traffic(tag, min_report_bytes);
+    limiter.record_local_traffic(&traffic);
+    let online: HashMap<i64, Vec<String>> = limiter.take_online_users();
+    let violations = limiter.drain_violations();
+
+    if !violations.is_empty() {
+        if let Err(e) = client.report_violations(&violations).await {
+            warn!(tag, "Report violations failed: {e}");
+        }
+    }
+
+    if let Some(w) = ws {
+        if w.is_connected() && !online.is_empty() {
+            w.send_device_report(client.node_id, &online);
+        }
+    }
+
+    if traffic.is_empty() && online.is_empty() {
+        return;
+    }
+
+    if *v2_supported {
+        match client.report_v2(&traffic, &online).await {
+            Ok(()) => return,
+            Err(e) if e.is::<r2bx_panel::client::UnsupportedReportError>() => {
+                *v2_supported = false;
+            }
+            Err(e) => {
+                warn!(tag, "V2 report failed, restoring traffic: {e}");
+                engine.restore_traffic(tag, &traffic);
+                return;
+            }
+        }
+    }
+
+    if !traffic.is_empty() {
+        if let Err(e) = client.report_user_traffic_v1(&traffic).await {
+            warn!(tag, "V1 traffic report failed, restoring traffic: {e}");
+            engine.restore_traffic(tag, &traffic);
+        }
+    }
+    if !online.is_empty() {
+        if let Err(e) = client.report_online_users_v1(&online).await {
+            warn!(tag, "V1 online users report failed: {e}");
+        }
+    }
+}
+
+fn normalize_interval(d: Duration, fallback_secs: u64) -> Duration {
+    if d.is_zero() {
+        Duration::from_secs(fallback_secs)
+    } else {
+        d.max(Duration::from_secs(10))
+    }
+}

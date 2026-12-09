@@ -1,0 +1,903 @@
+pub mod brutal;
+pub mod h3_qpack;
+pub mod salamander;
+pub mod wire;
+
+use std::io;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result};
+use bytes::Bytes;
+use parking_lot::Mutex;
+use quinn::crypto::rustls::QuicServerConfig;
+use quinn::{Connection, Endpoint, EndpointConfig, ServerConfig, TransportConfig, VarInt};
+use rustc_hash::FxHashMap;
+use tokio::io::AsyncWriteExt;
+use tokio::sync::{mpsc, Notify, RwLock};
+use tokio::task::JoinHandle;
+use tracing::{debug, warn};
+
+use r2bx_common::addr::{normalize_ip, Destination, Host};
+use r2bx_common::buf_pool::PooledBuf;
+use r2bx_common::config::NodeOptions;
+use r2bx_common::limiter::{ConnGuard, LimitCheck, NodeLimiter};
+use r2bx_common::probe::{match_probe_response, PROBE_PORT};
+use r2bx_common::ratelimit::BucketHolder;
+use r2bx_common::sniffer::{sniff_tcp, sniff_udp};
+use r2bx_common::sshguard::SSH_PORT;
+use r2bx_common::types::Hysteria2Config;
+use r2bx_common::user_table::{UserSlot, UserTable};
+
+use crate::cert::build_tls_server_config;
+use crate::copy::DEFAULT_CONN_IDLE;
+use crate::outbound::{
+    bind_quic_udp_socket, bind_udp, dial_tcp, resolve_dest, send_udp_to, DialConfig,
+};
+
+use self::brutal::BrutalFactory;
+use self::h3_qpack::{
+    build_server_settings_stream, decode_qpack_headers, encode_h3_data,
+    encode_h3_response_headers, H3_FRAME_HEADERS, H3_STREAM_CONTROL, H3_STREAM_QPACK_DECODER,
+    H3_STREAM_QPACK_ENCODER,
+};
+use self::salamander::{Salamander, SalamanderUdpSocket};
+use self::wire::{
+    random_padding, read_tcp_request, read_varint, write_tcp_response, Defragger, UdpMessage,
+    FRAME_TYPE_TCP_REQUEST,
+};
+
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(6);
+const SNIFF_TIMEOUT: Duration = Duration::from_millis(200);
+const UDP_SESSION_IDLE: Duration = Duration::from_secs(60);
+const MAX_UDP_SESSIONS_PER_CONN: usize = 512;
+const MAX_H3_HEADER_FRAME: usize = 32 * 1024;
+const MAX_UNAUTH_STREAMS: u32 = 8;
+const STATUS_AUTH_OK: u16 = 233;
+const H3_ERR_NO_ERROR: u32 = 0x100;
+
+struct SharedCfg {
+    tag: String,
+    up_bps: u64,
+    down_bps: u64,
+    ignore_client_bandwidth: bool,
+    disable_sniffing: bool,
+    dial_cfg: DialConfig,
+    users: Arc<UserTable>,
+    limiter: Arc<NodeLimiter>,
+}
+
+fn build_transport_config(target_bps: Arc<AtomicU64>) -> Arc<TransportConfig> {
+    let mut tc = TransportConfig::default();
+    tc.max_idle_timeout(Some(VarInt::from_u32(60_000).into()));
+    tc.keep_alive_interval(Some(Duration::from_secs(20)));
+    tc.max_concurrent_bidi_streams(VarInt::from_u32(1024));
+    tc.max_concurrent_uni_streams(VarInt::from_u32(16));
+    tc.datagram_receive_buffer_size(Some(2 * 1024 * 1024));
+    tc.datagram_send_buffer_size(2 * 1024 * 1024);
+    // 8 MiB stream / 20 MiB connection receive windows for high-BDP links
+    tc.stream_receive_window(VarInt::from_u32(8 * 1024 * 1024));
+    tc.receive_window(VarInt::from_u32(20 * 1024 * 1024));
+    tc.congestion_controller_factory(Arc::new(BrutalFactory::new(target_bps)));
+    Arc::new(tc)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn spawn_server(
+    tag: String,
+    listen_addr: SocketAddr,
+    cfg: Hysteria2Config,
+    options: NodeOptions,
+    dial_cfg: DialConfig,
+    users: Arc<UserTable>,
+    limiter: Arc<NodeLimiter>,
+    shutdown: Arc<Notify>,
+) -> Result<JoinHandle<()>> {
+    let tls_cfg = build_tls_server_config(&options.cert_config, vec![b"h3".to_vec()])
+        .with_context(|| format!("build Hysteria2 TLS config for {tag}"))?;
+    let quic_crypto = Arc::new(
+        QuicServerConfig::try_from(tls_cfg).context("convert rustls config to QUIC config")?,
+    );
+
+    // Base server config used for endpoint creation; each accepted connection gets its own
+    // per-connection `AdaptiveBrutalController` target_bps via `incoming.accept_with(...)`.
+    let base_srv = ServerConfig::with_crypto(quic_crypto.clone());
+
+    let std_udp = bind_quic_udp_socket(listen_addr)
+        .with_context(|| format!("bind Hysteria2 UDP socket {listen_addr}"))?;
+
+    let endpoint = if cfg.obfs_type.eq_ignore_ascii_case("salamander")
+        && !cfg.obfs_password.is_empty()
+    {
+        let obfs = Salamander::new(cfg.obfs_password.as_bytes())?;
+        let raw_udp = tokio::net::UdpSocket::from_std(std_udp)
+            .context("convert Salamander UDP socket to tokio")?;
+        let wrapped = Arc::new(SalamanderUdpSocket::new(raw_udp, obfs));
+        Endpoint::new_with_abstract_socket(
+            EndpointConfig::default(),
+            Some(base_srv),
+            wrapped,
+            Arc::new(quinn::TokioRuntime),
+        )
+        .context("create Quinn endpoint with Salamander")?
+    } else {
+        // Native Quinn UDP socket with SO_REUSEPORT + 4 MiB buffers + Linux recvmmsg/sendmmsg + GSO/GRO.
+        Endpoint::new(
+            EndpointConfig::default(),
+            Some(base_srv),
+            std_udp,
+            Arc::new(quinn::TokioRuntime),
+        )
+        .context("create Quinn endpoint")?
+    };
+
+    // Panel reports up_mbps / down_mbps in Mbps; convert to bytes/sec.
+    let up_bps = cfg.up_mbps.saturating_mul(1_000_000) / 8;
+    let down_bps = cfg.down_mbps.saturating_mul(1_000_000) / 8;
+
+    let shared = Arc::new(SharedCfg {
+        tag,
+        up_bps,
+        down_bps,
+        ignore_client_bandwidth: cfg.ignore_client_bandwidth,
+        disable_sniffing: options.disable_sniffing,
+        dial_cfg,
+        users,
+        limiter,
+    });
+
+    let task = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = shutdown.notified() => {
+                    endpoint.close(VarInt::from_u32(H3_ERR_NO_ERROR), b"shutdown");
+                    break;
+                }
+                incoming = endpoint.accept() => {
+                    let Some(incoming) = incoming else { break };
+                    let target_bps = Arc::new(AtomicU64::new(0));
+                    let mut conn_srv = ServerConfig::with_crypto(quic_crypto.clone());
+                    conn_srv.transport_config(build_transport_config(target_bps.clone()));
+
+                    let shared = shared.clone();
+                    tokio::spawn(async move {
+                        let Ok(connecting) = incoming.accept_with(Arc::new(conn_srv)) else {
+                            return;
+                        };
+                        let conn = match tokio::time::timeout(HANDSHAKE_TIMEOUT, connecting).await {
+                            Ok(Ok(c)) => c,
+                            Ok(Err(e)) => {
+                                debug!(tag = %shared.tag, "hysteria2 quic handshake failed: {e}");
+                                return;
+                            }
+                            Err(_) => return,
+                        };
+                        handle_quic_conn(conn, target_bps, shared).await;
+                    });
+                }
+            }
+        }
+    });
+
+    Ok(task)
+}
+
+struct AuthState {
+    user: Option<Arc<UserSlot>>,
+    udp_started: bool,
+}
+
+async fn handle_quic_conn(
+    conn: Connection,
+    target_bps: Arc<AtomicU64>,
+    cfg: Arc<SharedCfg>,
+) {
+    let peer = conn.remote_address();
+
+    // 1. Open HTTP/3 server control stream (bounded timeout against malicious peers) and keep it
+    //    alive for the connection lifetime so clients never see H3_CLOSED_CRITICAL_STREAM.
+    let _ctrl_stream = match tokio::time::timeout(HANDSHAKE_TIMEOUT, conn.open_uni()).await {
+        Ok(Ok(mut send)) => {
+            let _ = send.write_all(&build_server_settings_stream()).await;
+            Some(send)
+        }
+        _ => return,
+    };
+
+    // 2. Drain client HTTP/3 unidirectional streams (control + QPACK encoder/decoder).
+    let uni_conn = conn.clone();
+    let uni_task = tokio::spawn(async move {
+        while let Ok(mut recv) = uni_conn.accept_uni().await {
+            tokio::spawn(async move {
+                let Ok(stype) = read_varint(&mut recv).await else {
+                    return;
+                };
+                if matches!(
+                    stype,
+                    H3_STREAM_CONTROL | H3_STREAM_QPACK_ENCODER | H3_STREAM_QPACK_DECODER
+                ) {
+                    let mut sink = [0u8; 256];
+                    while let Ok(Some(_)) = recv.read(&mut sink).await {}
+                }
+            });
+        }
+    });
+
+    let auth_state = Arc::new(RwLock::new(AuthState {
+        user: None,
+        udp_started: false,
+    }));
+    let unauth_attempts = Arc::new(AtomicU32::new(0));
+
+    // 3. Accept bidirectional streams (HTTP/3 /auth requests AND Hysteria2 0x401 TCP streams).
+    while let Ok((mut send, mut recv)) = conn.accept_bi().await {
+        let conn_c = conn.clone();
+        let auth_c = auth_state.clone();
+        let bps_c = target_bps.clone();
+        let cfg_c = cfg.clone();
+        let unauth_c = unauth_attempts.clone();
+
+        tokio::spawn(async move {
+            let first = match tokio::time::timeout(HANDSHAKE_TIMEOUT, read_varint(&mut recv)).await
+            {
+                Ok(Ok(v)) => v,
+                _ => return,
+            };
+
+            match first {
+                H3_FRAME_HEADERS => {
+                    handle_h3_request(send, recv, conn_c, peer, auth_c, bps_c, unauth_c, cfg_c)
+                        .await;
+                }
+                FRAME_TYPE_TCP_REQUEST => {
+                    let user = auth_c.read().await.user.clone();
+                    let Some(user) = user else {
+                        let _ = send.finish();
+                        if unauth_c.fetch_add(1, Ordering::Relaxed) >= MAX_UNAUTH_STREAMS {
+                            conn_c.close(VarInt::from_u32(H3_ERR_NO_ERROR), b"unauthenticated");
+                        }
+                        return;
+                    };
+                    handle_tcp_stream(conn_c, send, recv, peer.ip(), user, cfg_c).await;
+                }
+                _ => {
+                    if auth_c.read().await.user.is_none()
+                        && unauth_c.fetch_add(1, Ordering::Relaxed) >= MAX_UNAUTH_STREAMS
+                    {
+                        conn_c.close(VarInt::from_u32(H3_ERR_NO_ERROR), b"invalid frame");
+                    }
+                }
+            }
+        });
+    }
+
+    uni_task.abort();
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_h3_request(
+    mut send: quinn::SendStream,
+    mut recv: quinn::RecvStream,
+    conn: Connection,
+    peer: SocketAddr,
+    auth_state: Arc<RwLock<AuthState>>,
+    target_bps: Arc<AtomicU64>,
+    unauth_attempts: Arc<AtomicU32>,
+    cfg: Arc<SharedCfg>,
+) {
+    let Ok(frame_len_u64) = read_varint(&mut recv).await else {
+        return;
+    };
+    let frame_len = frame_len_u64 as usize;
+    if frame_len == 0 || frame_len > MAX_H3_HEADER_FRAME {
+        return;
+    }
+    let mut header_block = vec![0u8; frame_len];
+    if recv.read_exact(&mut header_block).await.is_err() {
+        return;
+    }
+    let Ok(headers) = decode_qpack_headers(&header_block) else {
+        return;
+    };
+
+    let method = headers.get(":method").map(String::as_str).unwrap_or("");
+    let authority = headers
+        .get(":authority")
+        .or_else(|| headers.get("host"))
+        .map(String::as_str)
+        .unwrap_or("");
+    let path = headers.get(":path").map(String::as_str).unwrap_or("");
+
+    let host_ok = authority == "hysteria" || authority.starts_with("hysteria:");
+    if method == "POST" && host_ok && path == "/auth" {
+        let auth_pw = headers
+            .get("hysteria-auth")
+            .map(String::as_str)
+            .unwrap_or("");
+        let client_rx: u64 = headers
+            .get("hysteria-cc-rx")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+
+        let mut st = auth_state.write().await;
+        if st.user.is_none() {
+            if let Some(user) = cfg.users.get_by_password(auth_pw) {
+                // Safe Brutal bandwidth negotiation (matches xray-core hub.go):
+                // - ignore_client_bandwidth: use server up_bps (0 = stay on BBR).
+                // - normal: only enable Brutal when BOTH server up_bps > 0 and client_rx > 0,
+                //   using min(up_bps, client_rx). Never let a client force unbounded Brutal when up_bps == 0!
+                let negotiated = if cfg.ignore_client_bandwidth {
+                    cfg.up_bps
+                } else if cfg.up_bps > 0 && client_rx > 0 {
+                    cfg.up_bps.min(client_rx)
+                } else {
+                    0
+                };
+                if negotiated > 0 {
+                    target_bps.store(negotiated, Ordering::Release);
+                }
+
+                st.user = Some(user.clone());
+                if !st.udp_started {
+                    st.udp_started = true;
+                    let udp_conn = conn.clone();
+                    let udp_cfg = cfg.clone();
+                    tokio::spawn(async move {
+                        run_udp_datagram_loop(udp_conn, peer.ip(), user, udp_cfg).await;
+                    });
+                }
+            }
+        }
+
+        if st.user.is_some() {
+            drop(st);
+            let pad = String::from_utf8(random_padding(256, 1024)).unwrap_or_default();
+            let cc_rx_str = cfg.down_bps.to_string();
+            let resp = encode_h3_response_headers(
+                STATUS_AUTH_OK,
+                &[
+                    ("hysteria-udp", "true"),
+                    ("hysteria-cc-rx", &cc_rx_str),
+                    ("hysteria-padding", &pad),
+                ],
+            );
+            let _ = send.write_all(&resp).await;
+            let _ = send.finish();
+            return;
+        }
+    }
+
+    // Masquerade 404 response for unauthenticated probes or non-auth HTTP/3 requests
+    let resp_hdr = encode_h3_response_headers(404, &[("content-type", "text/plain")]);
+    let resp_body = encode_h3_data(b"404 page not found\n");
+    let _ = send.write_all(&resp_hdr).await;
+    let _ = send.write_all(&resp_body).await;
+    let _ = send.finish();
+
+    if auth_state.read().await.user.is_none()
+        && unauth_attempts.fetch_add(1, Ordering::Relaxed) >= MAX_UNAUTH_STREAMS
+    {
+        conn.close(VarInt::from_u32(H3_ERR_NO_ERROR), b"too many failed auth");
+    }
+}
+
+async fn handle_tcp_stream(
+    conn: Connection,
+    mut send: quinn::SendStream,
+    mut recv: quinn::RecvStream,
+    client_ip: IpAddr,
+    user: Arc<UserSlot>,
+    cfg: Arc<SharedCfg>,
+) {
+    // 1. Read Hysteria2 TCPRequest (`addr_len + addr + pad_len + pad`)
+    let addr_str = match tokio::time::timeout(HANDSHAKE_TIMEOUT, read_tcp_request(&mut recv)).await
+    {
+        Ok(Ok(a)) => a,
+        _ => return,
+    };
+
+    let Some(mut dest) = parse_host_port(&addr_str) else {
+        let _ = write_tcp_response(&mut send, false, "invalid destination address").await;
+        let _ = send.finish();
+        return;
+    };
+
+    // 2. Check limiter (BT ban, device limit, excess IP, conn limit)
+    let (bucket, guard, cancel) = match cfg.limiter.check_and_register(user.uid, client_ip, true) {
+        LimitCheck::Allowed {
+            bucket,
+            guard,
+            cancel,
+        } => (bucket, guard, cancel),
+        LimitCheck::Rejected(reason) => {
+            let _ = write_tcp_response(&mut send, false, reason).await;
+            let _ = send.finish();
+            if matches!(reason, "unknown_user" | "bt_banned" | "excess_device") {
+                conn.close(VarInt::from_u32(H3_ERR_NO_ERROR), reason.as_bytes());
+            }
+            return;
+        }
+    };
+
+    // 3. Immediately respond TCPResponse OK so the client starts sending application data
+    //    (needed for SNI/HTTP/BT sniffing & HTTP latency probes).
+    if write_tcp_response(&mut send, true, "").await.is_err() {
+        return;
+    }
+
+    // 4. Peek first chunk (up to 200ms) for zero-copy sniffing and HTTP probe fast-reply
+    let mut initial = Vec::new();
+    if !cfg.disable_sniffing || dest.port == PROBE_PORT {
+        let mut pbuf = PooledBuf::acquire();
+        let peek = tokio::select! {
+            _ = cancel.notified() => return,
+            res = tokio::time::timeout(SNIFF_TIMEOUT, recv.read(&mut pbuf)) => res,
+        };
+        match peek {
+            Ok(Ok(Some(n))) if n > 0 => initial.extend_from_slice(&pbuf[..n]),
+            Ok(Ok(None)) => {
+                let _ = send.finish();
+                return;
+            }
+            _ => {}
+        }
+    }
+
+    if !cfg.disable_sniffing && !initial.is_empty() {
+        if let Some(sniff) = sniff_tcp(&initial) {
+            if sniff.protocol == "bittorrent" && !cfg.limiter.allow_bt() {
+                cfg.limiter
+                    .ban_bittorrent(user.uid, &client_ip.to_string(), &dest.to_string());
+                let _ = send.finish();
+                return;
+            }
+            if cfg.limiter.check_protocol_rule(sniff.protocol) {
+                let _ = send.finish();
+                return;
+            }
+            if let Some(dom) = sniff.domain {
+                dest.host = Host::Domain(dom);
+            }
+        }
+    }
+
+    let target_host = dest.host_str();
+    if cfg.limiter.check_domain_rule(&target_host) {
+        let _ = send.finish();
+        return;
+    }
+    if dest.port == SSH_PORT && cfg.limiter.check_ssh(user.uid, &client_ip.to_string(), &target_host)
+    {
+        let _ = send.finish();
+        return;
+    }
+
+    // Plaintext HTTP latency probe fast-reply (with keep-alive for mihomo unified-delay)
+    if dest.port == PROBE_PORT && !initial.is_empty() {
+        if let Some(first_resp) = match_probe_response(&target_host, &initial) {
+            let mut pending = initial;
+            if let Some(end) = pending.windows(4).position(|w| w == b"\r\n\r\n") {
+                pending.drain(..end + 4);
+            } else {
+                pending.clear();
+            }
+            if send.write_all(&first_resp).await.is_ok() {
+                loop {
+                    if let Some(end) = pending.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let Some(resp) = match_probe_response(&target_host, &pending[..end + 4])
+                        else {
+                            break;
+                        };
+                        pending.drain(..end + 4);
+                        if send.write_all(&resp).await.is_err() {
+                            break;
+                        }
+                        continue;
+                    }
+                    if pending.len() > 8192 {
+                        break;
+                    }
+                    let next = tokio::select! {
+                        _ = cancel.notified() => break,
+                        r = tokio::time::timeout(Duration::from_secs(30), recv.read_chunk(4096, true)) => r,
+                    };
+                    match next {
+                        Ok(Ok(Some(chunk))) if !chunk.bytes.is_empty() => {
+                            pending.extend_from_slice(&chunk.bytes);
+                        }
+                        _ => break,
+                    }
+                }
+            }
+            let _ = send.finish();
+            return;
+        }
+    }
+
+    let override_outbound = match cfg.limiter.resolve_user_egress(user.uid) {
+        Ok(Some(ob)) => Some(ob),
+        Ok(None) => cfg.limiter.match_relay_outbound(&target_host),
+        Err(()) => {
+            let _ = send.finish();
+            return;
+        }
+    };
+
+    // 5. Dial outbound TCP
+    let tcp = tokio::select! {
+        _ = cancel.notified() => return,
+        res = dial_tcp(&dest, &cfg.dial_cfg, override_outbound.as_ref()) => match res {
+            Ok(s) => s,
+            Err(e) => {
+                debug!(%dest, "hysteria2 tcp dial failed: {e}");
+                let _ = send.finish();
+                return;
+            }
+        }
+    };
+
+    let (tcp_rd, mut tcp_wr) = tcp.into_split();
+    if !initial.is_empty() {
+        user.add_up(initial.len() as u64);
+        if let Some(bh) = &bucket {
+            bh.wait(initial.len()).await;
+        }
+        if tcp_wr.write_all(&initial).await.is_err() {
+            let _ = send.finish();
+            return;
+        }
+    }
+
+    // 6. Bidirectional relay:
+    //    - Uplink uses `recv.read_chunk()` (zero-copy from Quinn, 0 bytes held when idle!)
+    //    - Downlink uses `pump_tcp_readable()` (buffer-on-read, 0 bytes held when idle, no mutex!)
+    let _guard: ConnGuard = guard;
+    let done = Arc::new(Notify::new());
+    let up_done = done.clone();
+    let up_cancel = cancel.clone();
+    let up_user = user.clone();
+    let up_bucket = bucket.clone();
+
+    let up_task = tokio::spawn(async move {
+        loop {
+            let res = tokio::select! {
+                _ = up_cancel.notified() => break,
+                _ = up_done.notified() => break,
+                r = tokio::time::timeout(DEFAULT_CONN_IDLE, recv.read_chunk(16 * 1024, true)) => r,
+            };
+            match res {
+                Ok(Ok(Some(chunk))) => {
+                    let n = chunk.bytes.len();
+                    if n == 0 {
+                        continue;
+                    }
+                    up_user.add_up(n as u64);
+                    if let Some(bh) = &up_bucket {
+                        bh.wait(n).await;
+                    }
+                    if tcp_wr.write_all(&chunk.bytes).await.is_err() {
+                        break;
+                    }
+                }
+                Ok(Ok(None)) => {
+                    let _ = tcp_wr.shutdown().await;
+                    break;
+                }
+                _ => break,
+            }
+        }
+    });
+
+    // Downlink: buffer-on-read + zero-Vec-copy directly into Quinn SendStream
+    loop {
+        tokio::select! {
+            biased;
+            _ = cancel.notified() => break,
+            r = tokio::time::timeout(DEFAULT_CONN_IDLE, tcp_rd.readable()) => {
+                if !matches!(r, Ok(Ok(()))) {
+                    break;
+                }
+            }
+        }
+        let mut buf = PooledBuf::acquire();
+        let n = match tcp_rd.try_read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+            Err(_) => break,
+        };
+        user.add_down(n as u64);
+        if let Some(bh) = &bucket {
+            bh.wait(n).await;
+        }
+        if send.write_all(&buf[..n]).await.is_err() {
+            break;
+        }
+    }
+
+    done.notify_waiters();
+    let _ = up_task.await;
+    let _ = send.finish();
+}
+
+struct UdpSession {
+    tx: mpsc::Sender<(Destination, Vec<u8>)>,
+    defragger: Defragger,
+    last_active: Instant,
+    cancel: Arc<Notify>,
+}
+
+async fn run_udp_datagram_loop(
+    conn: Connection,
+    client_ip: IpAddr,
+    user: Arc<UserSlot>,
+    cfg: Arc<SharedCfg>,
+) {
+    let sessions: Arc<Mutex<FxHashMap<u32, UdpSession>>> =
+        Arc::new(Mutex::new(FxHashMap::default()));
+
+    // Background idle cleanup for UDP sessions
+    let clean_sessions = sessions.clone();
+    let clean_conn = conn.clone();
+    let cleaner = tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(10));
+        loop {
+            tick.tick().await;
+            if clean_conn.close_reason().is_some() {
+                break;
+            }
+            let now = Instant::now();
+            let mut map = clean_sessions.lock();
+            map.retain(|_, s| {
+                if now.duration_since(s.last_active) > UDP_SESSION_IDLE || s.tx.is_closed() {
+                    s.cancel.notify_waiters();
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+    });
+
+    while let Ok(dgram) = conn.read_datagram().await {
+        let Ok(msg) = UdpMessage::parse(&dgram) else {
+            continue;
+        };
+        let session_id = msg.session_id;
+
+        // Reassemble fragments under session map lock (fast in-memory op)
+        let assembled_and_tx: Option<(UdpMessage, mpsc::Sender<(Destination, Vec<u8>)>)> = {
+            let mut map = sessions.lock();
+            if let Some(sess) = map.get_mut(&session_id) {
+                sess.last_active = Instant::now();
+                sess.defragger.feed(msg).map(|m| (m, sess.tx.clone()))
+            } else {
+                if map.len() >= MAX_UDP_SESSIONS_PER_CONN {
+                    continue;
+                }
+                let mut df = Defragger::default();
+                let maybe_complete = df.feed(msg);
+
+                // Register connection with limiter
+                let (bucket, guard, cancel) =
+                    match cfg.limiter.check_and_register(user.uid, client_ip, true) {
+                        LimitCheck::Allowed {
+                            bucket,
+                            guard,
+                            cancel,
+                        } => (bucket, guard, cancel),
+                        LimitCheck::Rejected(reason) => {
+                            if matches!(reason, "unknown_user" | "bt_banned" | "excess_device") {
+                                conn.close(VarInt::from_u32(H3_ERR_NO_ERROR), reason.as_bytes());
+                            }
+                            continue;
+                        }
+                    };
+
+                let (tx, rx) = mpsc::channel::<(Destination, Vec<u8>)>(128);
+                map.insert(
+                    session_id,
+                    UdpSession {
+                        tx: tx.clone(),
+                        defragger: df,
+                        last_active: Instant::now(),
+                        cancel: cancel.clone(),
+                    },
+                );
+
+                let s_conn = conn.clone();
+                let s_user = user.clone();
+                let s_cfg = cfg.clone();
+                let s_map = sessions.clone();
+                tokio::spawn(async move {
+                    run_udp_session_worker(
+                        session_id,
+                        client_ip,
+                        s_conn,
+                        s_user,
+                        bucket,
+                        guard,
+                        cancel,
+                        s_cfg,
+                        rx,
+                    )
+                    .await;
+                    s_map.lock().remove(&session_id);
+                });
+
+                maybe_complete.map(|m| (m, tx))
+            }
+        };
+
+        if let Some((complete, tx)) = assembled_and_tx {
+            if let Some(dest) = parse_host_port_udp(&complete.addr) {
+                let _ = tx.try_send((dest, complete.data));
+            }
+        }
+    }
+
+    cleaner.abort();
+    let mut map = sessions.lock();
+    for (_, s) in map.drain() {
+        s.cancel.notify_waiters();
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_udp_session_worker(
+    session_id: u32,
+    client_ip: IpAddr,
+    conn: Connection,
+    user: Arc<UserSlot>,
+    bucket: Option<Arc<BucketHolder>>,
+    _guard: ConnGuard,
+    cancel: Arc<Notify>,
+    cfg: Arc<SharedCfg>,
+    mut rx: mpsc::Receiver<(Destination, Vec<u8>)>,
+) {
+    // Respect per-user bind:IP egress if assigned
+    let send_ip = match cfg.limiter.resolve_user_egress(user.uid) {
+        Ok(Some(r2bx_common::outbound::ParsedOutbound::BindIp(ip))) => Some(ip),
+        Ok(_) => cfg.dial_cfg.send_ip,
+        Err(()) => return,
+    };
+    let ipv6 = send_ip.map(|ip| ip.is_ipv6()).unwrap_or(false);
+    let Ok(sock) = bind_udp(send_ip, ipv6).await else {
+        return;
+    };
+    let sock = Arc::new(sock);
+
+    // Downlink UDP reader -> fragment & send QUIC datagrams
+    let down_sock = sock.clone();
+    let down_conn = conn.clone();
+    let down_user = user.clone();
+    let down_bucket = bucket.clone();
+    let down_cancel = cancel.clone();
+    let done = Arc::new(Notify::new());
+    let down_done = done.clone();
+
+    let down_task = tokio::spawn(async move {
+        let mut next_pkt_id: u16 = 1;
+        loop {
+            let ready = tokio::select! {
+                _ = down_cancel.notified() => break,
+                _ = down_done.notified() => break,
+                r = tokio::time::timeout(UDP_SESSION_IDLE, down_sock.readable()) => r,
+            };
+            match ready {
+                Ok(Ok(())) => {}
+                _ => break,
+            }
+            // Buffer-on-read: borrow PooledBuf (16 KiB) ONLY while draining ready UDP packet,
+            // so idle UDP sessions hold 0 bytes of buffer memory instead of 64 KiB each!
+            let pkt = {
+                let mut rbuf = PooledBuf::acquire();
+                match down_sock.try_recv_from(&mut rbuf) {
+                    Ok((n, from)) => (rbuf[..n].to_vec(), from),
+                    Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+                    Err(_) => break,
+                }
+            };
+            let (data, from) = pkt;
+            let n = data.len();
+            down_user.add_down(n as u64);
+            if let Some(bh) = &down_bucket {
+                bh.wait(n).await;
+            }
+            let pkt_id = next_pkt_id;
+            next_pkt_id = next_pkt_id.wrapping_add(1).max(1);
+            let from_norm = SocketAddr::new(normalize_ip(from.ip()), from.port());
+            let msg = UdpMessage {
+                session_id,
+                packet_id: pkt_id,
+                frag_id: 0,
+                frag_count: 1,
+                addr: from_norm.to_string(),
+                data,
+            };
+            // Leave 32B headroom below max_datagram_size so QUIC can coalesce ACK/PN bytes
+            // and Salamander's 8B salt without dropping full-size first fragments.
+            let max_dgram = down_conn
+                .max_datagram_size()
+                .unwrap_or(1200)
+                .saturating_sub(32)
+                .clamp(256, 1150);
+            let frags = msg.fragment(max_dgram);
+            debug!(session_id, n, max_dgram, frag_count = frags.len(), "hysteria2 udp downlink");
+            for frag in frags {
+                if let Err(e) = down_conn.send_datagram(Bytes::from(frag.serialize())) {
+                    warn!(session_id, "hysteria2 send_datagram failed: {e}");
+                    return;
+                }
+            }
+        }
+    });
+
+    // Uplink UDP packets
+    loop {
+        let next = tokio::select! {
+            _ = cancel.notified() => break,
+            r = tokio::time::timeout(UDP_SESSION_IDLE, rx.recv()) => r,
+        };
+        let Ok(Some((dest, payload))) = next else {
+            break;
+        };
+        if !cfg.disable_sniffing {
+            if let Some(s) = sniff_udp(&payload) {
+                if s.protocol == "bittorrent" && !cfg.limiter.allow_bt() {
+                    cfg.limiter
+                        .ban_bittorrent(user.uid, &client_ip.to_string(), &dest.to_string());
+                    break;
+                }
+            }
+        }
+        let target_host = dest.host_str();
+        if cfg.limiter.check_domain_rule(&target_host) {
+            continue;
+        }
+        user.add_up(payload.len() as u64);
+        if let Some(bh) = &bucket {
+            bh.wait(payload.len()).await;
+        }
+        if let Ok(addr) = resolve_dest(&dest, cfg.dial_cfg.dns_strategy).await {
+            let _ = send_udp_to(&sock, &payload, addr).await;
+        }
+    }
+
+    done.notify_waiters();
+    let _ = down_task.await;
+}
+
+fn parse_host_port(addr: &str) -> Option<Destination> {
+    let (host, port) = split_hp(addr)?;
+    Some(Destination::tcp(host, port))
+}
+
+fn parse_host_port_udp(addr: &str) -> Option<Destination> {
+    let (host, port) = split_hp(addr)?;
+    Some(Destination::udp(host, port))
+}
+
+fn split_hp(addr: &str) -> Option<(Host, u16)> {
+    if let Ok(sa) = addr.parse::<SocketAddr>() {
+        return Some((Host::Ip(sa.ip()), sa.port()));
+    }
+    if let Some(rest) = addr.strip_prefix('[') {
+        let (h, p) = rest.split_once("]:")?;
+        let port: u16 = p.parse().ok()?;
+        let host = match h.parse::<IpAddr>() {
+            Ok(ip) => Host::Ip(ip),
+            Err(_) => Host::Domain(h.to_string()),
+        };
+        return Some((host, port));
+    }
+    let (h, p) = addr.rsplit_once(':')?;
+    let port: u16 = p.parse().ok()?;
+    let host = match h.parse::<IpAddr>() {
+        Ok(ip) => Host::Ip(ip),
+        Err(_) => Host::Domain(h.to_string()),
+    };
+    Some((host, port))
+}

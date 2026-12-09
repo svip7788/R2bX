@@ -1,0 +1,28 @@
+{
+  "Log": {
+    "Level": "warning",
+    "Output": ""
+  },
+  "Nodes": [
+    {
+      "ApiHost": "https://panel.example.com",
+      "ApiKey": "your-panel-key",
+      "NodeID": 1,
+      "NodeType": "vless",
+      "Timeout": 30,
+      "ListenIP": "0.0.0.0",
+      "SendIP": "0.0.0.0",
+      "DeviceOnlineMinTraffic": 200,
+      "MinReportTraffic": 0,
+      "EnableProxyProtocol": false,
+      "DisableSniffing": false,
+      "CertConfig": {
+        "CertMode": "self",
+        "RejectUnknownSni": false,
+        "CertDomain": "localhost",
+        "CertFile": "/etc/R2bX/node-1.crt",
+        "KeyFile": "/etc/R2bX/node-1.key"
+      }
+    }
+  ]
+}

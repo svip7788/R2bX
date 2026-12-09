@@ -1,0 +1,1442 @@
+pub mod reality;
+pub mod vision;
+pub mod wire;
+
+use std::collections::HashMap;
+use std::io;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use parking_lot::Mutex;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio::sync::Notify;
+use tokio::task::JoinHandle;
+use tokio_rustls::TlsAcceptor;
+use tracing::{debug, warn};
+
+use r2bx_common::addr::{normalize_ip, Host};
+use r2bx_common::buf_pool::PooledBuf;
+use r2bx_common::config::NodeOptions;
+use r2bx_common::limiter::{ConnGuard, LimitCheck, NodeLimiter};
+use r2bx_common::probe::{match_probe_response, PROBE_PORT};
+use r2bx_common::ratelimit::BucketHolder;
+use r2bx_common::sniffer::{sniff_tcp, sniff_udp};
+use r2bx_common::sshguard::SSH_PORT;
+use r2bx_common::types::{SecurityMode, VlessConfig};
+use r2bx_common::user_table::{UserSlot, UserTable};
+
+use crate::cert::build_tls_server_config;
+use crate::copy::DEFAULT_CONN_IDLE;
+use crate::outbound::{
+    bind_tcp_listener, bind_udp, dial_tcp, resolve_dest, send_udp_to, DialConfig,
+};
+use crate::proxy_proto::read_proxy_protocol;
+
+use self::reality::{accept_reality, RealityAccept, RealityConfig, RealityReadHalf, RealityWriteHalf};
+use self::vision::{VisionPadder, VisionTlsFilter, VisionUnpadder};
+use self::wire::{
+    encode_xudp_response, read_vless_request, try_parse_xudp_frame, CMD_MUX, CMD_TCP, CMD_UDP,
+    MUX_STATUS_END, MUX_STATUS_KEEPALIVE, MUX_STATUS_NEW, VLESS_RESPONSE_HEADER,
+};
+
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(6);
+const SNIFF_TIMEOUT: Duration = Duration::from_millis(200);
+const UDP_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+const PROBE_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_XUDP_SESSIONS: usize = 64;
+const MAX_UDP_PENDING_BUF: usize = 128 * 1024;
+
+enum VlessTransport {
+    Reality(Arc<RealityConfig>),
+    Tls(TlsAcceptor),
+    Plain,
+}
+
+struct SharedCfg {
+    tag: String,
+    transport: VlessTransport,
+    enable_proxy_protocol: bool,
+    disable_sniffing: bool,
+    dial_cfg: DialConfig,
+    users: Arc<UserTable>,
+    limiter: Arc<NodeLimiter>,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn spawn_server(
+    tag: String,
+    listen_addr: SocketAddr,
+    security: SecurityMode,
+    cfg: VlessConfig,
+    options: NodeOptions,
+    dial_cfg: DialConfig,
+    users: Arc<UserTable>,
+    limiter: Arc<NodeLimiter>,
+    shutdown: Arc<Notify>,
+) -> Result<JoinHandle<()>> {
+    let transport = match security {
+        SecurityMode::Reality => {
+            if !cfg.tls_settings.mldsa65_seed.trim().is_empty() {
+                warn!(
+                    tag = %tag,
+                    "REALITY mldsa65Seed is configured on panel but ML-DSA-65 cert extension is not enabled in Rust core"
+                );
+            }
+            let rc = RealityConfig::from_panel_settings(&cfg.tls_settings, &cfg.reality_config)
+                .with_context(|| format!("build REALITY config for {tag}"))?;
+            VlessTransport::Reality(Arc::new(rc))
+        }
+        SecurityMode::Tls => {
+            let tls_cfg = build_tls_server_config(&options.cert_config, Vec::new())
+                .with_context(|| format!("build VLESS TLS config for {tag}"))?;
+            VlessTransport::Tls(TlsAcceptor::from(tls_cfg))
+        }
+        SecurityMode::None => VlessTransport::Plain,
+    };
+
+    let listener = bind_tcp_listener(listen_addr)
+        .with_context(|| format!("bind VLESS TCP listener {listen_addr}"))?;
+
+    let shared = Arc::new(SharedCfg {
+        tag,
+        transport,
+        enable_proxy_protocol: options.enable_proxy_protocol || cfg.accept_proxy_protocol,
+        disable_sniffing: options.disable_sniffing,
+        dial_cfg,
+        users,
+        limiter,
+    });
+
+    let task = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = shutdown.notified() => break,
+                res = listener.accept() => {
+                    match res {
+                        Ok((mut tcp, mut peer)) => {
+                            let _ = tcp.set_nodelay(true);
+                            let shared = shared.clone();
+                            tokio::spawn(async move {
+                                if shared.enable_proxy_protocol {
+                                    match tokio::time::timeout(
+                                        HANDSHAKE_TIMEOUT,
+                                        read_proxy_protocol(&mut tcp, peer),
+                                    ).await {
+                                        Ok(Ok(real)) => peer = real,
+                                        _ => return,
+                                    }
+                                }
+                                if let Err(e) = handle_conn(tcp, peer, shared).await {
+                                    debug!(%peer, "vless conn ended: {e}");
+                                }
+                            });
+                        }
+                        Err(e) => {
+                            warn!(tag = %shared.tag, "vless accept error: {e}");
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    Ok(task)
+}
+
+async fn handle_conn(tcp: TcpStream, peer: SocketAddr, cfg: Arc<SharedCfg>) -> io::Result<()> {
+    match &cfg.transport {
+        VlessTransport::Reality(rc) => {
+            // Note: handshake timeout is enforced INSIDE `accept_reality` so fallback relays
+            // to `dest` are never prematurely cut off after 6 seconds.
+            match accept_reality(tcp, peer, rc, &cfg.dial_cfg).await? {
+                RealityAccept::Authenticated(stream) => {
+                    handle_reality_vless(stream.reader, stream.writer, peer.ip(), cfg).await
+                }
+                RealityAccept::FallbackDone => Ok(()),
+            }
+        }
+        VlessTransport::Tls(acceptor) => {
+            let tls = tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(tcp))
+                .await
+                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "tls accept timeout"))??;
+            handle_generic_vless(tls, peer.ip(), cfg).await
+        }
+        VlessTransport::Plain => handle_generic_vless(tcp, peer.ip(), cfg).await,
+    }
+}
+
+/// Adapter so `read_vless_request` can read the VLESS header cleanly from `RealityReadHalf`.
+struct RealityHeaderReader<'a> {
+    half: &'a mut RealityReadHalf,
+    buf: Vec<u8>,
+    pos: usize,
+}
+
+impl<'a> RealityHeaderReader<'a> {
+    fn new(half: &'a mut RealityReadHalf) -> Self {
+        Self {
+            half,
+            buf: Vec::new(),
+            pos: 0,
+        }
+    }
+
+    async fn read_u8(&mut self) -> io::Result<u8> {
+        let mut b = [0u8; 1];
+        self.read_exact(&mut b).await?;
+        Ok(b[0])
+    }
+
+    async fn read_exact(&mut self, dst: &mut [u8]) -> io::Result<()> {
+        let mut off = 0;
+        while off < dst.len() {
+            if self.pos < self.buf.len() {
+                let take = (self.buf.len() - self.pos).min(dst.len() - off);
+                dst[off..off + take].copy_from_slice(&self.buf[self.pos..self.pos + take]);
+                self.pos += take;
+                off += take;
+                continue;
+            }
+            let mut tmp = PooledBuf::acquire();
+            let n = self.half.read_chunk(&mut tmp).await?;
+            if n == 0 {
+                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "eof reading vless header"));
+            }
+            self.buf.clear();
+            self.buf.extend_from_slice(&tmp[..n]);
+            self.pos = 0;
+        }
+        Ok(())
+    }
+
+    fn take_leftover(self) -> Vec<u8> {
+        if self.pos < self.buf.len() {
+            self.buf[self.pos..].to_vec()
+        } else {
+            Vec::new()
+        }
+    }
+}
+
+async fn read_vless_req_from_reality(
+    hr: &mut RealityHeaderReader<'_>,
+) -> io::Result<wire::VlessRequest> {
+    let ver = hr.read_u8().await?;
+    if ver != wire::VLESS_VERSION {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "bad vless version"));
+    }
+    let mut uuid = [0u8; 16];
+    hr.read_exact(&mut uuid).await?;
+    let addons_len = hr.read_u8().await? as usize;
+    let mut addons = vec![0u8; addons_len];
+    if addons_len > 0 {
+        hr.read_exact(&mut addons).await?;
+    }
+    let command = hr.read_u8().await?;
+
+    // Reconstruct a minimal slice for `wire::read_vless_request` so protobuf parsing is shared.
+    let mut buf = Vec::with_capacity(64 + addons_len);
+    buf.push(ver);
+    buf.extend_from_slice(&uuid);
+    buf.push(addons_len as u8);
+    buf.extend_from_slice(&addons);
+    buf.push(command);
+    if command == CMD_TCP || command == CMD_UDP {
+        let mut port_atyp = [0u8; 3];
+        hr.read_exact(&mut port_atyp).await?;
+        buf.extend_from_slice(&port_atyp);
+        match port_atyp[2] {
+            1 => {
+                let mut ip = [0u8; 4];
+                hr.read_exact(&mut ip).await?;
+                buf.extend_from_slice(&ip);
+            }
+            2 => {
+                let len = hr.read_u8().await?;
+                buf.push(len);
+                let mut d = vec![0u8; len as usize];
+                hr.read_exact(&mut d).await?;
+                buf.extend_from_slice(&d);
+            }
+            3 => {
+                let mut ip = [0u8; 16];
+                hr.read_exact(&mut ip).await?;
+                buf.extend_from_slice(&ip);
+            }
+            _ => return Err(io::Error::new(io::ErrorKind::InvalidData, "bad vless atyp")),
+        }
+    }
+    let mut slice = buf.as_slice();
+    read_vless_request(&mut slice).await
+}
+
+/// Full VLESS + REALITY + XTLS-Vision handler (supports safe outer-TLS unwrap into raw TCP direct copy!).
+async fn handle_reality_vless(
+    mut r_rd: RealityReadHalf,
+    mut r_wr: RealityWriteHalf,
+    client_ip: IpAddr,
+    cfg: Arc<SharedCfg>,
+) -> io::Result<()> {
+    let mut hr = RealityHeaderReader::new(&mut r_rd);
+    let mut req = tokio::time::timeout(HANDSHAKE_TIMEOUT, read_vless_req_from_reality(&mut hr))
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "vless header timeout"))??;
+    let first_raw = hr.take_leftover();
+
+    if !req.is_valid_flow() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("unknown vless flow: {}", req.flow),
+        ));
+    }
+
+    let Some(user) = cfg.users.get_by_uuid16(&req.uuid) else {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "invalid vless uuid"));
+    };
+
+    let (bucket, guard, cancel) = match cfg.limiter.check_and_register(user.uid, client_ip, true) {
+        LimitCheck::Allowed {
+            bucket,
+            guard,
+            cancel,
+        } => (bucket, guard, cancel),
+        LimitCheck::Rejected(reason) => {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, reason));
+        }
+    };
+
+    let is_vision = req.is_vision();
+
+    if req.command == CMD_UDP {
+        if req.flow == "xtls-rprx-vision" && req.dest.port == 443 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "xtls-rprx-vision rejects UDP/443 (use xtls-rprx-vision-udp443)",
+            ));
+        }
+        return handle_reality_udp(
+            r_rd, r_wr, first_raw, req.dest, client_ip, user, bucket, guard, cancel, cfg,
+        )
+        .await;
+    }
+    if req.command == CMD_MUX {
+        return handle_reality_xudp(
+            r_rd, r_wr, first_raw, req.uuid, is_vision, client_ip, user, bucket, guard, cancel, cfg,
+        )
+        .await;
+    }
+    if req.command != CMD_TCP {
+        return Err(io::Error::new(io::ErrorKind::Unsupported, "unsupported vless command"));
+    }
+
+    let tls_filter = Arc::new(Mutex::new(VisionTlsFilter::default()));
+    let mut unpadder = VisionUnpadder::new(req.uuid);
+
+    // 1. Obtain initial uplink payload (unpadding Vision block if needed) for sniffing / probe
+    let mut initial_plain = Vec::new();
+    let mut initial_direct_leftover = Vec::new();
+
+    if !first_raw.is_empty() {
+        if is_vision {
+            let (u, l) = unpadder.unpad(&first_raw);
+            initial_plain.extend_from_slice(&u);
+            initial_direct_leftover.extend_from_slice(&l);
+            if unpadder.switch_to_direct {
+                r_rd.switch_to_direct();
+            }
+        } else {
+            initial_plain.extend_from_slice(&first_raw);
+        }
+    }
+
+    // Also peek if first Vision padding block had `content_len == 0` (empty padding hiding VLESS header).
+    if initial_plain.is_empty()
+        && (!cfg.disable_sniffing || req.dest.port == PROBE_PORT || is_vision)
+    {
+        let mut pbuf = PooledBuf::acquire();
+        let peek = tokio::select! {
+            _ = cancel.notified() => return Ok(()),
+            res = tokio::time::timeout(SNIFF_TIMEOUT, r_rd.read_chunk(&mut pbuf)) => res,
+        };
+        if let Ok(Ok(n)) = peek {
+            if n == 0 {
+                return Ok(());
+            }
+            if is_vision {
+                let (u, l) = unpadder.unpad(&pbuf[..n]);
+                initial_plain.extend_from_slice(&u);
+                initial_direct_leftover.extend_from_slice(&l);
+                if unpadder.switch_to_direct {
+                    r_rd.switch_to_direct();
+                }
+            } else {
+                initial_plain.extend_from_slice(&pbuf[..n]);
+            }
+        }
+    }
+
+    if is_vision && !initial_plain.is_empty() {
+        tls_filter.lock().filter(&initial_plain);
+    }
+
+    // 2. Zero-copy first-packet sniffing + BT/domain/SSH checks
+    if !cfg.disable_sniffing && !initial_plain.is_empty() {
+        if let Some(sniff) = sniff_tcp(&initial_plain) {
+            if sniff.protocol == "bittorrent" && !cfg.limiter.allow_bt() {
+                cfg.limiter
+                    .ban_bittorrent(user.uid, &client_ip.to_string(), &req.dest.to_string());
+                return Ok(());
+            }
+            if cfg.limiter.check_protocol_rule(sniff.protocol) {
+                return Ok(());
+            }
+            if let Some(dom) = sniff.domain {
+                req.dest.host = Host::Domain(dom);
+            }
+        }
+    }
+
+    let target_host = req.dest.host_str();
+    if cfg.limiter.check_domain_rule(&target_host) {
+        return Ok(());
+    }
+    if req.dest.port == SSH_PORT
+        && cfg
+            .limiter
+            .check_ssh(user.uid, &client_ip.to_string(), &target_host)
+    {
+        return Ok(());
+    }
+
+    // 3. Plaintext HTTP latency probe fast-reply (supports HTTP/1.1 keep-alive for mihomo unified-delay)
+    if req.dest.port == PROBE_PORT && !initial_plain.is_empty() {
+        if let Some(resp) = match_probe_response(&target_host, &initial_plain) {
+            let mut padder = VisionPadder::new(req.uuid);
+            let mut out = VLESS_RESPONSE_HEADER.to_vec();
+            if is_vision {
+                let mut f = tls_filter.lock();
+                f.packets_remaining = 0; // non-TLS probe -> CMD_PADDING_END immediately
+                out.extend_from_slice(&padder.pad(&resp, &f));
+            } else {
+                out.extend_from_slice(&resp);
+            }
+            if r_wr.write_all_data(&out).await.is_ok() {
+                // Keep-alive loop: handle follow-up probes on the same connection
+                loop {
+                    let ready = tokio::select! {
+                        _ = cancel.notified() => break,
+                        r = tokio::time::timeout(PROBE_KEEPALIVE_TIMEOUT, r_rd.wait_readable()) => r,
+                    };
+                    if !matches!(ready, Ok(Ok(()))) {
+                        break;
+                    }
+                    let mut pbuf = PooledBuf::acquire();
+                    let n = match tokio::time::timeout(
+                        PROBE_KEEPALIVE_TIMEOUT,
+                        r_rd.read_chunk(&mut pbuf),
+                    )
+                    .await
+                    {
+                        Ok(Ok(n)) if n > 0 => n,
+                        _ => break,
+                    };
+                    let next_plain = if is_vision && unpadder.within_padding {
+                        let (u, _) = unpadder.unpad(&pbuf[..n]);
+                        u
+                    } else {
+                        pbuf[..n].to_vec()
+                    };
+                    if next_plain.is_empty() {
+                        continue;
+                    }
+                    let Some(next_resp) = match_probe_response(&target_host, &next_plain) else {
+                        break;
+                    };
+                    if r_wr.write_all_data(&next_resp).await.is_err() {
+                        break;
+                    }
+                }
+            }
+            let _ = r_wr.shutdown().await;
+            return Ok(());
+        }
+    }
+
+    // 4. Per-user egress / relay outbound resolution
+    let override_outbound = match cfg.limiter.resolve_user_egress(user.uid) {
+        Ok(Some(ob)) => Some(ob),
+        Ok(None) => cfg.limiter.match_relay_outbound(&target_host),
+        Err(()) => return Ok(()),
+    };
+
+    // 5. Dial outbound TCP
+    let tcp = tokio::select! {
+        _ = cancel.notified() => return Ok(()),
+        res = dial_tcp(&req.dest, &cfg.dial_cfg, override_outbound.as_ref()) => match res {
+            Ok(s) => s,
+            Err(e) => {
+                debug!(dest = %req.dest, "vless dial failed: {e}");
+                return Ok(());
+            }
+        }
+    };
+
+    let (tcp_rd, mut tcp_wr) = tcp.into_split();
+
+    // Flush initial uplink payload
+    if !initial_plain.is_empty() {
+        user.add_up(initial_plain.len() as u64);
+        if let Some(bh) = &bucket {
+            bh.wait(initial_plain.len()).await;
+        }
+        tcp_wr.write_all(&initial_plain).await?;
+    }
+    if !initial_direct_leftover.is_empty() {
+        user.add_up(initial_direct_leftover.len() as u64);
+        if let Some(bh) = &bucket {
+            bh.wait(initial_direct_leftover.len()).await;
+        }
+        tcp_wr.write_all(&initial_direct_leftover).await?;
+    }
+
+    // 6. Bidirectional relay with XTLS-Vision padding/unpadding & zero-unsafe direct-copy switch!
+    let _guard: ConnGuard = guard;
+    let done = Arc::new(Notify::new());
+    let up_err = Arc::new(Notify::new());
+    let up_done = done.clone();
+    let up_err_tx = up_err.clone();
+    let up_cancel = cancel.clone();
+    let up_user = user.clone();
+    let up_bucket = bucket.clone();
+    let up_filter = tls_filter.clone();
+
+    let up_task = tokio::spawn(async move {
+        loop {
+            // Wait for socket/plaintext readiness BEFORE borrowing PooledBuf (0 idle RAM in BOTH
+            // encrypted and direct modes!)
+            let ready = tokio::select! {
+                biased;
+                _ = up_cancel.notified() => break,
+                _ = up_done.notified() => break,
+                r = tokio::time::timeout(DEFAULT_CONN_IDLE, r_rd.wait_readable()) => r,
+            };
+            if !matches!(ready, Ok(Ok(()))) {
+                up_err_tx.notify_waiters();
+                break;
+            }
+            let mut buf = PooledBuf::acquire();
+            let res = tokio::select! {
+                biased;
+                _ = up_cancel.notified() => break,
+                _ = up_done.notified() => break,
+                r = tokio::time::timeout(DEFAULT_CONN_IDLE, r_rd.read_chunk(&mut buf)) => r,
+            };
+            let n = match res {
+                Ok(Ok(0)) => {
+                    // Clean client half-close FIN: shut down upstream write side, let downlink finish
+                    let _ = tcp_wr.shutdown().await;
+                    break;
+                }
+                Ok(Ok(n)) => n,
+                Ok(Err(ref e)) if e.kind() == io::ErrorKind::WouldBlock => continue,
+                _ => {
+                    // Abrupt error/reset/timeout: wake downlink immediately so ConnGuard isn't held
+                    up_err_tx.notify_waiters();
+                    break;
+                }
+            };
+
+            if is_vision && unpadder.within_padding {
+                let (plain, leftover) = unpadder.unpad(&buf[..n]);
+                if unpadder.switch_to_direct {
+                    r_rd.switch_to_direct();
+                }
+                if !plain.is_empty() {
+                    up_filter.lock().filter(&plain);
+                    up_user.add_up(plain.len() as u64);
+                    if let Some(bh) = &up_bucket {
+                        bh.wait(plain.len()).await;
+                    }
+                    if tcp_wr.write_all(&plain).await.is_err() {
+                        up_err_tx.notify_waiters();
+                        break;
+                    }
+                }
+                if !leftover.is_empty() {
+                    up_user.add_up(leftover.len() as u64);
+                    if let Some(bh) = &up_bucket {
+                        bh.wait(leftover.len()).await;
+                    }
+                    if tcp_wr.write_all(&leftover).await.is_err() {
+                        up_err_tx.notify_waiters();
+                        break;
+                    }
+                }
+            } else {
+                if is_vision {
+                    up_filter.lock().filter(&buf[..n]);
+                }
+                up_user.add_up(n as u64);
+                if let Some(bh) = &up_bucket {
+                    bh.wait(n).await;
+                }
+                if tcp_wr.write_all(&buf[..n]).await.is_err() {
+                    up_err_tx.notify_waiters();
+                    break;
+                }
+            }
+        }
+    });
+
+    // Downlink: buffer-on-read + VLESS response header + XTLS-Vision padding & direct switch
+    let mut padder = VisionPadder::new(req.uuid);
+    let mut sent_resp_hdr = false;
+    loop {
+        tokio::select! {
+            biased;
+            _ = cancel.notified() => break,
+            _ = up_err.notified() => break,
+            r = tokio::time::timeout(DEFAULT_CONN_IDLE, tcp_rd.readable()) => {
+                if !matches!(r, Ok(Ok(()))) {
+                    break;
+                }
+            }
+        }
+        let mut buf = PooledBuf::acquire();
+        let n = match tcp_rd.try_read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+            Err(_) => break,
+        };
+        user.add_down(n as u64);
+        if let Some(bh) = &bucket {
+            bh.wait(n).await;
+        }
+
+        if is_vision && padder.is_padding {
+            let wire_payload = {
+                let mut f = tls_filter.lock();
+                f.filter(&buf[..n]);
+                padder.pad(&buf[..n], &f)
+            };
+            let to_send = if !sent_resp_hdr {
+                sent_resp_hdr = true;
+                let mut v = Vec::with_capacity(2 + wire_payload.len());
+                v.extend_from_slice(&VLESS_RESPONSE_HEADER);
+                v.extend_from_slice(&wire_payload);
+                v
+            } else {
+                wire_payload
+            };
+            if r_wr.write_all_data(&to_send).await.is_err() {
+                break;
+            }
+            if padder.switch_to_direct_after_write {
+                padder.switch_to_direct_after_write = false;
+                r_wr.switch_to_direct();
+            }
+        } else if !sent_resp_hdr {
+            sent_resp_hdr = true;
+            let mut v = Vec::with_capacity(2 + n);
+            v.extend_from_slice(&VLESS_RESPONSE_HEADER);
+            v.extend_from_slice(&buf[..n]);
+            if r_wr.write_all_data(&v).await.is_err() {
+                break;
+            }
+        } else if r_wr.write_all_data(&buf[..n]).await.is_err() {
+            break;
+        }
+    }
+
+    done.notify_waiters();
+    let _ = up_task.await;
+    let _ = r_wr.shutdown().await;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_reality_udp(
+    mut r_rd: RealityReadHalf,
+    mut r_wr: RealityWriteHalf,
+    initial_buf: Vec<u8>,
+    dest: r2bx_common::addr::Destination,
+    client_ip: IpAddr,
+    user: Arc<UserSlot>,
+    bucket: Option<Arc<BucketHolder>>,
+    _guard: ConnGuard,
+    cancel: Arc<Notify>,
+    cfg: Arc<SharedCfg>,
+) -> io::Result<()> {
+    let target_host = dest.host_str();
+    if cfg.limiter.check_domain_rule(&target_host) {
+        return Ok(());
+    }
+    let send_ip = match cfg.limiter.resolve_user_egress(user.uid) {
+        Ok(Some(r2bx_common::outbound::ParsedOutbound::BindIp(ip))) => Some(ip),
+        Ok(_) => cfg.dial_cfg.send_ip,
+        Err(()) => return Ok(()),
+    };
+    let target_addr = resolve_dest(&dest, cfg.dial_cfg.dns_strategy)
+        .await
+        .map_err(|e| io::Error::other(e.to_string()))?;
+    let ipv6 = send_ip.map(|ip| ip.is_ipv6()).unwrap_or(false);
+    let sock = Arc::new(bind_udp(send_ip, ipv6).await?);
+
+    let done = Arc::new(Notify::new());
+    let down_done = done.clone();
+    let down_cancel = cancel.clone();
+    let down_sock = sock.clone();
+    let down_user = user.clone();
+    let down_bucket = bucket.clone();
+
+    let down_task = tokio::spawn(async move {
+        let mut sent_hdr = false;
+        loop {
+            let ready = tokio::select! {
+                _ = down_cancel.notified() => break,
+                _ = down_done.notified() => break,
+                r = tokio::time::timeout(UDP_IDLE_TIMEOUT, down_sock.readable()) => r,
+            };
+            if !matches!(ready, Ok(Ok(()))) {
+                break;
+            }
+            let pkt = {
+                let mut rbuf = PooledBuf::acquire();
+                match down_sock.try_recv_from(&mut rbuf) {
+                    Ok((n, _)) => rbuf[..n].to_vec(),
+                    Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+                    Err(_) => break,
+                }
+            };
+            if pkt.len() > u16::MAX as usize {
+                continue;
+            }
+            down_user.add_down(pkt.len() as u64);
+            if let Some(bh) = &down_bucket {
+                bh.wait(pkt.len()).await;
+            }
+            let mut out = Vec::with_capacity(4 + pkt.len());
+            if !sent_hdr {
+                sent_hdr = true;
+                out.extend_from_slice(&VLESS_RESPONSE_HEADER);
+            }
+            out.extend_from_slice(&(pkt.len() as u16).to_be_bytes());
+            out.extend_from_slice(&pkt);
+            if r_wr.write_all_data(&out).await.is_err() {
+                break;
+            }
+        }
+        let _ = r_wr.shutdown().await;
+    });
+
+    // Uplink VLESS UDP framing: `[2B BE len][payload]`
+    let mut pending = initial_buf;
+    loop {
+        while pending.len() >= 2 {
+            let plen = u16::from_be_bytes([pending[0], pending[1]]) as usize;
+            if pending.len() < 2 + plen {
+                break;
+            }
+            let payload = pending[2..2 + plen].to_vec();
+            pending.drain(..2 + plen);
+            if !cfg.disable_sniffing {
+                if let Some(s) = sniff_udp(&payload) {
+                    if s.protocol == "bittorrent" && !cfg.limiter.allow_bt() {
+                        cfg.limiter
+                            .ban_bittorrent(user.uid, &client_ip.to_string(), &dest.to_string());
+                        done.notify_waiters();
+                        let _ = down_task.await;
+                        return Ok(());
+                    }
+                }
+            }
+            user.add_up(payload.len() as u64);
+            if let Some(bh) = &bucket {
+                bh.wait(payload.len()).await;
+            }
+            let _ = send_udp_to(&sock, &payload, target_addr).await;
+        }
+        if pending.len() > MAX_UDP_PENDING_BUF {
+            break;
+        }
+        let ready = tokio::select! {
+            _ = cancel.notified() => break,
+            r = tokio::time::timeout(UDP_IDLE_TIMEOUT, r_rd.wait_readable()) => r,
+        };
+        if !matches!(ready, Ok(Ok(()))) {
+            break;
+        }
+        let mut rbuf = PooledBuf::acquire();
+        let res = tokio::select! {
+            _ = cancel.notified() => break,
+            r = tokio::time::timeout(UDP_IDLE_TIMEOUT, r_rd.read_chunk(&mut rbuf)) => r,
+        };
+        match res {
+            Ok(Ok(0)) | Err(_) => break,
+            Ok(Ok(n)) => pending.extend_from_slice(&rbuf[..n]),
+            Ok(Err(_)) => break,
+        }
+    }
+
+    done.notify_waiters();
+    let _ = down_task.await;
+    Ok(())
+}
+
+/// Xray XUDP (`CMD_MUX = 3`) over REALITY (supports both Vision-padded and plain XUDP).
+/// Real Xray-core clients with `flow = "xtls-rprx-vision"` route ALL UDP (including DNS) via XUDP!
+#[allow(clippy::too_many_arguments)]
+async fn handle_reality_xudp(
+    mut r_rd: RealityReadHalf,
+    mut r_wr: RealityWriteHalf,
+    first_raw: Vec<u8>,
+    user_uuid: [u8; 16],
+    is_vision: bool,
+    client_ip: IpAddr,
+    user: Arc<UserSlot>,
+    bucket: Option<Arc<BucketHolder>>,
+    _guard: ConnGuard,
+    cancel: Arc<Notify>,
+    cfg: Arc<SharedCfg>,
+) -> io::Result<()> {
+    let send_ip = match cfg.limiter.resolve_user_egress(user.uid) {
+        Ok(Some(r2bx_common::outbound::ParsedOutbound::BindIp(ip))) => Some(ip),
+        Ok(_) => cfg.dial_cfg.send_ip,
+        Err(()) => return Ok(()),
+    };
+    let ipv6 = send_ip.map(|ip| ip.is_ipv6()).unwrap_or(false);
+    let sock = Arc::new(bind_udp(send_ip, ipv6).await?);
+
+    let tls_filter = Arc::new(Mutex::new(VisionTlsFilter::default()));
+    let peer_sessions: Arc<Mutex<HashMap<SocketAddr, u16>>> = Arc::new(Mutex::new(HashMap::new()));
+    let last_sid = Arc::new(AtomicU16::new(0));
+
+    let done = Arc::new(Notify::new());
+    let down_done = done.clone();
+    let down_cancel = cancel.clone();
+    let down_sock = sock.clone();
+    let down_user = user.clone();
+    let down_bucket = bucket.clone();
+    let down_filter = tls_filter.clone();
+    let down_peers = peer_sessions.clone();
+    let down_last_sid = last_sid.clone();
+
+    let down_task = tokio::spawn(async move {
+        let mut padder = VisionPadder::new(user_uuid);
+        let mut sent_hdr = false;
+        loop {
+            let ready = tokio::select! {
+                _ = down_cancel.notified() => break,
+                _ = down_done.notified() => break,
+                r = tokio::time::timeout(UDP_IDLE_TIMEOUT, down_sock.readable()) => r,
+            };
+            if !matches!(ready, Ok(Ok(()))) {
+                break;
+            }
+            let (pkt, from) = {
+                let mut rbuf = PooledBuf::acquire();
+                match down_sock.try_recv_from(&mut rbuf) {
+                    Ok((n, addr)) => (rbuf[..n].to_vec(), addr),
+                    Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+                    Err(_) => break,
+                }
+            };
+            if pkt.len() > u16::MAX as usize {
+                continue;
+            }
+            down_user.add_down(pkt.len() as u64);
+            if let Some(bh) = &down_bucket {
+                bh.wait(pkt.len()).await;
+            }
+            let norm_from = SocketAddr::new(normalize_ip(from.ip()), from.port());
+            let sid = down_peers
+                .lock()
+                .get(&norm_from)
+                .copied()
+                .unwrap_or_else(|| down_last_sid.load(Ordering::Relaxed));
+
+            let mut frame = Vec::with_capacity(32 + pkt.len());
+            encode_xudp_response(sid, norm_from.ip(), norm_from.port(), &pkt, &mut frame);
+
+            let wire_payload = if is_vision && padder.is_padding {
+                let mut f = down_filter.lock();
+                f.filter(&frame);
+                padder.pad(&frame, &f)
+            } else {
+                frame
+            };
+
+            let to_send = if !sent_hdr {
+                sent_hdr = true;
+                let mut v = Vec::with_capacity(2 + wire_payload.len());
+                v.extend_from_slice(&VLESS_RESPONSE_HEADER);
+                v.extend_from_slice(&wire_payload);
+                v
+            } else {
+                wire_payload
+            };
+            if r_wr.write_all_data(&to_send).await.is_err() {
+                break;
+            }
+        }
+        let _ = r_wr.shutdown().await;
+    });
+
+    let mut unpadder = VisionUnpadder::new(user_uuid);
+    let mut pending = Vec::new();
+    if !first_raw.is_empty() {
+        if is_vision {
+            let (u, _) = unpadder.unpad(&first_raw);
+            if !u.is_empty() {
+                tls_filter.lock().filter(&u);
+                pending.extend_from_slice(&u);
+            }
+        } else {
+            pending.extend_from_slice(&first_raw);
+        }
+    }
+
+    let mut session_targets: HashMap<u16, SocketAddr> = HashMap::new();
+    loop {
+        while let Some((frame, consumed)) = match try_parse_xudp_frame(&pending) {
+            Ok(v) => v,
+            Err(e) => {
+                debug!("xudp frame error: {e}");
+                done.notify_waiters();
+                let _ = down_task.await;
+                return Ok(());
+            }
+        } {
+            pending.drain(..consumed);
+            if frame.is_tcp {
+                done.notify_waiters();
+                let _ = down_task.await;
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "TCP over VLESS MUX is not supported",
+                ));
+            }
+            if frame.status == MUX_STATUS_KEEPALIVE {
+                continue;
+            }
+            if frame.status == MUX_STATUS_END {
+                session_targets.remove(&frame.session_id);
+                continue;
+            }
+            let target_addr = if let Some(ref dest) = frame.dest {
+                let host_str = dest.host_str();
+                if cfg.limiter.check_domain_rule(&host_str) {
+                    continue;
+                }
+                match resolve_dest(dest, cfg.dial_cfg.dns_strategy).await {
+                    Ok(sa) => {
+                        if frame.status == MUX_STATUS_NEW && session_targets.len() < MAX_XUDP_SESSIONS {
+                            session_targets.insert(frame.session_id, sa);
+                        }
+                        Some(sa)
+                    }
+                    Err(_) => None,
+                }
+            } else {
+                session_targets.get(&frame.session_id).copied()
+            };
+
+            if let (Some(target_addr), Some(payload)) = (target_addr, frame.payload) {
+                if !cfg.disable_sniffing {
+                    if let Some(s) = sniff_udp(&payload) {
+                        if s.protocol == "bittorrent" && !cfg.limiter.allow_bt() {
+                            cfg.limiter.ban_bittorrent(
+                                user.uid,
+                                &client_ip.to_string(),
+                                &target_addr.to_string(),
+                            );
+                            done.notify_waiters();
+                            let _ = down_task.await;
+                            return Ok(());
+                        }
+                    }
+                }
+                last_sid.store(frame.session_id, Ordering::Relaxed);
+                {
+                    let mut peers = peer_sessions.lock();
+                    if peers.len() >= MAX_XUDP_SESSIONS {
+                        peers.clear();
+                    }
+                    let norm_t = SocketAddr::new(normalize_ip(target_addr.ip()), target_addr.port());
+                    peers.insert(norm_t, frame.session_id);
+                }
+                user.add_up(payload.len() as u64);
+                if let Some(bh) = &bucket {
+                    bh.wait(payload.len()).await;
+                }
+                let _ = send_udp_to(&sock, &payload, target_addr).await;
+            }
+        }
+
+        if pending.len() > MAX_UDP_PENDING_BUF {
+            break;
+        }
+        let ready = tokio::select! {
+            _ = cancel.notified() => break,
+            r = tokio::time::timeout(UDP_IDLE_TIMEOUT, r_rd.wait_readable()) => r,
+        };
+        if !matches!(ready, Ok(Ok(()))) {
+            break;
+        }
+        let mut rbuf = PooledBuf::acquire();
+        let res = tokio::select! {
+            _ = cancel.notified() => break,
+            r = tokio::time::timeout(UDP_IDLE_TIMEOUT, r_rd.read_chunk(&mut rbuf)) => r,
+        };
+        match res {
+            Ok(Ok(0)) | Err(_) => break,
+            Ok(Ok(n)) => {
+                if is_vision && unpadder.within_padding {
+                    let (u, _) = unpadder.unpad(&rbuf[..n]);
+                    if !u.is_empty() {
+                        tls_filter.lock().filter(&u);
+                        pending.extend_from_slice(&u);
+                    }
+                } else {
+                    pending.extend_from_slice(&rbuf[..n]);
+                }
+            }
+            Ok(Err(_)) => break,
+        }
+    }
+
+    done.notify_waiters();
+    let _ = down_task.await;
+    Ok(())
+}
+
+/// Generic VLESS handler for plain TCP or standard TLS (`tokio_rustls`).
+async fn handle_generic_vless<S>(mut stream: S, client_ip: IpAddr, cfg: Arc<SharedCfg>) -> io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let mut req = tokio::time::timeout(HANDSHAKE_TIMEOUT, read_vless_request(&mut stream))
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "vless header timeout"))??;
+
+    if !req.is_valid_flow() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("unknown vless flow: {}", req.flow),
+        ));
+    }
+
+    let Some(user) = cfg.users.get_by_uuid16(&req.uuid) else {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "invalid vless uuid"));
+    };
+
+    let (bucket, guard, cancel) = match cfg.limiter.check_and_register(user.uid, client_ip, true) {
+        LimitCheck::Allowed {
+            bucket,
+            guard,
+            cancel,
+        } => (bucket, guard, cancel),
+        LimitCheck::Rejected(reason) => {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, reason));
+        }
+    };
+
+    if req.command == CMD_UDP {
+        return handle_generic_udp(stream, req.dest, client_ip, user, bucket, guard, cancel, cfg)
+            .await;
+    }
+    if req.command == CMD_MUX {
+        return handle_generic_xudp(stream, client_ip, user, bucket, guard, cancel, cfg).await;
+    }
+    if req.command != CMD_TCP {
+        return Err(io::Error::new(io::ErrorKind::Unsupported, "unsupported vless command"));
+    }
+
+    let mut initial = Vec::new();
+    if !cfg.disable_sniffing || req.dest.port == PROBE_PORT {
+        let mut pbuf = PooledBuf::acquire();
+        if let Ok(Ok(n)) = tokio::time::timeout(SNIFF_TIMEOUT, stream.read(&mut pbuf)).await {
+            if n == 0 {
+                return Ok(());
+            }
+            initial.extend_from_slice(&pbuf[..n]);
+        }
+    }
+
+    if !cfg.disable_sniffing && !initial.is_empty() {
+        if let Some(sniff) = sniff_tcp(&initial) {
+            if sniff.protocol == "bittorrent" && !cfg.limiter.allow_bt() {
+                cfg.limiter
+                    .ban_bittorrent(user.uid, &client_ip.to_string(), &req.dest.to_string());
+                return Ok(());
+            }
+            if cfg.limiter.check_protocol_rule(sniff.protocol) {
+                return Ok(());
+            }
+            if let Some(dom) = sniff.domain {
+                req.dest.host = Host::Domain(dom);
+            }
+        }
+    }
+
+    let target_host = req.dest.host_str();
+    if cfg.limiter.check_domain_rule(&target_host) {
+        return Ok(());
+    }
+    if req.dest.port == SSH_PORT
+        && cfg
+            .limiter
+            .check_ssh(user.uid, &client_ip.to_string(), &target_host)
+    {
+        return Ok(());
+    }
+    if req.dest.port == PROBE_PORT && !initial.is_empty() {
+        if let Some(resp) = match_probe_response(&target_host, &initial) {
+            if stream.write_all(&VLESS_RESPONSE_HEADER).await.is_ok()
+                && stream.write_all(&resp).await.is_ok()
+            {
+                loop {
+                    let mut pbuf = PooledBuf::acquire();
+                    let n = match tokio::select! {
+                        _ = cancel.notified() => break,
+                        r = tokio::time::timeout(PROBE_KEEPALIVE_TIMEOUT, stream.read(&mut pbuf)) => r,
+                    } {
+                        Ok(Ok(n)) if n > 0 => n,
+                        _ => break,
+                    };
+                    let Some(next_resp) = match_probe_response(&target_host, &pbuf[..n]) else {
+                        break;
+                    };
+                    if stream.write_all(&next_resp).await.is_err() {
+                        break;
+                    }
+                }
+            }
+            let _ = stream.shutdown().await;
+            return Ok(());
+        }
+    }
+
+    let override_outbound = match cfg.limiter.resolve_user_egress(user.uid) {
+        Ok(Some(ob)) => Some(ob),
+        Ok(None) => cfg.limiter.match_relay_outbound(&target_host),
+        Err(()) => return Ok(()),
+    };
+
+    let mut tcp = dial_tcp(&req.dest, &cfg.dial_cfg, override_outbound.as_ref())
+        .await
+        .map_err(|e| io::Error::other(e.to_string()))?;
+
+    stream.write_all(&VLESS_RESPONSE_HEADER).await?;
+    if !initial.is_empty() {
+        user.add_up(initial.len() as u64);
+        if let Some(bh) = &bucket {
+            bh.wait(initial.len()).await;
+        }
+        tcp.write_all(&initial).await?;
+    }
+
+    let _guard: ConnGuard = guard;
+    crate::copy::relay_counted(stream, tcp, user, bucket, cancel, DEFAULT_CONN_IDLE).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_generic_udp<S>(
+    stream: S,
+    dest: r2bx_common::addr::Destination,
+    client_ip: IpAddr,
+    user: Arc<UserSlot>,
+    bucket: Option<Arc<BucketHolder>>,
+    _guard: ConnGuard,
+    cancel: Arc<Notify>,
+    cfg: Arc<SharedCfg>,
+) -> io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let target_host = dest.host_str();
+    if cfg.limiter.check_domain_rule(&target_host) {
+        return Ok(());
+    }
+    let send_ip = match cfg.limiter.resolve_user_egress(user.uid) {
+        Ok(Some(r2bx_common::outbound::ParsedOutbound::BindIp(ip))) => Some(ip),
+        Ok(_) => cfg.dial_cfg.send_ip,
+        Err(()) => return Ok(()),
+    };
+    let target_addr = resolve_dest(&dest, cfg.dial_cfg.dns_strategy)
+        .await
+        .map_err(|e| io::Error::other(e.to_string()))?;
+    let ipv6 = send_ip.map(|ip| ip.is_ipv6()).unwrap_or(false);
+    let sock = Arc::new(bind_udp(send_ip, ipv6).await?);
+
+    let (mut s_rd, mut s_wr) = tokio::io::split(stream);
+    let done = Arc::new(Notify::new());
+    let down_done = done.clone();
+    let down_cancel = cancel.clone();
+    let down_sock = sock.clone();
+    let down_user = user.clone();
+    let down_bucket = bucket.clone();
+
+    let down_task = tokio::spawn(async move {
+        let mut sent_hdr = false;
+        loop {
+            let ready = tokio::select! {
+                _ = down_cancel.notified() => break,
+                _ = down_done.notified() => break,
+                r = tokio::time::timeout(UDP_IDLE_TIMEOUT, down_sock.readable()) => r,
+            };
+            if !matches!(ready, Ok(Ok(()))) {
+                break;
+            }
+            let pkt = {
+                let mut rbuf = PooledBuf::acquire();
+                match down_sock.try_recv_from(&mut rbuf) {
+                    Ok((n, _)) => rbuf[..n].to_vec(),
+                    Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+                    Err(_) => break,
+                }
+            };
+            if pkt.len() > u16::MAX as usize {
+                continue;
+            }
+            down_user.add_down(pkt.len() as u64);
+            if let Some(bh) = &down_bucket {
+                bh.wait(pkt.len()).await;
+            }
+            let mut out = Vec::with_capacity(4 + pkt.len());
+            if !sent_hdr {
+                sent_hdr = true;
+                out.extend_from_slice(&VLESS_RESPONSE_HEADER);
+            }
+            out.extend_from_slice(&(pkt.len() as u16).to_be_bytes());
+            out.extend_from_slice(&pkt);
+            if s_wr.write_all(&out).await.is_err() {
+                break;
+            }
+        }
+        let _ = s_wr.shutdown().await;
+    });
+
+    let mut pending = Vec::new();
+    loop {
+        while pending.len() >= 2 {
+            let plen = u16::from_be_bytes([pending[0], pending[1]]) as usize;
+            if pending.len() < 2 + plen {
+                break;
+            }
+            let payload = pending[2..2 + plen].to_vec();
+            pending.drain(..2 + plen);
+            if !cfg.disable_sniffing {
+                if let Some(s) = sniff_udp(&payload) {
+                    if s.protocol == "bittorrent" && !cfg.limiter.allow_bt() {
+                        cfg.limiter
+                            .ban_bittorrent(user.uid, &client_ip.to_string(), &dest.to_string());
+                        done.notify_waiters();
+                        let _ = down_task.await;
+                        return Ok(());
+                    }
+                }
+            }
+            user.add_up(payload.len() as u64);
+            if let Some(bh) = &bucket {
+                bh.wait(payload.len()).await;
+            }
+            let _ = send_udp_to(&sock, &payload, target_addr).await;
+        }
+        if pending.len() > MAX_UDP_PENDING_BUF {
+            break;
+        }
+        let mut rbuf = PooledBuf::acquire();
+        let res = tokio::select! {
+            _ = cancel.notified() => break,
+            r = tokio::time::timeout(UDP_IDLE_TIMEOUT, s_rd.read(&mut rbuf)) => r,
+        };
+        match res {
+            Ok(Ok(0)) | Err(_) => break,
+            Ok(Ok(n)) => pending.extend_from_slice(&rbuf[..n]),
+            Ok(Err(_)) => break,
+        }
+    }
+
+    done.notify_waiters();
+    let _ = down_task.await;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_generic_xudp<S>(
+    stream: S,
+    client_ip: IpAddr,
+    user: Arc<UserSlot>,
+    bucket: Option<Arc<BucketHolder>>,
+    _guard: ConnGuard,
+    cancel: Arc<Notify>,
+    cfg: Arc<SharedCfg>,
+) -> io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let send_ip = match cfg.limiter.resolve_user_egress(user.uid) {
+        Ok(Some(r2bx_common::outbound::ParsedOutbound::BindIp(ip))) => Some(ip),
+        Ok(_) => cfg.dial_cfg.send_ip,
+        Err(()) => return Ok(()),
+    };
+    let ipv6 = send_ip.map(|ip| ip.is_ipv6()).unwrap_or(false);
+    let sock = Arc::new(bind_udp(send_ip, ipv6).await?);
+
+    let (mut s_rd, mut s_wr) = tokio::io::split(stream);
+    let peer_sessions: Arc<Mutex<HashMap<SocketAddr, u16>>> = Arc::new(Mutex::new(HashMap::new()));
+    let last_sid = Arc::new(AtomicU16::new(0));
+    let done = Arc::new(Notify::new());
+    let down_done = done.clone();
+    let down_cancel = cancel.clone();
+    let down_sock = sock.clone();
+    let down_user = user.clone();
+    let down_bucket = bucket.clone();
+    let down_peers = peer_sessions.clone();
+    let down_last_sid = last_sid.clone();
+
+    let down_task = tokio::spawn(async move {
+        let mut sent_hdr = false;
+        loop {
+            let ready = tokio::select! {
+                _ = down_cancel.notified() => break,
+                _ = down_done.notified() => break,
+                r = tokio::time::timeout(UDP_IDLE_TIMEOUT, down_sock.readable()) => r,
+            };
+            if !matches!(ready, Ok(Ok(()))) {
+                break;
+            }
+            let (pkt, from) = {
+                let mut rbuf = PooledBuf::acquire();
+                match down_sock.try_recv_from(&mut rbuf) {
+                    Ok((n, addr)) => (rbuf[..n].to_vec(), addr),
+                    Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+                    Err(_) => break,
+                }
+            };
+            if pkt.len() > u16::MAX as usize {
+                continue;
+            }
+            down_user.add_down(pkt.len() as u64);
+            if let Some(bh) = &down_bucket {
+                bh.wait(pkt.len()).await;
+            }
+            let norm_from = SocketAddr::new(normalize_ip(from.ip()), from.port());
+            let sid = down_peers
+                .lock()
+                .get(&norm_from)
+                .copied()
+                .unwrap_or_else(|| down_last_sid.load(Ordering::Relaxed));
+            let mut out = Vec::with_capacity(34 + pkt.len());
+            if !sent_hdr {
+                sent_hdr = true;
+                out.extend_from_slice(&VLESS_RESPONSE_HEADER);
+            }
+            encode_xudp_response(sid, norm_from.ip(), norm_from.port(), &pkt, &mut out);
+            if s_wr.write_all(&out).await.is_err() {
+                break;
+            }
+        }
+        let _ = s_wr.shutdown().await;
+    });
+
+    let mut pending = Vec::new();
+    let mut session_targets: HashMap<u16, SocketAddr> = HashMap::new();
+    loop {
+        while let Some((frame, consumed)) = match try_parse_xudp_frame(&pending) {
+            Ok(v) => v,
+            Err(_) => {
+                done.notify_waiters();
+                let _ = down_task.await;
+                return Ok(());
+            }
+        } {
+            pending.drain(..consumed);
+            if frame.is_tcp {
+                done.notify_waiters();
+                let _ = down_task.await;
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "TCP over VLESS MUX is not supported",
+                ));
+            }
+            if frame.status == MUX_STATUS_KEEPALIVE {
+                continue;
+            }
+            if frame.status == MUX_STATUS_END {
+                session_targets.remove(&frame.session_id);
+                continue;
+            }
+            let target_addr = if let Some(ref dest) = frame.dest {
+                if cfg.limiter.check_domain_rule(&dest.host_str()) {
+                    continue;
+                }
+                match resolve_dest(dest, cfg.dial_cfg.dns_strategy).await {
+                    Ok(sa) => {
+                        if frame.status == MUX_STATUS_NEW && session_targets.len() < MAX_XUDP_SESSIONS {
+                            session_targets.insert(frame.session_id, sa);
+                        }
+                        Some(sa)
+                    }
+                    Err(_) => None,
+                }
+            } else {
+                session_targets.get(&frame.session_id).copied()
+            };
+            if let (Some(target_addr), Some(payload)) = (target_addr, frame.payload) {
+                if !cfg.disable_sniffing {
+                    if let Some(s) = sniff_udp(&payload) {
+                        if s.protocol == "bittorrent" && !cfg.limiter.allow_bt() {
+                            cfg.limiter.ban_bittorrent(
+                                user.uid,
+                                &client_ip.to_string(),
+                                &target_addr.to_string(),
+                            );
+                            done.notify_waiters();
+                            let _ = down_task.await;
+                            return Ok(());
+                        }
+                    }
+                }
+                last_sid.store(frame.session_id, Ordering::Relaxed);
+                {
+                    let mut peers = peer_sessions.lock();
+                    if peers.len() >= MAX_XUDP_SESSIONS {
+                        peers.clear();
+                    }
+                    let norm_t = SocketAddr::new(normalize_ip(target_addr.ip()), target_addr.port());
+                    peers.insert(norm_t, frame.session_id);
+                }
+                user.add_up(payload.len() as u64);
+                if let Some(bh) = &bucket {
+                    bh.wait(payload.len()).await;
+                }
+                let _ = send_udp_to(&sock, &payload, target_addr).await;
+            }
+        }
+        if pending.len() > MAX_UDP_PENDING_BUF {
+            break;
+        }
+        let mut rbuf = PooledBuf::acquire();
+        let res = tokio::select! {
+            _ = cancel.notified() => break,
+            r = tokio::time::timeout(UDP_IDLE_TIMEOUT, s_rd.read(&mut rbuf)) => r,
+        };
+        match res {
+            Ok(Ok(0)) | Err(_) => break,
+            Ok(Ok(n)) => pending.extend_from_slice(&rbuf[..n]),
+            Ok(Err(_)) => break,
+        }
+    }
+
+    done.notify_waiters();
+    let _ = down_task.await;
+    Ok(())
+}
