@@ -128,6 +128,51 @@ pub async fn write_tcp_response<W: AsyncWrite + Unpin>(
     w.write_all(&buf).await
 }
 
+/// Encode one UDP payload straight into wire datagrams of at most `max_size`
+/// bytes, fragmenting when needed, with a single copy of the payload (the
+/// `UdpMessage::fragment` + `serialize` route copies it three times and
+/// allocates per fragment). `emit` returns `false` to stop early.
+/// Returns `false` if the payload cannot be sent (does not fit in 255 fragments,
+/// or `emit` stopped).
+pub fn encode_udp_datagrams(
+    session_id: u32,
+    packet_id: u16,
+    addr: &str,
+    data: &[u8],
+    max_size: usize,
+    mut emit: impl FnMut(Vec<u8>) -> bool,
+) -> bool {
+    let hdr = 4 + 2 + 1 + 1 + varint_len(addr.len() as u64) + addr.len();
+    let mut one = |frag_id: u8, frag_count: u8, chunk: &[u8]| {
+        let mut out = Vec::with_capacity(hdr + chunk.len());
+        out.extend_from_slice(&session_id.to_be_bytes());
+        out.extend_from_slice(&packet_id.to_be_bytes());
+        out.push(frag_id);
+        out.push(frag_count);
+        encode_varint(addr.len() as u64, &mut out);
+        out.extend_from_slice(addr.as_bytes());
+        out.extend_from_slice(chunk);
+        emit(out)
+    };
+    if hdr + data.len() <= max_size {
+        return one(0, 1, data);
+    }
+    if max_size <= hdr {
+        return false;
+    }
+    let max_payload = max_size - hdr;
+    let total = data.len().div_ceil(max_payload);
+    if total > 255 {
+        return false;
+    }
+    for (i, chunk) in data.chunks(max_payload).enumerate() {
+        if !one(i as u8, total as u8, chunk) {
+            return false;
+        }
+    }
+    true
+}
+
 /// Hysteria2 QUIC DATAGRAM UDP message.
 #[derive(Debug, Clone)]
 pub struct UdpMessage {
@@ -338,5 +383,33 @@ mod tests {
             };
             assert!(df.feed(m).is_none());
         }
+    }
+
+    #[test]
+    fn direct_encoding_matches_fragment_then_serialize() {
+        let addr = "[2001:db8::1]:443";
+        for (len, max) in [(10usize, 1150usize), (1100, 1150), (1200, 1150), (5000, 300), (9000, 256)] {
+            let data: Vec<u8> = (0..len).map(|i| (i * 7) as u8).collect();
+            let msg = UdpMessage {
+                session_id: 0xdead_beef,
+                packet_id: 77,
+                frag_id: 0,
+                frag_count: 1,
+                addr: addr.to_string(),
+                data: data.clone(),
+            };
+            let want: Vec<Vec<u8>> = msg.fragment(max).iter().map(|f| f.serialize()).collect();
+            let mut got = Vec::new();
+            let ok = encode_udp_datagrams(0xdead_beef, 77, addr, &data, max, |d| {
+                got.push(d);
+                true
+            });
+            assert!(ok && !want.is_empty());
+            assert_eq!(got, want, "len={len} max={max}");
+            assert!(got.iter().all(|d| d.len() <= max));
+        }
+        // Does not fit in 255 fragments, or no room for payload at all.
+        assert!(!encode_udp_datagrams(1, 1, addr, &[0u8; 70_000], 64, |_| true));
+        assert!(!encode_udp_datagrams(1, 1, addr, &[0u8; 100], 10, |_| true));
     }
 }

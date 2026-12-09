@@ -10,15 +10,17 @@ Group=root
 Type=simple
 LimitAS=infinity
 LimitRSS=infinity
-LimitCORE=infinity
+# No core dumps: they would contain the panel token and TLS/REALITY private keys.
+LimitCORE=0
 LimitNPROC=infinity
 LimitNOFILE=999999
 TasksMax=infinity
-OOMScoreAdjust=-500
+OOMScoreAdjust=-100
 WorkingDirectory=/usr/local/R2bX/
 ExecStart=/usr/local/R2bX/R2bX server
 ExecReload=/bin/kill -HUP $MAINPID
-TimeoutStopSec=15
+# Shutdown reports each node's last traffic to the panel (bounded); leave room for it.
+TimeoutStopSec=30
 Restart=always
 RestartSec=2
 

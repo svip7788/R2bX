@@ -37,6 +37,12 @@ elif [ "$MEM_MB" -le 16384 ]; then TIER="≤16G";   BUF=67108864; DEF=262144; CO
 else                               TIER=">16G";   BUF=67108864; DEF=262144; CONN=65535; TW=1000000; CT=1048576
 fi
 
+# net.core.*_default 管的是 UDP 等非 TCP socket 的默认缓冲（TCP 用 tcp_rmem 中间值）。
+# 不能低于内核默认值 212992，否则每个 UDP 中转 socket 的缓冲都被缩小、高速时丢包；
+# 之前小内存档写的是 87380 / 131072。
+CORE_DEF=$DEF
+[ "$CORE_DEF" -lt 212992 ] && CORE_DEF=212992
+
 # tcp_mem / udp_mem 单位是页（按实际页大小计算，arm64 可能是 16K/64K 页）。
 # 内核默认上限约为内存的 9%；之前设到 1/2，socket 缓冲能吃掉半台机器，
 # 最终触发 OOM 杀掉 R2bX。这里给到 ~19%（小内存）/ 25%（大内存）就足够跑满带宽。
@@ -107,8 +113,8 @@ net.core.netdev_max_backlog = ${BACKLOG}
 
 net.core.rmem_max = ${BUF}
 net.core.wmem_max = ${BUF}
-net.core.rmem_default = ${DEF}
-net.core.wmem_default = ${DEF}
+net.core.rmem_default = ${CORE_DEF}
+net.core.wmem_default = ${CORE_DEF}
 net.ipv4.tcp_rmem = 4096 ${DEF} ${BUF}
 net.ipv4.tcp_wmem = 4096 65536 ${BUF}
 net.ipv4.tcp_mem = ${MEM_LOW} ${MEM_PRESS} ${MEM_HIGH}
@@ -116,8 +122,6 @@ net.ipv4.udp_mem = ${MEM_LOW} ${MEM_PRESS} ${MEM_HIGH}
 net.ipv4.udp_rmem_min = 16384
 net.ipv4.udp_wmem_min = 16384
 
-net.ipv6.conf.all.disable_ipv6 = 0
-net.ipv6.conf.default.disable_ipv6 = 0
 fs.file-max = ${FILE_MAX}
 fs.nr_open = ${FILE_MAX}
 EOF
@@ -143,9 +147,8 @@ $SUDO sed -i '/tcp_adv_win_scale/d' /etc/sysctl.conf 2>/dev/null || true
 # ---------- 逐项应用，记录容器里改不了的项 ----------
 FAILED=""
 OK_COUNT=0
-TMP=$(mktemp 2>/dev/null || echo /tmp/r2bx-bbr.$$)
-grep -E '^[a-z]' "$CONF" > "$TMP"
 while IFS= read -r line; do
+    case "$line" in [a-z]*) ;; *) continue ;; esac
     key=$(echo "$line" | cut -d= -f1 | tr -d ' ')
     val=$(echo "$line" | cut -d= -f2- | sed 's/^ *//')
     if $SUDO sysctl -w "$key=$val" >/dev/null 2>&1; then
@@ -153,11 +156,14 @@ while IFS= read -r line; do
     else
         FAILED="$FAILED $key"
     fi
-done < "$TMP"
-rm -f "$TMP"
+done < "$CONF"
 
-# 写入独立文件，不再删除用户在 limits.conf 里自己配置的 nofile/nproc 行
-if [ -d /etc/security/limits.d ]; then
+# 写入独立文件，不再删除用户在 limits.conf 里自己配置的 nofile/nproc 行。
+# 容器里不写：非特权容器无法把硬限制抬到宿主机给定值之上，pam_limits 设置失败会
+# 直接拒绝登录会话（SSH 进不去）。R2bX 服务自身的句柄数由 systemd/OpenRC 单元设置，不依赖它。
+if [ "$CONTAINER" -eq 1 ]; then
+    $SUDO rm -f /etc/security/limits.d/99-r2bx.conf 2>/dev/null || true
+elif [ -d /etc/security/limits.d ]; then
     printf '* soft nofile 1048576\n* hard nofile 1048576\n* soft nproc 1048576\n* hard nproc 1048576\nroot soft nofile 1048576\nroot hard nofile 1048576\nroot soft nproc 1048576\nroot hard nproc 1048576\n' | $SUDO tee /etc/security/limits.d/99-r2bx.conf >/dev/null 2>&1 || true
 fi
 

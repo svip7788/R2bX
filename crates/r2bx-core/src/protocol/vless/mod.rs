@@ -366,12 +366,29 @@ async fn handle_reality_vless(
     if initial_plain.is_empty()
         && (!cfg.disable_sniffing || req.dest.port == PROBE_PORT || is_vision)
     {
-        let mut pbuf = PooledBuf::acquire();
-        let peek = tokio::select! {
+        // The short sniff window only bounds the wait for the first byte. `read_chunk`
+        // is not cancel-safe (it reads a record header, then the body), so once a
+        // record has started arriving it must be read to completion: timing it out
+        // at 200 ms lost the consumed bytes and desynced the record stream.
+        let readable = tokio::select! {
             _ = cancel.cancelled() => return Ok(()),
-            res = tokio::time::timeout(SNIFF_TIMEOUT, r_rd.read_chunk(&mut pbuf)) => res,
+            res = tokio::time::timeout(SNIFF_TIMEOUT, r_rd.wait_readable()) => res,
         };
-        if let Ok(Ok(n)) = peek {
+        let mut pbuf = PooledBuf::acquire();
+        let peeked = if matches!(readable, Ok(Ok(()))) {
+            let res = tokio::select! {
+                _ = cancel.cancelled() => return Ok(()),
+                res = tokio::time::timeout(HANDSHAKE_TIMEOUT, r_rd.read_chunk(&mut pbuf)) => res,
+            };
+            match res {
+                Ok(Ok(n)) => Some(n),
+                Ok(Err(e)) => return Err(e),
+                Err(_) => return Err(io::Error::new(io::ErrorKind::TimedOut, "first record stalled")),
+            }
+        } else {
+            None
+        };
+        if let Some(n) = peeked {
             if n == 0 {
                 return Ok(());
             }
@@ -651,7 +668,7 @@ async fn handle_reality_vless(
             } else {
                 wire_payload
             };
-            if r_wr.write_all_data(&to_send).await.is_err() {
+            if !write_client(&mut r_wr, &to_send, &cancel).await {
                 break;
             }
             if padder.switch_to_direct_after_write {
@@ -663,10 +680,10 @@ async fn handle_reality_vless(
             let mut v = Vec::with_capacity(2 + n);
             v.extend_from_slice(&VLESS_RESPONSE_HEADER);
             v.extend_from_slice(&buf[..n]);
-            if r_wr.write_all_data(&v).await.is_err() {
+            if !write_client(&mut r_wr, &v, &cancel).await {
                 break;
             }
-        } else if r_wr.write_all_data(&buf[..n]).await.is_err() {
+        } else if !write_client(&mut r_wr, &buf[..n], &cancel).await {
             break;
         }
     }
@@ -675,6 +692,18 @@ async fn handle_reality_vless(
     crate::copy::join_or_abort(up_task, crate::copy::RELAY_TASK_GRACE).await;
     let _ = r_wr.shutdown().await;
     Ok(())
+}
+
+/// Downlink write to the client, bounded like the idle timeout: a client that
+/// vanished or stopped reading (zero window) would otherwise park the relay in
+/// `write_all` — outside the idle/kick `select!` — until the kernel gives up
+/// retransmitting, or forever, with the target socket and device slot held.
+async fn write_client(w: &mut RealityWriteHalf, data: &[u8], cancel: &Cancel) -> bool {
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => false,
+        r = tokio::time::timeout(DEFAULT_CONN_IDLE, w.write_all_data(data)) => matches!(r, Ok(Ok(()))),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -699,7 +728,7 @@ async fn handle_reality_udp(
         Ok(_) => cfg.dial_cfg.send_ip,
         Err(()) => return Ok(()),
     };
-    let target_addr = resolve_dest(&dest, cfg.dial_cfg.dns_strategy)
+    let target_addr = resolve_dest(&dest, &cfg.dial_cfg)
         .await
         .map_err(|e| io::Error::other(e.to_string()))?;
     let ipv6 = send_ip.map(|ip| ip.is_ipv6()).unwrap_or(false);
@@ -712,6 +741,11 @@ async fn handle_reality_udp(
     let down_user = user.clone();
     let down_bucket = bucket.clone();
 
+    // One activity clock for both directions: a session with traffic one way only
+    // (the target is silent while the client keeps retrying, or the reverse) must
+    // not have its other half torn down by a per-direction timeout.
+    let act = Activity::new();
+    let down_act = act.clone();
     let down_task = tokio::spawn(async move {
         let mut sent_hdr = false;
         loop {
@@ -720,8 +754,10 @@ async fn handle_reality_udp(
                 _ = down_done.cancelled() => break,
                 r = tokio::time::timeout(UDP_IDLE_TIMEOUT, down_sock.readable()) => r,
             };
-            if !matches!(ready, Ok(Ok(()))) {
-                break;
+            match ready {
+                Ok(Ok(())) => {}
+                Err(_) if !down_act.is_idle(UDP_IDLE_TIMEOUT) => continue,
+                _ => break,
             }
             let pkt = {
                 let mut rbuf = PooledBuf::acquire();
@@ -731,6 +767,7 @@ async fn handle_reality_udp(
                     Err(_) => break,
                 }
             };
+            down_act.touch();
             if pkt.len() > u16::MAX as usize {
                 continue;
             }
@@ -790,8 +827,10 @@ async fn handle_reality_udp(
             _ = cancel.cancelled() => break,
             r = tokio::time::timeout(UDP_IDLE_TIMEOUT, r_rd.wait_readable()) => r,
         };
-        if !matches!(ready, Ok(Ok(()))) {
-            break;
+        match ready {
+            Ok(Ok(())) => act.touch(),
+            Err(_) if !act.is_idle(UDP_IDLE_TIMEOUT) => continue,
+            _ => break,
         }
         let mut rbuf = PooledBuf::acquire();
         let res = tokio::select! {
@@ -800,7 +839,10 @@ async fn handle_reality_udp(
         };
         match res {
             Ok(Ok(0)) | Err(_) => break,
-            Ok(Ok(n)) => pending.extend_from_slice(&rbuf[..n]),
+            Ok(Ok(n)) => {
+                act.touch();
+                pending.extend_from_slice(&rbuf[..n]);
+            }
             Ok(Err(_)) => break,
         }
     }
@@ -848,6 +890,11 @@ async fn handle_reality_xudp(
     let down_peers = peer_sessions.clone();
     let down_last_sid = last_sid.clone();
 
+    // One activity clock for both directions: a session with traffic one way only
+    // (the target is silent while the client keeps retrying, or the reverse) must
+    // not have its other half torn down by a per-direction timeout.
+    let act = Activity::new();
+    let down_act = act.clone();
     let down_task = tokio::spawn(async move {
         let mut padder = VisionPadder::new(user_uuid);
         let mut sent_hdr = false;
@@ -857,8 +904,10 @@ async fn handle_reality_xudp(
                 _ = down_done.cancelled() => break,
                 r = tokio::time::timeout(UDP_IDLE_TIMEOUT, down_sock.readable()) => r,
             };
-            if !matches!(ready, Ok(Ok(()))) {
-                break;
+            match ready {
+                Ok(Ok(())) => {}
+                Err(_) if !down_act.is_idle(UDP_IDLE_TIMEOUT) => continue,
+                _ => break,
             }
             let (pkt, from) = {
                 let mut rbuf = PooledBuf::acquire();
@@ -868,6 +917,7 @@ async fn handle_reality_xudp(
                     Err(_) => break,
                 }
             };
+            down_act.touch();
             if pkt.len() > u16::MAX as usize {
                 continue;
             }
@@ -952,11 +1002,10 @@ async fn handle_reality_xudp(
                 continue;
             }
             let target_addr = if let Some(ref dest) = frame.dest {
-                let host_str = dest.host_str();
-                if cfg.limiter.check_domain_rule(&host_str) {
+                if cfg.limiter.has_domain_rules() && cfg.limiter.check_domain_rule(&dest.host_str()) {
                     continue;
                 }
-                match resolve_dest(dest, cfg.dial_cfg.dns_strategy).await {
+                match resolve_dest(dest, &cfg.dial_cfg).await {
                     Ok(sa) => {
                         if frame.status == MUX_STATUS_NEW && session_targets.len() < MAX_XUDP_SESSIONS {
                             session_targets.insert(frame.session_id, sa);
@@ -1008,8 +1057,10 @@ async fn handle_reality_xudp(
             _ = cancel.cancelled() => break,
             r = tokio::time::timeout(UDP_IDLE_TIMEOUT, r_rd.wait_readable()) => r,
         };
-        if !matches!(ready, Ok(Ok(()))) {
-            break;
+        match ready {
+            Ok(Ok(())) => act.touch(),
+            Err(_) if !act.is_idle(UDP_IDLE_TIMEOUT) => continue,
+            _ => break,
         }
         let mut rbuf = PooledBuf::acquire();
         let res = tokio::select! {
@@ -1190,7 +1241,7 @@ where
         Ok(_) => cfg.dial_cfg.send_ip,
         Err(()) => return Ok(()),
     };
-    let target_addr = resolve_dest(&dest, cfg.dial_cfg.dns_strategy)
+    let target_addr = resolve_dest(&dest, &cfg.dial_cfg)
         .await
         .map_err(|e| io::Error::other(e.to_string()))?;
     let ipv6 = send_ip.map(|ip| ip.is_ipv6()).unwrap_or(false);
@@ -1204,6 +1255,11 @@ where
     let down_user = user.clone();
     let down_bucket = bucket.clone();
 
+    // One activity clock for both directions: a session with traffic one way only
+    // (the target is silent while the client keeps retrying, or the reverse) must
+    // not have its other half torn down by a per-direction timeout.
+    let act = Activity::new();
+    let down_act = act.clone();
     let down_task = tokio::spawn(async move {
         let mut sent_hdr = false;
         loop {
@@ -1212,8 +1268,10 @@ where
                 _ = down_done.cancelled() => break,
                 r = tokio::time::timeout(UDP_IDLE_TIMEOUT, down_sock.readable()) => r,
             };
-            if !matches!(ready, Ok(Ok(()))) {
-                break;
+            match ready {
+                Ok(Ok(())) => {}
+                Err(_) if !down_act.is_idle(UDP_IDLE_TIMEOUT) => continue,
+                _ => break,
             }
             let pkt = {
                 let mut rbuf = PooledBuf::acquire();
@@ -1223,6 +1281,7 @@ where
                     Err(_) => break,
                 }
             };
+            down_act.touch();
             if pkt.len() > u16::MAX as usize {
                 continue;
             }
@@ -1283,8 +1342,12 @@ where
             r = tokio::time::timeout(UDP_IDLE_TIMEOUT, s_rd.read(&mut rbuf)) => r,
         };
         match res {
+            Err(_) if !act.is_idle(UDP_IDLE_TIMEOUT) => continue,
             Ok(Ok(0)) | Err(_) => break,
-            Ok(Ok(n)) => pending.extend_from_slice(&rbuf[..n]),
+            Ok(Ok(n)) => {
+                act.touch();
+                pending.extend_from_slice(&rbuf[..n]);
+            }
             Ok(Err(_)) => break,
         }
     }
@@ -1327,6 +1390,11 @@ where
     let down_peers = peer_sessions.clone();
     let down_last_sid = last_sid.clone();
 
+    // One activity clock for both directions: a session with traffic one way only
+    // (the target is silent while the client keeps retrying, or the reverse) must
+    // not have its other half torn down by a per-direction timeout.
+    let act = Activity::new();
+    let down_act = act.clone();
     let down_task = tokio::spawn(async move {
         let mut sent_hdr = false;
         loop {
@@ -1335,8 +1403,10 @@ where
                 _ = down_done.cancelled() => break,
                 r = tokio::time::timeout(UDP_IDLE_TIMEOUT, down_sock.readable()) => r,
             };
-            if !matches!(ready, Ok(Ok(()))) {
-                break;
+            match ready {
+                Ok(Ok(())) => {}
+                Err(_) if !down_act.is_idle(UDP_IDLE_TIMEOUT) => continue,
+                _ => break,
             }
             let (pkt, from) = {
                 let mut rbuf = PooledBuf::acquire();
@@ -1346,6 +1416,7 @@ where
                     Err(_) => break,
                 }
             };
+            down_act.touch();
             if pkt.len() > u16::MAX as usize {
                 continue;
             }
@@ -1401,10 +1472,10 @@ where
                 continue;
             }
             let target_addr = if let Some(ref dest) = frame.dest {
-                if cfg.limiter.check_domain_rule(&dest.host_str()) {
+                if cfg.limiter.has_domain_rules() && cfg.limiter.check_domain_rule(&dest.host_str()) {
                     continue;
                 }
-                match resolve_dest(dest, cfg.dial_cfg.dns_strategy).await {
+                match resolve_dest(dest, &cfg.dial_cfg).await {
                     Ok(sa) => {
                         if frame.status == MUX_STATUS_NEW && session_targets.len() < MAX_XUDP_SESSIONS {
                             session_targets.insert(frame.session_id, sa);
@@ -1457,8 +1528,12 @@ where
             r = tokio::time::timeout(UDP_IDLE_TIMEOUT, s_rd.read(&mut rbuf)) => r,
         };
         match res {
+            Err(_) if !act.is_idle(UDP_IDLE_TIMEOUT) => continue,
             Ok(Ok(0)) | Err(_) => break,
-            Ok(Ok(n)) => pending.extend_from_slice(&rbuf[..n]),
+            Ok(Ok(n)) => {
+                act.touch();
+                pending.extend_from_slice(&rbuf[..n]);
+            }
             Ok(Err(_)) => break,
         }
     }

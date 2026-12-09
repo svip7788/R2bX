@@ -19,7 +19,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{mpsc, RwLock};
 use r2bx_common::cancel::Cancel;
 use tokio::task::JoinHandle;
-use tracing::{debug, warn};
+use tracing::debug;
 
 use r2bx_common::addr::{normalize_ip, Destination, Host};
 use r2bx_common::buf_pool::PooledBuf;
@@ -46,7 +46,8 @@ use self::h3_qpack::{
 };
 use self::salamander::{Salamander, SalamanderUdpSocket};
 use self::wire::{
-    random_padding, read_tcp_request, read_varint, write_tcp_response, Defragger, UdpMessage,
+    encode_udp_datagrams, random_padding, read_tcp_request, read_varint, write_tcp_response,
+    Defragger, UdpMessage,
     FRAME_TYPE_TCP_REQUEST,
 };
 
@@ -615,6 +616,8 @@ async fn handle_tcp_stream(
     // Connection-level idle (both directions), enforced by the downlink loop.
     let act = Activity::new();
     let up_act = act.clone();
+    let up_err = Arc::new(Cancel::new());
+    let up_failed = up_err.clone();
 
     let up_task = tokio::spawn(async move {
         loop {
@@ -642,7 +645,12 @@ async fn handle_tcp_stream(
                     let _ = tcp_wr.shutdown().await;
                     break;
                 }
-                Err(_) => break,
+                Err(_) => {
+                    // Stream reset or QUIC connection lost: the client is gone, so the
+                    // downlink must not keep the target open until the idle timeout.
+                    up_failed.cancel();
+                    break;
+                }
             }
         }
     });
@@ -650,10 +658,16 @@ async fn handle_tcp_stream(
     // Downlink: buffer-on-read + zero-Vec-copy directly into Quinn SendStream
     let idle = act.idle(DEFAULT_CONN_IDLE);
     tokio::pin!(idle);
+    // Resolves on STOP_SENDING from the client and when the connection dies, which a
+    // quiet target (keep-alive, websocket) would otherwise hide for the full idle time.
+    let stopped = send.stopped();
+    tokio::pin!(stopped);
     loop {
         tokio::select! {
             biased;
             _ = cancel.cancelled() => break,
+            _ = up_err.cancelled() => break,
+            _ = &mut stopped => break,
             _ = &mut idle => break,
             r = tcp_rd.readable() => {
                 if r.is_err() {
@@ -673,7 +687,16 @@ async fn handle_tcp_stream(
         if let Some(bh) = &bucket {
             bh.wait(n).await;
         }
-        if send.write_all(&buf[..n]).await.is_err() {
+        // Bounded like the idle timeout: a client that stops granting flow-control
+        // credit on this stream while keeping the connection alive would otherwise
+        // park the relay here indefinitely.
+        let wrote = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => false,
+            _ = &mut stopped => false,
+            r = tokio::time::timeout(DEFAULT_CONN_IDLE, send.write_all(&buf[..n])) => matches!(r, Ok(Ok(()))),
+        };
+        if !wrote {
             break;
         }
     }
@@ -781,6 +804,7 @@ async fn run_udp_datagram_loop(
                 let s_user = user.clone();
                 let s_cfg = cfg.clone();
                 let s_map = sessions.clone();
+                let own = cancel.clone();
                 tokio::spawn(async move {
                     run_udp_session_worker(
                         session_id,
@@ -794,7 +818,12 @@ async fn run_udp_datagram_loop(
                         rx,
                     )
                     .await;
-                    s_map.lock().remove(&session_id);
+                    // Only remove our own entry: after the cleaner evicted this session
+                    // the client may already have opened a new one under the same id.
+                    let mut map = s_map.lock();
+                    if map.get(&session_id).is_some_and(|s| Arc::ptr_eq(&s.cancel, &own)) {
+                        map.remove(&session_id);
+                    }
                 });
 
                 maybe_complete.map(|m| (m, tx))
@@ -847,46 +876,51 @@ async fn run_udp_session_worker(
     let down_cancel = cancel.clone();
     let done = Arc::new(Cancel::new());
     let down_done = done.clone();
+    // One idle clock for both directions: the session ends only when neither
+    // has moved a packet for UDP_SESSION_IDLE, and no timer is armed per packet.
+    let act = Activity::new();
+    let down_act = act.clone();
 
     let down_task = tokio::spawn(async move {
         let mut next_pkt_id: u16 = 1;
+        // Registered once, not once per packet.
+        let cancelled = down_cancel.cancelled();
+        let finished = down_done.cancelled();
+        let idle = down_act.idle(UDP_SESSION_IDLE);
+        tokio::pin!(cancelled, finished, idle);
+        // Most sessions talk to one peer: format its address once.
+        let mut last_from: Option<(SocketAddr, String)> = None;
         loop {
             let ready = tokio::select! {
-                _ = down_cancel.cancelled() => break,
-                _ = down_done.cancelled() => break,
-                r = tokio::time::timeout(UDP_SESSION_IDLE, down_sock.readable()) => r,
+                biased;
+                _ = &mut cancelled => break,
+                _ = &mut finished => break,
+                r = down_sock.readable() => r,
+                _ = &mut idle => break,
             };
-            match ready {
-                Ok(Ok(())) => {}
-                _ => break,
+            if ready.is_err() {
+                break;
             }
-            // Buffer-on-read: borrow PooledBuf (16 KiB) ONLY while draining ready UDP packet,
-            // so idle UDP sessions hold 0 bytes of buffer memory instead of 64 KiB each!
-            let pkt = {
-                let mut rbuf = PooledBuf::acquire();
-                match down_sock.try_recv_from(&mut rbuf) {
-                    Ok((n, from)) => (rbuf[..n].to_vec(), from),
-                    Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => continue,
-                    Err(_) => break,
-                }
+            // Buffer-on-read: borrow PooledBuf (16 KiB) ONLY while a packet is in
+            // flight, so idle UDP sessions hold no buffer memory.
+            let mut rbuf = PooledBuf::acquire();
+            let (n, from) = match down_sock.try_recv_from(&mut rbuf) {
+                Ok(v) => v,
+                Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+                Err(_) => break,
             };
-            let (data, from) = pkt;
-            let n = data.len();
+            down_act.touch();
             down_user.add_down(n as u64);
             if let Some(bh) = &down_bucket {
                 bh.wait(n).await;
             }
             let pkt_id = next_pkt_id;
             next_pkt_id = next_pkt_id.wrapping_add(1).max(1);
-            let from_norm = SocketAddr::new(normalize_ip(from.ip()), from.port());
-            let msg = UdpMessage {
-                session_id,
-                packet_id: pkt_id,
-                frag_id: 0,
-                frag_count: 1,
-                addr: from_norm.to_string(),
-                data,
-            };
+            if last_from.as_ref().map(|(a, _)| *a) != Some(from) {
+                let norm = SocketAddr::new(normalize_ip(from.ip()), from.port());
+                last_from = Some((from, norm.to_string()));
+            }
+            let addr = last_from.as_ref().map(|(_, s)| s.as_str()).unwrap_or_default();
             // Leave 32B headroom below max_datagram_size so QUIC can coalesce ACK/PN bytes
             // and Salamander's 8B salt without dropping full-size first fragments.
             let max_dgram = down_conn
@@ -894,26 +928,41 @@ async fn run_udp_session_worker(
                 .unwrap_or(1200)
                 .saturating_sub(32)
                 .clamp(256, 1150);
-            let frags = msg.fragment(max_dgram);
-            debug!(session_id, n, max_dgram, frag_count = frags.len(), "hysteria2 udp downlink");
-            for frag in frags {
-                if let Err(e) = down_conn.send_datagram(Bytes::from(frag.serialize())) {
-                    warn!(session_id, "hysteria2 send_datagram failed: {e}");
-                    return;
+            // Straight from the receive buffer into wire datagrams: one copy.
+            let mut conn_gone = false;
+            encode_udp_datagrams(session_id, pkt_id, addr, &rbuf[..n], max_dgram, |dgram| {
+                match down_conn.send_datagram(Bytes::from(dgram)) {
+                    Ok(()) => true,
+                    // Peer's limit shrank under us: drop this packet, keep the session.
+                    Err(quinn::SendDatagramError::TooLarge) => false,
+                    Err(e) => {
+                        debug!(session_id, "hysteria2 send_datagram failed: {e}");
+                        conn_gone = true;
+                        false
+                    }
                 }
+            });
+            if conn_gone {
+                return;
             }
         }
     });
 
     // Uplink UDP packets
+    let cancelled = cancel.cancelled();
+    let idle = act.idle(UDP_SESSION_IDLE);
+    tokio::pin!(cancelled, idle);
     loop {
         let next = tokio::select! {
-            _ = cancel.cancelled() => break,
-            r = tokio::time::timeout(UDP_SESSION_IDLE, rx.recv()) => r,
+            biased;
+            _ = &mut cancelled => break,
+            r = rx.recv() => r,
+            _ = &mut idle => break,
         };
-        let Ok(Some((dest, payload))) = next else {
+        let Some((dest, payload)) = next else {
             break;
         };
+        act.touch();
         if !cfg.disable_sniffing {
             if let Some(s) = sniff_udp(&payload) {
                 if s.protocol == "bittorrent" && !cfg.limiter.allow_bt() {
@@ -923,15 +972,14 @@ async fn run_udp_session_worker(
                 }
             }
         }
-        let target_host = dest.host_str();
-        if cfg.limiter.check_domain_rule(&target_host) {
+        if cfg.limiter.has_domain_rules() && cfg.limiter.check_domain_rule(&dest.host_str()) {
             continue;
         }
         user.add_up(payload.len() as u64);
         if let Some(bh) = &bucket {
             bh.wait(payload.len()).await;
         }
-        if let Ok(addr) = resolve_dest(&dest, cfg.dial_cfg.dns_strategy).await {
+        if let Ok(addr) = resolve_dest(&dest, &cfg.dial_cfg).await {
             let _ = send_udp_to(&sock, &payload, addr).await;
         }
     }

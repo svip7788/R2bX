@@ -416,7 +416,13 @@ async fn handle_command(
                     reply(false, "有升级/重启正在进行".to_string());
                     return;
                 }
-                match run_upgrade(&ws, &cmd.id, &cmd.params, &version).await {
+                // The command's `sha256`, `mirror` and `repo` decide what gets executed
+                // as root. They are only believed when both the API and the socket
+                // they arrived on are TLS; on a plaintext link anyone on the path
+                // can forge the command together with a matching hash.
+                let trusted = cfg.api_host.trim_start().to_ascii_lowercase().starts_with("https://")
+                    && ws.is_secure();
+                match run_upgrade(&ws, &cmd.id, &cmd.params, &version, trusted).await {
                     Ok((need_restart, msg)) => {
                         reply(true, msg);
                         if need_restart {
@@ -491,7 +497,9 @@ async fn restart_self() {
     unsafe {
         libc::kill(std::process::id() as libc::pid_t, libc::SIGTERM);
     }
-    tokio::time::sleep(Duration::from_secs(6)).await;
+    // Fallback only, for a graceful shutdown that hangs. It must outlast the final
+    // traffic flush (8 s per node, run concurrently) or that flush is cut short.
+    tokio::time::sleep(Duration::from_secs(25)).await;
     std::process::exit(0);
 }
 
@@ -623,6 +631,9 @@ async fn rank_mirrors(http: &reqwest::Client, urls: &[String]) -> Vec<String> {
 
 /// Stream download directly to disk while computing SHA256 incrementally (zero RAM spike),
 /// emitting periodic progress updates and aborting slow mirrors automatically.
+/// Release zips are a few MiB; anything near this is not one.
+const MAX_DOWNLOAD_BYTES: u64 = 256 << 20;
+
 async fn download_streaming<F>(
     http: &reqwest::Client,
     url: &str,
@@ -643,6 +654,9 @@ where
         bail!("HTTP {}", resp.status());
     }
     let total = resp.content_length();
+    if total.is_some_and(|t| t > MAX_DOWNLOAD_BYTES) {
+        bail!("文件过大（{} MB），已拒绝", total.unwrap_or(0) >> 20);
+    }
     let mut file = tokio::fs::File::create(dest).await?;
     let mut hasher = Sha256::new();
 
@@ -666,6 +680,10 @@ where
         };
         if chunk.is_empty() {
             continue;
+        }
+        // A mirror is untrusted until the hash matches; don't let it fill the disk first.
+        if done + chunk.len() as u64 > MAX_DOWNLOAD_BYTES {
+            bail!("下载内容超过 {} MB，已中止", MAX_DOWNLOAD_BYTES >> 20);
         }
         file.write_all(&chunk).await?;
         hasher.update(&chunk);
@@ -813,10 +831,11 @@ async fn run_upgrade(
     cmd_id: &str,
     params_val: &Value,
     fallback_version: &str,
+    trusted_channel: bool,
 ) -> Result<(bool, String)> {
     let p: UpgradeParams = serde_json::from_value(params_val.clone()).unwrap_or_default();
     let version = p.version.trim();
-    let repo = if p.repo.trim().is_empty() {
+    let repo = if p.repo.trim().is_empty() || !trusted_channel {
         DEFAULT_REPO
     } else {
         p.repo.trim()
@@ -846,13 +865,27 @@ async fn run_upgrade(
 
     let arch = release_arch()?;
     let asset = format!("R2bX-linux-{arch}.zip");
+    if !trusted_channel {
+        progress(
+            "面板连接未使用 HTTPS/WSS：忽略面板下发的校验值、镜像与仓库，仅使用官方仓库和 github.com 的校验值"
+                .to_string(),
+        );
+    }
     let mut expected_sha = p
         .sha256
         .get(&asset)
         .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| is_sha256_hex(s));
+        .filter(|s| trusted_channel && is_sha256_hex(s));
     if expected_sha.is_none() {
-        expected_sha = fetch_github_sha256(&http, repo, version, &asset).await;
+        // Bounded as a whole: the per-request timeouts cover connecting, not a
+        // response body that stalls, which would leave the upgrade lock held.
+        expected_sha = tokio::time::timeout(
+            Duration::from_secs(45),
+            fetch_github_sha256(&http, repo, version, &asset),
+        )
+        .await
+        .ok()
+        .flatten();
     }
     // Fail closed: mirrors (and plain-http) are untrusted, and the new binary is
     // executed as root. The checksum must come from the panel or from github.com.
@@ -863,7 +896,9 @@ async fn run_upgrade(
     };
 
     let mirror = p.mirror.trim();
-    let panel_url = if mirror.starts_with("https://") || mirror.starts_with("http://") {
+    let panel_url = if trusted_channel
+        && (mirror.starts_with("https://") || mirror.starts_with("http://"))
+    {
         let base = if mirror.ends_with('/') {
             mirror.to_string()
         } else {
@@ -885,7 +920,22 @@ async fn run_upgrade(
 
     // Unpredictable name, created exclusively with 0700 so no other local user can
     // pre-create or swap files in it (the extracted binary is executed as root).
-    let stage = std::env::temp_dir().join(format!("r2bx-upgrade-{:016x}", rand::random::<u64>()));
+    // Staged next to the installed binary rather than in /tmp: the new binary is
+    // run once from here as a self-test, which fails when /tmp is mounted noexec
+    // (and /tmp is often a small tmpfs).
+    let stage_root = {
+        let d = exec_dir();
+        if d.is_dir() { d } else { std::env::temp_dir() }
+    };
+    // Leftovers of an upgrade that was killed mid-way (only one runs at a time).
+    if let Ok(rd) = std::fs::read_dir(&stage_root) {
+        for e in rd.flatten() {
+            if e.file_name().to_string_lossy().starts_with(".upgrade-") {
+                let _ = std::fs::remove_dir_all(e.path());
+            }
+        }
+    }
+    let stage = stage_root.join(format!(".upgrade-{:016x}", rand::random::<u64>()));
     {
         let mut b = std::fs::DirBuilder::new();
         #[cfg(unix)]
@@ -1059,7 +1109,9 @@ async fn sync_nodes(
         None => match client.fetch_nodes().await {
             Ok(resp) => {
                 if resp.base_config.pull_interval > 0 {
-                    *pull_secs = resp.base_config.pull_interval;
+                    // Clamped: 1 s would hammer the panel, and a huge value overflows
+                    // the timer (a panic aborts the process).
+                    *pull_secs = resp.base_config.pull_interval.clamp(10, 86_400);
                 }
                 resp.nodes
             }
@@ -1100,6 +1152,7 @@ async fn sync_nodes(
     }
 
     // Start newly added nodes
+    let mut all_started = true;
     for (id, (key, nt, pp)) in desired {
         if running.contains_key(&id) {
             continue;
@@ -1113,8 +1166,12 @@ async fn sync_nodes(
             }
             Err(e) => {
                 error!(node_id = id, node_type = nt, "Start machine node failed: {e:#}");
+                all_started = false;
             }
         }
     }
-    true
+    // A node that failed to start counts as a failed sync, so the caller retries
+    // on its short backoff instead of waiting a full poll interval (up to 5 min
+    // with the WebSocket online).
+    all_started
 }

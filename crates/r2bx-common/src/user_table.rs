@@ -271,6 +271,13 @@ impl UserTable {
 
     /// Atomically drain user traffic exceeding `min_bytes`, including traffic of
     /// users removed since the last report.
+    /// True if any counter (live or retired) holds traffic not yet handed to a report.
+    pub fn has_pending_traffic(&self) -> bool {
+        let retired = self.write_mu.lock();
+        retired.values().any(|c| !c.is_zero())
+            || self.snap.load().by_uid.values().any(|s| !s.traffic.is_zero())
+    }
+
     /// On panel upload failure, pass the returned slice to `restore_traffic`.
     pub fn take_traffic(&self, min_bytes: u64) -> Vec<UserTraffic> {
         // Lock first: writers store the snapshot under this lock, so a UID is never

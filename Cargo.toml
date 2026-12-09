@@ -19,7 +19,6 @@ aws-lc-rs = "1.12"
 base64 = "0.22"
 blake2 = "0.10"
 bytes = "1.10"
-chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 clap = { version = "4.5", features = ["derive", "env"] }
 futures-util = "0.3"
 hex = "0.4"
@@ -42,7 +41,6 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.10"
 socket2 = { version = "0.5", features = ["all"] }
-thiserror = "2.0"
 tokio = { version = "1.44", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync", "signal", "process", "fs"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
 tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }

@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -17,6 +17,7 @@ use url::Url;
 use r2bx_common::types::{de_null_default, UserInfo};
 
 const WS_READ_TIMEOUT: Duration = Duration::from_secs(90);
+const WS_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct HandshakeResponse {
@@ -42,7 +43,8 @@ pub struct WSEvent {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct WSUsersData {
-    #[serde(default, deserialize_with = "de_null_default")]
+    /// Required: a `sync.users` event without the list must fail to decode
+    /// rather than replace the node's users with an empty set.
     pub users: Vec<UserInfo>,
 }
 
@@ -98,11 +100,27 @@ pub struct WSHandle {
     is_machine: bool,
     out_tx: mpsc::Sender<String>,
     shutdown: Arc<r2bx_common::cancel::Cancel>,
+    overflow: Arc<AtomicU64>,
+    secure: bool,
 }
 
 impl WSHandle {
+    /// Whether the channel is TLS (`wss`). Commands arriving over a plaintext
+    /// socket can be forged by anyone on the path.
+    pub fn is_secure(&self) -> bool {
+        self.secure
+    }
+
     pub fn is_connected(&self) -> bool {
         self.connected.load(Ordering::Relaxed)
+    }
+
+    /// Number of inbound events dropped because the consumer fell behind.
+    /// While the socket is up nothing else repairs a lost `sync.user.delta`
+    /// (HTTP user polling is skipped), so consumers must do a full resync
+    /// whenever this value changes.
+    pub fn overflow_count(&self) -> u64 {
+        self.overflow.load(Ordering::Relaxed)
     }
 
     pub fn send_event<T: Serialize>(&self, event: &str, data: &T) {
@@ -148,18 +166,30 @@ pub fn spawn_ws_client(
     let (out_tx, mut out_rx) = mpsc::channel::<String>(256);
     let (evt_tx, evt_rx) = mpsc::channel::<WSEvent>(512);
     let shutdown = Arc::new(r2bx_common::cancel::Cancel::new());
+    let overflow = Arc::new(AtomicU64::new(0));
 
     let handle = WSHandle {
         connected: connected.clone(),
         is_machine: machine_id > 0,
         out_tx,
         shutdown: shutdown.clone(),
+        overflow: overflow.clone(),
+        secure: {
+            let u = ws_url.trim_start().to_ascii_lowercase();
+            u.starts_with("wss://") || u.starts_with("https://")
+        },
+    };
+    let push_evt = move |evt: WSEvent| {
+        if let Err(mpsc::error::TrySendError::Full(_)) = evt_tx.try_send(evt) {
+            overflow.fetch_add(1, Ordering::Relaxed);
+        }
     };
 
     tokio::spawn(async move {
         let mut backoff = Duration::from_secs(2);
         let mut ever_connected = false;
         loop {
+            let mut up_since: Option<tokio::time::Instant> = None;
             match build_ws_request(&ws_url, &token, machine_id, node_id) {
                 Ok(req) => match tokio::time::timeout(
                     Duration::from_secs(10),
@@ -169,10 +199,10 @@ pub fn spawn_ws_client(
                 {
                     Ok(Ok((ws_stream, _))) => {
                         connected.store(true, Ordering::Relaxed);
-                        backoff = Duration::from_secs(2);
+                        up_since = Some(tokio::time::Instant::now());
                         info!(machine_id, node_id, "panel WebSocket connected");
                         if ever_connected {
-                            let _ = evt_tx.try_send(WSEvent {
+                            push_evt(WSEvent {
                                 event: "sync.config".to_string(),
                                 data: Value::Null,
                                 timestamp: None,
@@ -180,26 +210,42 @@ pub fn spawn_ws_client(
                         }
                         ever_connected = true;
                         let (mut sink, mut stream) = ws_stream.split();
+                        // Armed once and pushed back only when something is
+                        // *received*. Wrapping each `stream.next()` in a fresh
+                        // timeout restarted the clock on every outbound message
+                        // (status/device reports), so a half-open socket was
+                        // never detected while we kept sending.
+                        let read_deadline = tokio::time::sleep(WS_READ_TIMEOUT);
+                        tokio::pin!(read_deadline);
 
                         loop {
                             tokio::select! {
                                 _ = shutdown.cancelled() => {
-                                    let _ = sink.close().await;
+                                    let _ = tokio::time::timeout(WS_WRITE_TIMEOUT, sink.close()).await;
                                     connected.store(false, Ordering::Relaxed);
                                     return;
                                 }
                                 Some(text) = out_rx.recv() => {
-                                    if sink.send(Message::Text(text.into())).await.is_err() {
+                                    if !ws_send(&mut sink, Message::Text(text.into())).await {
                                         break;
                                     }
                                 }
-                                next = tokio::time::timeout(WS_READ_TIMEOUT, stream.next()) => {
-                                    match next {
+                                _ = &mut read_deadline => {
+                                    warn!("panel WS read timeout (half-open), reconnecting");
+                                    break;
+                                }
+                                next = stream.next() => {
+                                    read_deadline
+                                        .as_mut()
+                                        .reset(tokio::time::Instant::now() + WS_READ_TIMEOUT);
+                                    match next.map(Ok::<_, ()>).transpose() {
                                         Ok(Some(Ok(Message::Text(txt)))) => {
                                             if let Ok(evt) = serde_json::from_str::<WSEvent>(&txt) {
                                                 match evt.event.as_str() {
                                                     "ping" => {
-                                                        let _ = sink.send(Message::Text(r#"{"event":"pong"}"#.into())).await;
+                                                        if !ws_send(&mut sink, Message::Text(r#"{"event":"pong"}"#.into())).await {
+                                                            break;
+                                                        }
                                                     }
                                                     "auth.success" => {
                                                         info!(machine_id, node_id, "panel WS auth success");
@@ -207,23 +253,19 @@ pub fn spawn_ws_client(
                                                     "error" => {
                                                         warn!(machine_id, node_id, data = %evt.data, "panel WS error event");
                                                     }
-                                                    _ => {
-                                                        let _ = evt_tx.try_send(evt);
-                                                    }
+                                                    _ => push_evt(evt),
                                                 }
                                             }
                                         }
                                         Ok(Some(Ok(Message::Ping(p)))) => {
-                                            let _ = sink.send(Message::Pong(p)).await;
+                                            if !ws_send(&mut sink, Message::Pong(p)).await {
+                                                break;
+                                            }
                                         }
                                         Ok(Some(Ok(Message::Pong(_)))) => {}
                                         Ok(Some(Ok(Message::Close(_)))) | Ok(None) => break,
                                         Ok(Some(Err(e))) => {
                                             warn!("panel WS read error: {e}");
-                                            break;
-                                        }
-                                        Err(_) => {
-                                            warn!("panel WS read timeout (half-open), reconnecting");
                                             break;
                                         }
                                         _ => {}
@@ -245,6 +287,13 @@ pub fn spawn_ws_client(
                 }
             }
 
+            // Back off from scratch only after a connection that actually held. If the
+            // panel accepts and then drops us (bad auth, overload), resetting on every
+            // accept meant a reconnect every 2-4 s forever, each one triggering a full
+            // config + user resync on every node.
+            if up_since.is_some_and(|t| t.elapsed() >= Duration::from_secs(30)) {
+                backoff = Duration::from_secs(2);
+            }
             // Add jitter (1x..2x backoff) to avoid thundering herd on panel restarts.
             let jitter_ms = rand::random::<u64>() % (backoff.as_millis() as u64).max(1);
             let wait = backoff + Duration::from_millis(jitter_ms);
@@ -257,6 +306,19 @@ pub fn spawn_ws_client(
     });
 
     (handle, evt_rx)
+}
+
+/// Bounded write: with a dead peer and a full send buffer an unbounded
+/// `send` parks this loop (no reads, no timeout) while `connected` stays true,
+/// and the node silently stops receiving user updates.
+async fn ws_send<S>(sink: &mut S, msg: Message) -> bool
+where
+    S: futures_util::Sink<Message> + Unpin,
+{
+    matches!(
+        tokio::time::timeout(WS_WRITE_TIMEOUT, sink.send(msg)).await,
+        Ok(Ok(()))
+    )
 }
 
 fn build_ws_request(

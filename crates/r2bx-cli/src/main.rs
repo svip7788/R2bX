@@ -178,6 +178,10 @@ fn init_logging(level: &str) {
 struct RunningRuntime {
     machines: HashMap<String, (String, machine::MachineManager)>,
     nodes: HashMap<String, (String, controller::NodeController)>,
+    /// Standalone nodes whose start failed (panel unreachable at boot, port
+    /// briefly busy, ...): retried periodically instead of staying down until
+    /// someone edits the config or sends SIGHUP.
+    failed: Vec<(String, String, NodeConfig)>,
 }
 
 impl RunningRuntime {
@@ -185,6 +189,29 @@ impl RunningRuntime {
         Self {
             machines: HashMap::new(),
             nodes: HashMap::new(),
+            failed: Vec::new(),
+        }
+    }
+
+    fn has_failed(&self) -> bool {
+        !self.failed.is_empty()
+    }
+
+    async fn retry_failed(&mut self, engine: &Arc<Engine>) {
+        for (tag, sig, nc) in std::mem::take(&mut self.failed) {
+            if self.nodes.contains_key(&tag) {
+                continue;
+            }
+            match controller::NodeController::start(nc.clone(), 0, engine.clone(), None).await {
+                Ok(ctrl) => {
+                    info!(%tag, "Standalone node started on retry");
+                    self.nodes.insert(tag, (sig, ctrl));
+                }
+                Err(e) => {
+                    warn!(%tag, "Standalone node still failing to start, will retry: {e:#}");
+                    self.failed.push((tag, sig, nc));
+                }
+            }
         }
     }
 
@@ -196,6 +223,8 @@ impl RunningRuntime {
         engine: &Arc<Engine>,
         trigger_sync_unchanged: bool,
     ) -> Result<()> {
+        // Rebuilt below from the new config.
+        self.failed.clear();
         let machines = conf.enabled_machines();
         if !machines.is_empty() {
             if !conf.nodes.is_empty() {
@@ -287,11 +316,14 @@ impl RunningRuntime {
             if self.nodes.contains_key(&tag) {
                 continue;
             }
-            match controller::NodeController::start(nc, 0, engine.clone(), None).await {
+            match controller::NodeController::start(nc.clone(), 0, engine.clone(), None).await {
                 Ok(ctrl) => {
                     self.nodes.insert(tag, (sig, ctrl));
                 }
-                Err(e) => error!(%tag, "Failed to start standalone node: {e:#}"),
+                Err(e) => {
+                    error!(%tag, "Failed to start standalone node, will retry: {e:#}");
+                    self.failed.push((tag, sig, nc));
+                }
             }
         }
         Ok(())
@@ -353,6 +385,8 @@ async fn run_server(config_path: &PathBuf, watch: bool) -> Result<()> {
     let mut last_stamp = read_file_stamp(config_path);
     let mut watch_tick = tokio::time::interval(Duration::from_secs(2));
     watch_tick.tick().await;
+    let mut retry_tick = tokio::time::interval(Duration::from_secs(30));
+    retry_tick.tick().await;
 
     #[cfg(unix)]
     let (mut sigterm, mut sighup) = {
@@ -381,6 +415,7 @@ async fn run_server(config_path: &PathBuf, watch: bool) -> Result<()> {
                     std::future::pending::<()>().await;
                 }
             } => LoopEvent::Reload { force_sync: true },
+            _ = retry_tick.tick(), if runtime.has_failed() => LoopEvent::RetryFailed,
             _ = watch_tick.tick(), if watch => {
                 if file_meta_changed(config_path, &last_stamp) {
                     if let Some(new_stamp) = read_file_stamp(config_path) {
@@ -403,6 +438,7 @@ async fn run_server(config_path: &PathBuf, watch: bool) -> Result<()> {
         #[cfg(not(unix))]
         let event = tokio::select! {
             _ = tokio::signal::ctrl_c() => LoopEvent::Shutdown,
+            _ = retry_tick.tick(), if runtime.has_failed() => LoopEvent::RetryFailed,
             _ = watch_tick.tick(), if watch => {
                 if file_meta_changed(config_path, &last_stamp) {
                     if let Some(new_stamp) = read_file_stamp(config_path) {
@@ -424,6 +460,7 @@ async fn run_server(config_path: &PathBuf, watch: bool) -> Result<()> {
 
         match event {
             LoopEvent::Continue => {}
+            LoopEvent::RetryFailed => runtime.retry_failed(&engine).await,
             LoopEvent::Shutdown => {
                 info!("Shutdown signal received, flushing traffic and stopping R2bX");
                 break;
@@ -461,6 +498,7 @@ async fn run_server(config_path: &PathBuf, watch: bool) -> Result<()> {
 
 enum LoopEvent {
     Continue,
+    RetryFailed,
     Reload { force_sync: bool },
     Shutdown,
 }
@@ -521,11 +559,29 @@ fn machine_set(path: &PathBuf, panel: &str, machine_id: i64, token: &str) -> Res
         fs::create_dir_all(parent)?;
     }
     let json = serde_json::to_string_pretty(&conf)?;
-    // Atomic write (temp file + rename) so a live config watcher never observes a half-written file.
-    let tmp = path.with_extension("json.tmp");
-    fs::write(&tmp, &json).with_context(|| format!("write {}", tmp.display()))?;
-    fs::rename(&tmp, path).with_context(|| format!("rename {} -> {}", tmp.display(), path.display()))?;
+    write_config_atomic(path, &json)?;
     println!("{status}");
+    Ok(())
+}
+
+/// Atomic write (temp file + rename) so a live config watcher never observes a
+/// half-written file. The temp file is created 0600: the config holds panel
+/// tokens, and a plain `fs::write` (0644 under the usual umask) renamed over it
+/// left them readable by every local user.
+fn write_config_atomic(path: &Path, json: &str) -> Result<()> {
+    use std::io::Write;
+    let tmp = path.with_extension("json.tmp");
+    let _ = fs::remove_file(&tmp);
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+    let mut f = opts.open(&tmp).with_context(|| format!("write {}", tmp.display()))?;
+    f.write_all(json.as_bytes())
+        .and_then(|_| f.sync_all())
+        .with_context(|| format!("write {}", tmp.display()))?;
+    drop(f);
+    fs::rename(&tmp, path).with_context(|| format!("rename {} -> {}", tmp.display(), path.display()))?;
     Ok(())
 }
 
@@ -559,9 +615,7 @@ fn machine_remove(path: &PathBuf, panel: &str) -> Result<()> {
         bail!("panel {} not found in {}", panel, path.display());
     }
     let json = serde_json::to_string_pretty(&conf)?;
-    let tmp = path.with_extension("json.tmp");
-    fs::write(&tmp, &json).with_context(|| format!("write {}", tmp.display()))?;
-    fs::rename(&tmp, path).with_context(|| format!("rename {} -> {}", tmp.display(), path.display()))?;
+    write_config_atomic(path, &json)?;
     println!("MACHINE_removed {panel}");
     Ok(())
 }

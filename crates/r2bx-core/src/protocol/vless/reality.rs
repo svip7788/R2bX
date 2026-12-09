@@ -24,7 +24,7 @@ use r2bx_common::addr::{Destination, Host};
 use r2bx_common::types::{RealityExtraConfig, TlsSettings};
 
 use crate::copy::{relay_tcp_fallback, DEFAULT_CONN_IDLE};
-use crate::outbound::{dial_tcp, DialConfig};
+use crate::outbound::{dial_direct_tcp, DialConfig};
 
 const TLS_REC_CHANGE_CIPHER_SPEC: u8 = 0x14;
 const TLS_REC_ALERT: u8 = 0x15;
@@ -71,7 +71,9 @@ impl Drop for TlsScratch {
     fn drop(&mut self) {
         if self.0.capacity() <= TLS_SCRATCH_CAP * 2 {
             let v = std::mem::take(&mut self.0);
-            TLS_SCRATCH_POOL.with(|p| {
+            // `try_with`: a connection dropped while its worker thread is tearing down must
+            // not panic (abort) on the already-destroyed thread-local.
+            let _ = TLS_SCRATCH_POOL.try_with(|p| {
                 let mut pool = p.borrow_mut();
                 if pool.len() < TLS_SCRATCH_POOL_MAX {
                     pool.push(v);
@@ -1462,7 +1464,8 @@ async fn forward_fallback(
         Host::Domain(cfg.dest_host.clone())
     };
     let dest = Destination::tcp(host, cfg.dest_port);
-    let mut target = dial_tcp(&dest, dial_cfg, None)
+    // Operator-configured REALITY dest: may legitimately be a local web server.
+    let mut target = dial_direct_tcp(&dest, dial_cfg.send_ip, dial_cfg.dns_strategy)
         .await
         .map_err(|e| io::Error::other(e.to_string()))?;
 

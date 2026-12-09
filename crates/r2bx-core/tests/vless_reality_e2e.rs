@@ -149,6 +149,7 @@ async fn vless_reality_x25519_mlkem768_vision_udp_and_fallback_e2e() {
     let engine = Engine::new();
     let limiter = NodeLimiter::new(&LimitConfig::default());
     let options = NodeOptions {
+        allow_private_outbound: true, // tests dial 127.0.0.1
         listen_ip: "127.0.0.1".to_string(),
         send_ip: "0.0.0.0".to_string(),
         ..NodeOptions::default()

@@ -129,6 +129,7 @@ impl Engine {
         let dial_cfg = DialConfig {
             send_ip,
             dns_strategy: DnsStrategy::parse(&options.dns_type),
+            block_private: !options.allow_private_outbound,
         };
 
         // Peek existing node (if rebuilding): reuse its UserTable to avoid auth gaps & traffic loss.
@@ -238,15 +239,34 @@ impl Engine {
         Ok(users)
     }
 
+    /// First half of removing a node: stop accepting and close every live
+    /// connection, but keep the node registered so the caller can still take a
+    /// final traffic report before `del_node`. Returns the connections closed.
+    pub fn begin_stop(&self, tag: &str) -> usize {
+        let guard = self.nodes.lock();
+        match guard.get(tag) {
+            Some(h) => {
+                h.shutdown.cancel();
+                h.limiter.shutdown()
+            }
+            None => 0,
+        }
+    }
+
     pub async fn del_node(&self, tag: &str) {
         let handle = self.nodes.lock().remove(tag);
         if let Some(handle) = handle {
-            // Park the table: a node restarted under the same tag inherits unreported
-            // traffic and the counters still referenced by draining connections.
-            self.retired_tables
-                .lock()
-                .insert(tag.to_string(), handle.users.clone());
+            handle.limiter.shutdown();
+            let users = handle.users.clone();
             handle.stop().await;
+            // Park the table only while it still holds unreported traffic (final
+            // report failed): a node restarted under the same tag picks it up.
+            // Otherwise drop it, so removed nodes do not pin their user tables.
+            if users.has_pending_traffic() {
+                self.retired_tables.lock().insert(tag.to_string(), users);
+            } else {
+                self.retired_tables.lock().remove(tag);
+            }
             info!(tag = %tag, "rust core: node stopped");
         }
     }
@@ -297,18 +317,27 @@ impl Engine {
         Ok(removed)
     }
 
+    /// The node's user table, or the one parked while its inbound is down (a
+    /// rebuild that failed after the old listener was stopped). Traffic counted
+    /// before the failure stays reportable instead of being stranded until a
+    /// later rebuild happens to succeed.
+    fn traffic_table(&self, tag: &str) -> Option<Arc<UserTable>> {
+        if let Some(h) = self.nodes.lock().get(tag) {
+            return Some(h.users.clone());
+        }
+        self.retired_tables.lock().get(tag).cloned()
+    }
+
     pub fn take_traffic(&self, tag: &str, min_bytes: u64) -> Vec<UserTraffic> {
-        let guard = self.nodes.lock();
-        match guard.get(tag) {
-            Some(h) => h.users.take_traffic(min_bytes),
+        match self.traffic_table(tag) {
+            Some(users) => users.take_traffic(min_bytes),
             None => Vec::new(),
         }
     }
 
     pub fn restore_traffic(&self, tag: &str, traffic: &[UserTraffic]) {
-        let guard = self.nodes.lock();
-        if let Some(h) = guard.get(tag) {
-            h.users.restore_traffic(traffic);
+        if let Some(users) = self.traffic_table(tag) {
+            users.restore_traffic(traffic);
         }
     }
 
@@ -338,6 +367,7 @@ impl Engine {
     pub async fn close_all(&self) {
         let drained: Vec<NodeHandle> = self.nodes.lock().drain().map(|(_, v)| v).collect();
         for h in drained {
+            h.limiter.shutdown();
             h.stop().await;
         }
     }

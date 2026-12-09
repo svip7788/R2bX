@@ -16,6 +16,7 @@
       "MinReportTraffic": 0,
       "EnableProxyProtocol": false,
       "DisableSniffing": false,
+      "AllowPrivateOutbound": false,
       "CertConfig": {
         "CertMode": "self",
         "RejectUnknownSni": false,

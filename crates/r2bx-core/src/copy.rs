@@ -44,6 +44,15 @@ impl Activity {
             .store(self.start.elapsed().as_millis() as u64, Ordering::Relaxed);
     }
 
+    /// Whether nothing was recorded for at least `idle`. For loops that keep a
+    /// per-direction read timeout: when it fires, the session only ends if the
+    /// other direction was quiet too.
+    #[inline]
+    pub fn is_idle(&self, idle: Duration) -> bool {
+        let last = Duration::from_millis(self.last_ms.load(Ordering::Relaxed));
+        self.start.elapsed().saturating_sub(last) >= idle
+    }
+
     /// Resolves once no `touch()` happened for `idle`. Create it once per
     /// connection and poll it (pinned) from a `select!`; don't recreate per read.
     pub async fn idle(&self, idle: Duration) {
@@ -164,6 +173,8 @@ where
 /// directions were idle for `idle`.
 /// `stop` resolves when the stream must end (kick, session close, ...); it is
 /// polled in place, so no forwarding task is needed to combine several signals.
+/// `max_chunk` caps one read, for callers that frame each chunk and want
+/// header + chunk to fill exactly one TLS record.
 #[allow(clippy::too_many_arguments)]
 pub async fn pump_tcp_readable<F, Fut, S>(
     reader: tokio::net::tcp::OwnedReadHalf,
@@ -172,6 +183,7 @@ pub async fn pump_tcp_readable<F, Fut, S>(
     stop: S,
     idle: Duration,
     act: Arc<Activity>,
+    max_chunk: usize,
     mut on_chunk: F,
 ) -> io::Result<()>
 where
@@ -193,7 +205,8 @@ where
         // Borrow buffer ONLY while actually reading from the kernel.
         let chunk = {
             let mut buf = PooledBuf::acquire();
-            match reader.try_read(&mut buf) {
+            let cap = buf.len().min(max_chunk);
+            match reader.try_read(&mut buf[..cap]) {
                 Ok(0) => return Ok(()),
                 Ok(n) => buf[..n].to_vec(),
                 Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => continue,
@@ -266,5 +279,17 @@ mod tests {
         let mut b = [0u8; 4];
         c.read_exact(&mut b).await.unwrap();
         assert_eq!(&b, b"ping");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn is_idle_follows_the_last_touch() {
+        let act = Activity::new();
+        let idle = Duration::from_secs(10);
+        tokio::time::advance(Duration::from_secs(8)).await;
+        act.touch();
+        tokio::time::advance(Duration::from_secs(8)).await;
+        assert!(!act.is_idle(idle), "8 s since the last touch");
+        tokio::time::advance(Duration::from_secs(3)).await;
+        assert!(act.is_idle(idle));
     }
 }

@@ -22,26 +22,40 @@ fi
 
 # ---------- 基础工具 ----------
 
+# 这里下载的脚本都会以 root 执行，而且没有校验值可比对，所以只信任 GitHub 官方域名。
+# 第三方镜像可以任意替换内容；确实只能走镜像的机器，需显式设置 R2BX_INSECURE_SKIP_VERIFY=1。
 fetch() {
     local url="https://raw.githubusercontent.com/${repo}/HEAD/$1"
-    curl -fsSL --connect-timeout 10 "$url" -o "$2" \
-        || curl -fsSL --connect-timeout 15 "https://ghfast.top/${url}" -o "$2" \
-        || curl -fsSL --connect-timeout 15 "https://gh-proxy.com/${url}" -o "$2"
+    curl -fsSL --connect-timeout 10 "$url" -o "$2" && return 0
+    if [[ "${R2BX_INSECURE_SKIP_VERIFY:-}" == "1" ]]; then
+        echo -e "${yellow}警告：按 R2BX_INSECURE_SKIP_VERIFY=1 改用第三方镜像下载 $1（内容未校验）${plain}"
+        curl -fsSL --connect-timeout 15 "https://ghfast.top/${url}" -o "$2" \
+            || curl -fsSL --connect-timeout 15 "https://gh-proxy.com/${url}" -o "$2"
+        return $?
+    fi
+    return 1
 }
 
-run_remote() {
-    local tmp
+# 运行仓库里的脚本：先取 GitHub 官方最新版；取不到时退回随发布包安装到本机的副本
+# （发布包经过 SHA256 校验）。$1 仓库内路径，$2 本机副本路径，$3 解释器，其余为脚本参数。
+run_script() {
+    local rel=$1 local_copy=$2 shell=$3 tmp rc
+    shift 3
     tmp=$(mktemp) || return 1
-    if ! fetch "$1" "$tmp"; then
+    if fetch "$rel" "$tmp" && $shell -n "$tmp"; then
+        $shell "$tmp" "$@"
+        rc=$?
         rm -f "$tmp"
-        echo -e "${red}下载 $1 失败，请检查本机能否访问 GitHub${plain}"
-        return 1
+        return $rc
     fi
-    shift
-    bash "$tmp" "$@"
-    local rc=$?
     rm -f "$tmp"
-    return $rc
+    if [[ -n $local_copy && -f $local_copy ]]; then
+        echo -e "${gray}无法从 GitHub 获取 ${rel}，使用本机已安装版本自带的副本${plain}"
+        $shell "$local_copy" "$@"
+        return $?
+    fi
+    echo -e "${red}下载 ${rel} 失败，请检查本机能否访问 raw.githubusercontent.com${plain}"
+    return 1
 }
 
 svc() {
@@ -92,7 +106,8 @@ main_pid() {
     if $openrc; then
         [[ -f /run/R2bX.pid ]] && cat /run/R2bX.pid 2>/dev/null
     else
-        systemctl show R2bX -p MainPID --value 2>/dev/null
+        # `--value` 需要 systemd 230+，CentOS 7 是 219
+        systemctl show R2bX -p MainPID 2>/dev/null | cut -d= -f2
     fi
 }
 
@@ -132,12 +147,12 @@ start() {
         return 1
     fi
     svc start
-    if wait_state up; then echo -e "${green}R2bX 启动成功${plain}"; else echo -e "${red}R2bX 启动失败，请运行 r2bx log 查看日志${plain}"; fi
+    if wait_state up; then echo -e "${green}R2bX 启动成功${plain}"; else echo -e "${red}R2bX 启动失败，请运行 r2bx log 查看日志${plain}"; return 1; fi
 }
 
 stop() {
     svc stop
-    if wait_state down; then echo -e "${green}R2bX 已停止${plain}"; else echo -e "${red}R2bX 停止失败${plain}"; fi
+    if wait_state down; then echo -e "${green}R2bX 已停止${plain}"; else echo -e "${red}R2bX 停止失败${plain}"; return 1; fi
 }
 
 restart() {
@@ -147,7 +162,7 @@ restart() {
         return 1
     fi
     svc restart
-    if wait_state up; then echo -e "${green}R2bX 重启成功${plain}"; else echo -e "${red}R2bX 启动失败，请运行 r2bx log 查看日志${plain}"; fi
+    if wait_state up; then echo -e "${green}R2bX 重启成功${plain}"; else echo -e "${red}R2bX 启动失败，请运行 r2bx log 查看日志${plain}"; return 1; fi
 }
 
 # 零中断热重载：先校验 config.json，再发送 SIGHUP 触发差量重载与面板同步
@@ -210,7 +225,7 @@ do_install() {
         echo -e "${yellow}R2bX 已安装，如需升级请选择更新${plain}"
         return
     fi
-    run_remote install/install.sh "$@"
+    run_script install/install.sh "" bash "$@"
 }
 
 update() {
@@ -219,7 +234,7 @@ update() {
         read -rp "输入版本号（回车安装最新版）: " ver
     fi
     is_machine && echo -e "${gray}提示：机器模式也可直接在面板点击「升级」${plain}"
-    run_remote install/install.sh $ver && echo -e "${green}更新完成${plain}"
+    run_script install/install.sh /usr/local/R2bX/install.sh bash $ver && echo -e "${green}更新完成${plain}"
 }
 
 rollback() {
@@ -304,15 +319,18 @@ enable_bbr() {
     if bbr_on; then
         echo -e "${green}BBR 已开启（如需重跑内存自适应调优可继续）${plain}"
     fi
-    local tmp
-    tmp=$(mktemp) || return 1
-    fetch scripts/bbr.sh "$tmp" && sh "$tmp"
-    rm -f "$tmp"
+    # 优先用随当前版本安装、已校验的副本，与正在运行的二进制保持一致。
+    if [[ -f /usr/local/R2bX/bbr.sh ]]; then
+        sh /usr/local/R2bX/bbr.sh
+    else
+        run_script scripts/bbr.sh "" sh
+    fi
 }
 
 tune() {
     [[ -f /etc/sysctl.d/99-r2bx-performance.conf ]] || { echo -e "${red}未找到 /etc/sysctl.d/99-r2bx-performance.conf${plain}"; return 1; }
-    sysctl --system >/dev/null && echo -e "${green}内核网络参数已重载${plain}"
+    { sysctl --system >/dev/null 2>&1 || sysctl -p /etc/sysctl.d/99-r2bx-performance.conf >/dev/null; } \
+        && echo -e "${green}内核网络参数已重载${plain}"
 }
 
 open_ports() {
@@ -338,7 +356,8 @@ x25519() { need_install && $bin x25519; }
 
 uptime_text() {
     local ts s
-    ts=$(systemctl show R2bX -p ActiveEnterTimestamp --value 2>/dev/null)
+    ts=$(systemctl show R2bX -p ActiveEnterTimestamp 2>/dev/null | cut -d= -f2-)
+    [[ -n $ts ]] || return
     ts=$(date -d "$ts" +%s 2>/dev/null) || return
     s=$(($(date +%s) - ts))
     if ((s >= 86400)); then

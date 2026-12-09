@@ -48,6 +48,15 @@ const MAX_FRAME_PAYLOAD: usize = 0xffff;
 /// 8 × ≤64 KiB (typically 8 × 16 KiB) instead of 64 × 64 KiB = 4 MiB, which with
 /// 1024 streams/session allowed ~4 GiB per session.
 const STREAM_QUEUE_FRAMES: usize = 8;
+/// Session downlink queue depth (frames). Every stream of a session feeds this
+/// one queue; 256 let a client slower than its targets park 4 MiB per session
+/// (16 MiB with 64 KiB UoT frames). The writer drains in batches, so a short
+/// queue costs no throughput, it only applies backpressure sooner.
+const SESSION_QUEUE_FRAMES: usize = 32;
+/// Downlink read size: frame header + payload fill exactly one TLS record. A full
+/// 16 KiB payload pushed the 7-byte header into a TLS record and syscall of its
+/// own, a fixed 29-byte record in front of every full-size one.
+const DOWNLINK_CHUNK: usize = 16 * 1024 - 7;
 /// A stream whose queue stays full this long (target not reading) is reset so it
 /// can't freeze the shared session reader for every other stream.
 const STREAM_SEND_STALL: Duration = Duration::from_secs(30);
@@ -222,27 +231,32 @@ where
     }
 
     // 2. Spawn single writer task so all streams push frames lock-free with coalesced flushes.
-    let (frame_tx, mut frame_rx) = mpsc::channel::<OutFrame>(256);
+    let (frame_tx, mut frame_rx) = mpsc::channel::<OutFrame>(SESSION_QUEUE_FRAMES);
     let session_closed = Arc::new(Cancel::new());
     let writer_closed = session_closed.clone();
     let writer_task = tokio::spawn(async move {
         let mut bw = BufWriter::with_capacity(16 * 1024, wr);
         let mut hdr = [0u8; 7];
-        while let Some(frame) = frame_rx.recv().await {
-            if write_single_frame(&mut bw, &mut hdr, &frame).await.is_err() {
-                break;
-            }
-            while let Ok(next) = frame_rx.try_recv() {
-                if write_single_frame(&mut bw, &mut hdr, &next).await.is_err() {
-                    writer_closed.cancel();
-                    return;
+        // Every write is bounded: a client that vanished or stopped reading would
+        // otherwise park this task (and, through the full queue, every stream and
+        // the heartbeat) until the kernel gives up retransmitting, or forever on a
+        // zero window. `timeout` polls the write first, so a write that completes
+        // at once never touches the timer wheel.
+        'session: while let Some(frame) = frame_rx.recv().await {
+            let mut next = Some(frame);
+            while let Some(f) = next.take() {
+                let res =
+                    tokio::time::timeout(DEFAULT_CONN_IDLE, write_single_frame(&mut bw, &mut hdr, &f)).await;
+                if !matches!(res, Ok(Ok(()))) {
+                    break 'session;
                 }
+                next = frame_rx.try_recv().ok();
             }
-            if bw.flush().await.is_err() {
+            if !matches!(tokio::time::timeout(DEFAULT_CONN_IDLE, bw.flush()).await, Ok(Ok(()))) {
                 break;
             }
         }
-        let _ = bw.shutdown().await;
+        let _ = tokio::time::timeout(Duration::from_secs(5), bw.shutdown()).await;
         writer_closed.cancel();
     });
 
@@ -255,30 +269,67 @@ where
     let mut last_read = Instant::now();
     let mut heartbeat_sent_at: Option<Instant> = None;
 
-    let loop_res: io::Result<()> = loop {
+    // One timer for the whole session, re-armed lazily when it fires, instead of
+    // a new timer registration per frame.
+    let idle = tokio::time::sleep(DEFAULT_CONN_IDLE);
+    tokio::pin!(idle);
+    // Bytes of the current frame header already read. Kept across the idle
+    // timeout so a header that straddles it is not lost (which would desync
+    // the session); `read` is cancel-safe, `read_exact` is not.
+    let mut hdr_n = 0usize;
+    // Registered once for the session rather than once per frame.
+    let closed = session_closed.cancelled();
+    tokio::pin!(closed);
+
+    // An async block so `?` and `break` both fall through to the cleanup below.
+    let loop_res: io::Result<()> = async {
+      loop {
         // Reclaim closed stream entries opportunistically so map stays bounded.
         if streams.len() > 64 {
             streams.retain(|_, e| !e.tx.is_closed());
         }
 
-        let wait_dur = if let Some(hb) = heartbeat_sent_at {
-            HEARTBEAT_TIMEOUT.saturating_sub(hb.elapsed())
-        } else {
-            DEFAULT_CONN_IDLE.saturating_sub(last_read.elapsed())
-        };
-
-        let read_hdr = tokio::select! {
-            _ = session_closed.cancelled() => break Ok(()),
-            res = tokio::time::timeout(wait_dur, reader.read_exact(&mut fhdr)) => res,
-        };
-
-        match read_hdr {
-            Err(_) => {
-                if heartbeat_sent_at.is_some() {
-                    break Err(io::Error::new(io::ErrorKind::TimedOut, "anytls heartbeat timeout"));
+        let got_hdr = loop {
+            tokio::select! {
+                biased;
+                _ = &mut closed => return Ok(()),
+                res = reader.read(&mut fhdr[hdr_n..]) => {
+                    let n = res?;
+                    if n == 0 {
+                        return Err(io::ErrorKind::UnexpectedEof.into());
+                    }
+                    hdr_n += n;
+                    last_read = Instant::now();
+                    heartbeat_sent_at = None;
+                    if hdr_n == fhdr.len() {
+                        hdr_n = 0;
+                        break true;
+                    }
                 }
-                heartbeat_sent_at = Some(Instant::now());
-                if !send_frame_or_closed(
+                _ = idle.as_mut() => {
+                    let deadline = match heartbeat_sent_at {
+                        Some(hb) => hb + HEARTBEAT_TIMEOUT,
+                        None => last_read + DEFAULT_CONN_IDLE,
+                    };
+                    if Instant::now() < deadline {
+                        idle.as_mut().reset(tokio::time::Instant::from_std(deadline));
+                        continue;
+                    }
+                    break false;
+                }
+            }
+        };
+
+        if !got_hdr {
+            if heartbeat_sent_at.is_some() {
+                break Err(io::Error::new(io::ErrorKind::TimedOut, "anytls heartbeat timeout"));
+            }
+            heartbeat_sent_at = Some(Instant::now());
+            // Bounded: with the downlink queue full (client not reading) the probe
+            // could not even be queued, and the heartbeat deadline never started.
+            let queued = tokio::time::timeout(
+                HEARTBEAT_TIMEOUT,
+                send_frame_or_closed(
                     &frame_tx,
                     &session_closed,
                     OutFrame {
@@ -286,17 +337,15 @@ where
                         sid: 0,
                         data: Vec::new(),
                     },
-                )
-                .await
-                {
-                    break Ok(());
+                ),
+            )
+            .await;
+            match queued {
+                Ok(true) => continue,
+                Ok(false) => break Ok(()),
+                Err(_) => {
+                    break Err(io::Error::new(io::ErrorKind::TimedOut, "anytls heartbeat timeout"));
                 }
-                continue;
-            }
-            Ok(Err(e)) => break Err(e),
-            Ok(Ok(_)) => {
-                last_read = Instant::now();
-                heartbeat_sent_at = None;
             }
         }
 
@@ -307,13 +356,13 @@ where
         match cmd {
             CMD_WASTE => {
                 if len > 0 {
-                    discard_exact(&mut reader, len).await?;
+                    read_discard(&mut reader, len, &mut idle).await?;
                 }
             }
             CMD_SETTINGS => {
                 let mut data = vec![0u8; len];
                 if len > 0 {
-                    reader.read_exact(&mut data).await?;
+                    read_body(&mut reader, &mut data, &mut idle).await?;
                 }
                 if handshake_done {
                     continue;
@@ -364,7 +413,7 @@ where
             }
             CMD_HEART_REQUEST => {
                 if len > 0 {
-                    discard_exact(&mut reader, len).await?;
+                    read_discard(&mut reader, len, &mut idle).await?;
                 }
                 let _ = send_frame_or_closed(
                     &frame_tx,
@@ -379,7 +428,7 @@ where
             }
             CMD_HEART_RESPONSE => {
                 if len > 0 {
-                    discard_exact(&mut reader, len).await?;
+                    read_discard(&mut reader, len, &mut idle).await?;
                 }
             }
             CMD_SYN => {
@@ -400,7 +449,7 @@ where
                     ));
                 }
                 if len > 0 {
-                    discard_exact(&mut reader, len).await?;
+                    read_discard(&mut reader, len, &mut idle).await?;
                     reject_stream(&frame_tx, peer_version, sid, "unexpected syn body").await;
                     continue;
                 }
@@ -447,15 +496,19 @@ where
                     break Err(io::Error::new(io::ErrorKind::InvalidData, "empty PSH frame"));
                 }
                 let mut payload = vec![0u8; len];
-                reader.read_exact(&mut payload).await?;
+                read_body(&mut reader, &mut payload, &mut idle).await?;
 
                 if let Some(entry) = streams.get(&sid) {
-                    let tx = entry.tx.clone();
-                    let sent = tokio::select! {
-                        _ = session_closed.cancelled() => break Ok(()),
-                        res = tokio::time::timeout(STREAM_SEND_STALL, tx.send(payload)) => {
-                            matches!(res, Ok(Ok(())))
-                        }
+                    // Fast path: queue has room (no timer, no sender clone).
+                    let sent = match entry.tx.try_send(payload) {
+                        Ok(()) => true,
+                        Err(mpsc::error::TrySendError::Closed(_)) => false,
+                        Err(mpsc::error::TrySendError::Full(payload)) => tokio::select! {
+                            _ = session_closed.cancelled() => break Ok(()),
+                            res = tokio::time::timeout(STREAM_SEND_STALL, entry.tx.send(payload)) => {
+                                matches!(res, Ok(Ok(())))
+                            }
+                        },
                     };
                     if !sent {
                         // Closed, or stalled: abort just this stream.
@@ -467,7 +520,7 @@ where
             }
             CMD_FIN => {
                 if len > 0 {
-                    discard_exact(&mut reader, len).await?;
+                    read_discard(&mut reader, len, &mut idle).await?;
                 }
                 if let Some(e) = streams.remove(&sid) {
                     // Dropping `e.tx` signals clean EOF to the stream task without aborting in-flight downlink.
@@ -476,11 +529,13 @@ where
             }
             _ => {
                 if len > 0 {
-                    discard_exact(&mut reader, len).await?;
+                    read_discard(&mut reader, len, &mut idle).await?;
                 }
             }
         }
-    };
+    }
+    }
+    .await;
 
     session_closed.cancel();
     for (_, e) in streams.drain() {
@@ -758,7 +813,12 @@ async fn run_stream_task(
                         }
                     }
                     None => {
+                        // CMD_FIN. AnyTLS has no half-close: the client has dropped the
+                        // stream and discards anything further for it. Queued uplink was
+                        // flushed above; now stop the downlink too, instead of pulling the
+                        // rest of a cancelled download from the target and billing it.
                         let _ = wr.shutdown().await;
+                        up_st.cancel();
                         break;
                     }
                 }
@@ -784,6 +844,7 @@ async fn run_stream_task(
         stop,
         DEFAULT_CONN_IDLE,
         act,
+        DOWNLINK_CHUNK,
         |chunk: Vec<u8>| {
             let tx = frame_tx.clone();
             async move {
@@ -971,6 +1032,11 @@ async fn run_uot_v2_stream(
     let down_lim = lim_cancel.clone();
     let down_sess = session_closed.clone();
 
+    // One activity clock for both directions: with a per-direction timeout, a
+    // target that stayed silent for the idle period ended the downlink for good
+    // while the uplink kept the session looking alive.
+    let act = Activity::new();
+    let down_act = act.clone();
     let down_task = tokio::spawn(async move {
         let mut rbuf = vec![0u8; 65535];
         loop {
@@ -982,6 +1048,7 @@ async fn run_uot_v2_stream(
             };
             match res {
                 Ok(Ok((n, from))) => {
+                    down_act.touch();
                     down_user.add_down(n as u64);
                     if let Some(bh) = &down_bucket {
                         bh.wait(n).await;
@@ -992,6 +1059,13 @@ async fn run_uot_v2_stream(
                     }
                     frame_body.extend_from_slice(&(n as u16).to_be_bytes());
                     frame_body.extend_from_slice(&rbuf[..n]);
+                    // Nearly always one frame: move the body instead of copying it again.
+                    if frame_body.len() <= MAX_FRAME_PAYLOAD {
+                        if down_tx.send(OutFrame { cmd: CMD_PSH, sid, data: frame_body }).await.is_err() {
+                            return;
+                        }
+                        continue;
+                    }
                     for part in frame_body.chunks(MAX_FRAME_PAYLOAD) {
                         if down_tx
                             .send(OutFrame {
@@ -1006,6 +1080,7 @@ async fn run_uot_v2_stream(
                         }
                     }
                 }
+                Err(_) if !down_act.is_idle(DEFAULT_CONN_IDLE) => continue,
                 _ => break,
             }
         }
@@ -1014,14 +1089,18 @@ async fn run_uot_v2_stream(
     // Uplink UoT packet decode & send loop
     let mut cached_connect_addr: Option<SocketAddr> = None;
     loop {
-        // Drain complete packets currently in `buf`
+        // Drain complete packets currently in `buf`. Parsed with a cursor and
+        // compacted once per read: copying each payload out and draining per packet
+        // cost an allocation plus a memmove of the whole remainder per datagram.
         let mut malformed = false;
+        let mut off = 0usize;
         loop {
-            let (pkt_dest, hdr_len) = if is_connect {
-                (default_dest.clone(), 0usize)
+            let rest = &buf[off..];
+            let (pkt_dest_owned, hdr_len) = if is_connect {
+                (None, 0usize)
             } else {
-                match parse_uot_addr(&buf) {
-                    Ok((h, p, c)) => (Destination::udp(h, p), c),
+                match parse_uot_addr(rest) {
+                    Ok((h, p, c)) => (Some(Destination::udp(h, p)), c),
                     Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => break,
                     Err(_) => {
                         malformed = true;
@@ -1029,25 +1108,26 @@ async fn run_uot_v2_stream(
                     }
                 }
             };
-            if buf.len() < hdr_len + 2 {
+            let pkt_dest = pkt_dest_owned.as_ref().unwrap_or(&default_dest);
+            if rest.len() < hdr_len + 2 {
                 break;
             }
-            let plen = u16::from_be_bytes([buf[hdr_len], buf[hdr_len + 1]]) as usize;
-            if buf.len() < hdr_len + 2 + plen {
+            let plen = u16::from_be_bytes([rest[hdr_len], rest[hdr_len + 1]]) as usize;
+            if rest.len() < hdr_len + 2 + plen {
                 break;
             }
-            let payload = buf[hdr_len + 2..hdr_len + 2 + plen].to_vec();
-            buf.drain(..hdr_len + 2 + plen);
+            let payload = &rest[hdr_len + 2..hdr_len + 2 + plen];
+            off += hdr_len + 2 + plen;
 
-            if !cfg.disable_sniffing {
-                if let Some(s) = sniff_udp(&payload) {
-                    if s.protocol == "bittorrent" && !cfg.limiter.allow_bt() {
-                        cfg.limiter
-                            .ban_bittorrent(user.uid, &client_ip.to_string(), &pkt_dest.to_string());
-                        malformed = true;
-                        break;
-                    }
-                }
+            if !cfg.disable_sniffing
+                && let Some(s) = sniff_udp(payload)
+                && s.protocol == "bittorrent"
+                && !cfg.limiter.allow_bt()
+            {
+                cfg.limiter
+                    .ban_bittorrent(user.uid, &client_ip.to_string(), &pkt_dest.to_string());
+                malformed = true;
+                break;
             }
 
             user.add_up(payload.len() as u64);
@@ -1059,18 +1139,19 @@ async fn run_uot_v2_stream(
                 if let Some(a) = cached_connect_addr {
                     Some(a)
                 } else {
-                    let resolved = resolve_dest(&pkt_dest, cfg.dial_cfg.dns_strategy).await.ok();
+                    let resolved = resolve_dest(pkt_dest, &cfg.dial_cfg).await.ok();
                     cached_connect_addr = resolved;
                     resolved
                 }
             } else {
-                resolve_dest(&pkt_dest, cfg.dial_cfg.dns_strategy).await.ok()
+                resolve_dest(pkt_dest, &cfg.dial_cfg).await.ok()
             };
 
             if let Some(addr) = target_addr {
-                let _ = send_udp_to(&sock, &payload, addr).await;
+                let _ = send_udp_to(&sock, payload, addr).await;
             }
         }
+        buf.drain(..off);
 
         if malformed || buf.len() > MAX_UOT_BUF {
             break;
@@ -1083,7 +1164,11 @@ async fn run_uot_v2_stream(
             res = tokio::time::timeout(DEFAULT_CONN_IDLE, up_rx.recv()) => res,
         };
         match next {
-            Ok(Some(chunk)) => buf.extend_from_slice(&chunk),
+            Ok(Some(chunk)) => {
+                act.touch();
+                buf.extend_from_slice(&chunk);
+            }
+            Err(_) if !act.is_idle(DEFAULT_CONN_IDLE) => continue,
             _ => break,
         }
     }
@@ -1148,6 +1233,58 @@ async fn write_single_frame<W: AsyncWrite + Unpin>(
     w.write_all(hdr).await?;
     if !frame.data.is_empty() {
         w.write_all(&frame.data).await?;
+    }
+    Ok(())
+}
+
+/// A frame body that makes no progress for this long kills the session (a peer
+/// that sends a header and then stalls would otherwise pin it until TCP gives up).
+const FRAME_BODY_STALL: Duration = Duration::from_secs(30);
+
+/// `read_exact` bounded by the session's shared timer. With data already
+/// buffered (the common case) the timer is not even polled.
+async fn read_body<R: AsyncRead + Unpin>(
+    r: &mut R,
+    buf: &mut [u8],
+    idle: &mut std::pin::Pin<&mut tokio::time::Sleep>,
+) -> io::Result<()> {
+    let mut n = 0usize;
+    let mut last = tokio::time::Instant::now();
+    while n < buf.len() {
+        tokio::select! {
+            biased;
+            res = r.read(&mut buf[n..]) => {
+                let k = res?;
+                if k == 0 {
+                    return Err(io::ErrorKind::UnexpectedEof.into());
+                }
+                n += k;
+                if n < buf.len() {
+                    last = tokio::time::Instant::now();
+                }
+            }
+            _ = idle.as_mut() => {
+                let deadline = last + FRAME_BODY_STALL;
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(io::Error::new(io::ErrorKind::TimedOut, "anytls frame body stalled"));
+                }
+                idle.as_mut().reset(deadline);
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn read_discard<R: AsyncRead + Unpin>(
+    r: &mut R,
+    mut remaining: usize,
+    idle: &mut std::pin::Pin<&mut tokio::time::Sleep>,
+) -> io::Result<()> {
+    let mut sink = [0u8; 1024];
+    while remaining > 0 {
+        let take = remaining.min(sink.len());
+        read_body(r, &mut sink[..take], idle).await?;
+        remaining -= take;
     }
     Ok(())
 }

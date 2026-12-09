@@ -192,6 +192,11 @@ pub struct NodeOptions {
     pub disable_sniffing: bool,
     #[serde(rename = "DNSType", default = "default_dns_type")]
     pub dns_type: String,
+    /// Let users reach loopback / LAN / link-local (cloud metadata) addresses
+    /// through this node. Off by default: otherwise any user can talk to
+    /// services bound to 127.0.0.1 on the node or to the provider's metadata API.
+    #[serde(rename = "AllowPrivateOutbound", default)]
+    pub allow_private_outbound: bool,
     #[serde(rename = "LimitConfig", default)]
     pub limit_config: LimitConfig,
     #[serde(rename = "CertConfig", default)]
@@ -220,6 +225,7 @@ impl Default for NodeOptions {
             enable_proxy_protocol: false,
             disable_sniffing: false,
             dns_type: default_dns_type(),
+            allow_private_outbound: false,
             limit_config: LimitConfig::default(),
             cert_config: CertConfig::default(),
         }

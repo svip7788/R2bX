@@ -34,8 +34,11 @@ pub struct AliveMap {
 
 #[derive(Debug, Clone, Deserialize)]
 struct UserListMsgpack {
-    #[serde(default, deserialize_with = "de_null_default")]
-    users: Vec<UserInfo>,
+    // `Option`, not a defaulted Vec: a 200 response without the key (an error or
+    // maintenance body) must not be read as "this node has no users", which
+    // would disconnect everyone.
+    #[serde(default)]
+    users: Option<Vec<UserInfo>>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -46,8 +49,8 @@ struct UserListJson {
     delta: bool,
     #[serde(default, deserialize_with = "de_null_default")]
     total: usize,
-    #[serde(default, deserialize_with = "de_null_default")]
-    users: Vec<UserInfo>,
+    #[serde(default)]
+    users: Option<Vec<UserInfo>>,
     #[serde(default, deserialize_with = "de_null_default")]
     add: Vec<UserInfo>,
     #[serde(default, deserialize_with = "de_null_default")]
@@ -169,11 +172,12 @@ impl PanelClient {
             .query(&self.auth_query())
             .send()
             .await
+            .map_err(reqwest::Error::without_url)
             .with_context(|| format!("POST {url}"))?;
         let status = resp.status();
-        let body = resp.bytes().await?;
+        let body = resp.bytes().await.map_err(reqwest::Error::without_url)?;
         if !status.is_success() {
-            bail!("handshake failed: {status} {}", String::from_utf8_lossy(&body));
+            bail!("handshake failed: {status} {}", err_body(&body, &self.token));
         }
         serde_json::from_slice(&body).context("decode handshake response")
     }
@@ -185,7 +189,7 @@ impl PanelClient {
         if !self.node_etag.is_empty() {
             req = req.header(IF_NONE_MATCH, &self.node_etag);
         }
-        let resp = req.send().await.with_context(|| format!("GET {url}"))?;
+        let resp = req.send().await.map_err(reqwest::Error::without_url).with_context(|| format!("GET {url}"))?;
         if resp.status() == StatusCode::NOT_MODIFIED {
             return Ok(None);
         }
@@ -196,9 +200,9 @@ impl PanelClient {
             .and_then(|v| v.to_str().ok())
             .unwrap_or("")
             .to_string();
-        let body = resp.bytes().await?;
+        let body = resp.bytes().await.map_err(reqwest::Error::without_url)?;
         if !status.is_success() {
-            bail!("get_node_info failed: {status} {}", String::from_utf8_lossy(&body));
+            bail!("get_node_info failed: {status} {}", err_body(&body, &self.token));
         }
         let hash = hex::encode(Sha256::digest(&body));
         if hash == self.node_body_hash {
@@ -254,7 +258,7 @@ impl PanelClient {
             req = req.header(IF_NONE_MATCH, &self.user_etag);
         }
 
-        let resp = req.send().await.with_context(|| format!("GET {url}"))?;
+        let resp = req.send().await.map_err(reqwest::Error::without_url).with_context(|| format!("GET {url}"))?;
         if resp.status() == StatusCode::NOT_MODIFIED {
             return Ok(None);
         }
@@ -271,19 +275,22 @@ impl PanelClient {
             .and_then(|v| v.to_str().ok())
             .unwrap_or("")
             .to_string();
-        let body = resp.bytes().await?;
+        let body = resp.bytes().await.map_err(reqwest::Error::without_url)?;
         if !status.is_success() {
-            bail!("get_user_list failed: {status} {}", String::from_utf8_lossy(&body));
+            bail!("get_user_list failed: {status} {}", err_body(&body, &self.token));
         }
 
         if content_type.contains("application/x-msgpack") {
             let parsed: UserListMsgpack =
                 rmp_serde::from_slice(&body).context("decode msgpack user list")?;
             drop(body);
+            let Some(users) = parsed.users else {
+                bail!("user list response has no `users` field");
+            };
             self.user_ver.clear();
             self.user_etag = etag;
             self.last_full_fetch = Some(Instant::now());
-            return Ok(Some(UserListUpdate::Full(parsed.users)));
+            return Ok(Some(UserListUpdate::Full(users)));
         }
 
         let parsed: UserListJson =
@@ -301,10 +308,13 @@ impl PanelClient {
             }));
         }
 
+        let Some(users) = parsed.users else {
+            bail!("user list response has no `users` field");
+        };
         self.user_ver = parsed.ver;
         self.user_etag = etag;
         self.last_full_fetch = Some(Instant::now());
-        Ok(Some(UserListUpdate::Full(parsed.users)))
+        Ok(Some(UserListUpdate::Full(users)))
     }
 
     pub async fn get_user_alive(&self) -> Result<AliveMap> {
@@ -315,9 +325,10 @@ impl PanelClient {
             .query(&self.auth_query())
             .send()
             .await
+            .map_err(reqwest::Error::without_url)
             .with_context(|| format!("GET {url}"))?;
         let status = resp.status();
-        let body = resp.bytes().await?;
+        let body = resp.bytes().await.map_err(reqwest::Error::without_url)?;
         if !status.is_success() {
             bail!("get_user_alive failed: {status}");
         }
@@ -353,6 +364,7 @@ impl PanelClient {
             .json(&req)
             .send()
             .await
+            .map_err(reqwest::Error::without_url)
             .with_context(|| format!("POST {url}"))?;
         let status = resp.status();
         if matches!(
@@ -363,7 +375,7 @@ impl PanelClient {
         }
         if !status.is_success() {
             let body = resp.text().await.unwrap_or_default();
-            bail!("report_v2 failed: {status} {body}");
+            bail!("report_v2 failed: {status} {}", err_body(body.as_bytes(), &self.token));
         }
         Ok(())
     }
@@ -383,6 +395,7 @@ impl PanelClient {
             .json(&m)
             .send()
             .await
+            .map_err(reqwest::Error::without_url)
             .with_context(|| format!("POST {url}"))?;
         if !resp.status().is_success() {
             bail!("report_user_traffic_v1 failed: {}", resp.status());
@@ -399,6 +412,7 @@ impl PanelClient {
             .json(alive)
             .send()
             .await
+            .map_err(reqwest::Error::without_url)
             .with_context(|| format!("POST {url}"))?;
         if !resp.status().is_success() {
             bail!("report_online_users_v1 failed: {}", resp.status());
@@ -418,6 +432,7 @@ impl PanelClient {
             .json(items)
             .send()
             .await
+            .map_err(reqwest::Error::without_url)
             .with_context(|| format!("POST {url}"))?;
         if !resp.status().is_success() {
             bail!("report_violations failed: {}", resp.status());
@@ -671,13 +686,55 @@ fn parse_route_matches(val: Option<&Value>) -> Vec<String> {
 }
 
 fn parse_interval(val: Option<&Value>) -> u64 {
-    match val {
+    let secs = match val {
         Some(Value::Number(n)) => n.as_u64().or_else(|| n.as_f64().map(|f| f as u64)).unwrap_or(0),
         Some(Value::String(s)) => s.parse().unwrap_or(0),
         _ => 0,
+    };
+    // Capped at a day: an absurd value overflows timer arithmetic downstream.
+    secs.min(86_400)
+}
+
+/// A panel error body for logs: short, and with the node token blanked in case
+/// the page echoes the request URL (debug pages do).
+pub(crate) fn err_body(body: &[u8], token: &str) -> String {
+    let text = String::from_utf8_lossy(body);
+    let mut out: String = text.chars().take(200).collect();
+    if !token.is_empty() {
+        out = out.replace(token, "***");
     }
+    out
 }
 
 pub fn to_fx_map<V>(m: HashMap<i64, V>) -> FxHashMap<i64, V> {
     m.into_iter().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn err_body_is_short_and_hides_the_token() {
+        let body = format!("<html>GET /api?token=s3cr3t-token {}</html>", "x".repeat(1000));
+        let out = err_body(body.as_bytes(), "s3cr3t-token");
+        assert!(!out.contains("s3cr3t-token"));
+        assert!(out.contains("token=***"));
+        assert!(out.chars().count() <= 200);
+    }
+
+    #[test]
+    fn user_list_without_users_key_is_not_an_empty_list() {
+        let j: UserListJson = serde_json::from_str(r#"{"message":"maintenance"}"#).unwrap();
+        assert!(j.users.is_none(), "must be rejected, not treated as zero users");
+        let j: UserListJson = serde_json::from_str(r#"{"users":[]}"#).unwrap();
+        assert_eq!(j.users.map(|u| u.len()), Some(0));
+    }
+
+    #[test]
+    fn absurd_intervals_are_capped() {
+        assert_eq!(parse_interval(Some(&serde_json::json!(1e19))), 86_400);
+        assert_eq!(parse_interval(Some(&serde_json::json!(u64::MAX))), 86_400);
+        assert_eq!(parse_interval(Some(&serde_json::json!("30"))), 30);
+    }
 }

@@ -66,7 +66,15 @@ fn load_or_generate_self_signed(
             let _ = fs::create_dir_all(parent);
         }
         let _ = fs::write(&cert_cfg.cert_file, &cert_pem);
-        let _ = fs::write(&cert_cfg.key_file, &key_pem);
+        // The private key is created 0600 (a plain write leaves it world-readable).
+        let _ = fs::remove_file(&cert_cfg.key_file);
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+        if let Ok(mut f) = opts.open(&cert_cfg.key_file) {
+            let _ = std::io::Write::write_all(&mut f, key_pem.as_bytes());
+        }
     }
 
     parse_pem_bytes(cert_pem.as_bytes(), key_pem.as_bytes())

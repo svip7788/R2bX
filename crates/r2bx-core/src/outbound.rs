@@ -12,6 +12,8 @@ use r2bx_common::addr::{Destination, Host};
 use r2bx_common::outbound::ParsedOutbound;
 
 const DIAL_TIMEOUT: Duration = Duration::from_secs(10);
+/// Connect + negotiation with an upstream SOCKS5/HTTP proxy (it also has to dial the target).
+const PROXY_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(20);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DnsStrategy {
@@ -36,6 +38,8 @@ impl DnsStrategy {
 pub struct DialConfig {
     pub send_ip: Option<IpAddr>,
     pub dns_strategy: DnsStrategy,
+    /// Refuse user destinations that are (or resolve to) internal addresses.
+    pub block_private: bool,
 }
 
 impl Default for DialConfig {
@@ -43,12 +47,24 @@ impl Default for DialConfig {
         Self {
             send_ip: None,
             dns_strategy: DnsStrategy::ForceIPv4,
+            block_private: false,
         }
     }
 }
 
-/// Resolve a `Destination` via the system resolver (`/etc/resolv.conf`) respecting `DnsStrategy`.
-pub async fn resolve_dest(dest: &Destination, strategy: DnsStrategy) -> Result<SocketAddr> {
+/// Resolve a user-supplied `Destination`, applying the node's DNS strategy and
+/// its internal-address policy. The check runs on the *resolved* address, so a
+/// public name pointing at 127.0.0.1 / 169.254.169.254 is refused too.
+pub async fn resolve_dest(dest: &Destination, cfg: &DialConfig) -> Result<SocketAddr> {
+    let addr = resolve_with(dest, cfg.dns_strategy).await?;
+    if cfg.block_private && r2bx_common::addr::is_internal_ip(addr.ip()) {
+        bail!("destination {addr} is an internal address (blocked)");
+    }
+    Ok(addr)
+}
+
+/// Resolve via the system resolver (`/etc/resolv.conf`) respecting `DnsStrategy`.
+async fn resolve_with(dest: &Destination, strategy: DnsStrategy) -> Result<SocketAddr> {
     match &dest.host {
         Host::Ip(ip) => Ok(SocketAddr::new(*ip, dest.port)),
         Host::Domain(domain) => {
@@ -83,14 +99,23 @@ pub async fn dial_tcp(
     override_outbound: Option<&ParsedOutbound>,
 ) -> Result<TcpStream> {
     match override_outbound {
-        None | Some(ParsedOutbound::Ref(_)) => dial_direct_tcp(dest, cfg.send_ip, cfg.dns_strategy).await,
+        None | Some(ParsedOutbound::Ref(_)) => {
+            let target = resolve_dest(dest, cfg).await?;
+            dial_tcp_addr(target, cfg.send_ip).await
+        }
         Some(ParsedOutbound::BindIp(ip)) => {
             let strat = if ip.is_ipv6() {
                 DnsStrategy::ForceIPv6
             } else {
                 DnsStrategy::ForceIPv4
             };
-            dial_direct_tcp(dest, Some(*ip), strat).await
+            let bound = DialConfig {
+                send_ip: Some(*ip),
+                dns_strategy: strat,
+                block_private: cfg.block_private,
+            };
+            let target = resolve_dest(dest, &bound).await?;
+            dial_tcp_addr(target, bound.send_ip).await
         }
         Some(ParsedOutbound::Socks5 {
             server,
@@ -98,15 +123,21 @@ pub async fn dial_tcp(
             username,
             password,
         }) => {
-            dial_socks5_tcp(
-                server,
-                *port,
-                username.as_deref(),
-                password.as_deref(),
-                dest,
-                cfg,
+            // Bounds the whole proxy handshake, not just the TCP connect: an upstream
+            // that accepts and then stalls would pin the task and its device slot.
+            tokio::time::timeout(
+                PROXY_HANDSHAKE_TIMEOUT,
+                dial_socks5_tcp(
+                    server,
+                    *port,
+                    username.as_deref(),
+                    password.as_deref(),
+                    dest,
+                    cfg,
+                ),
             )
             .await
+            .map_err(|_| anyhow!("socks5 upstream {server}:{port} handshake timed out"))?
         }
         Some(ParsedOutbound::Http {
             server,
@@ -114,15 +145,19 @@ pub async fn dial_tcp(
             username,
             password,
         }) => {
-            dial_http_connect_tcp(
-                server,
-                *port,
-                username.as_deref(),
-                password.as_deref(),
-                dest,
-                cfg,
+            tokio::time::timeout(
+                PROXY_HANDSHAKE_TIMEOUT,
+                dial_http_connect_tcp(
+                    server,
+                    *port,
+                    username.as_deref(),
+                    password.as_deref(),
+                    dest,
+                    cfg,
+                ),
             )
             .await
+            .map_err(|_| anyhow!("http upstream {server}:{port} handshake timed out"))?
         }
         Some(ParsedOutbound::Shadowsocks { .. }) => {
             bail!("shadowsocks relay outbound is not yet implemented in rust core")
@@ -130,12 +165,14 @@ pub async fn dial_tcp(
     }
 }
 
+/// Dial an operator-configured endpoint (REALITY dest, upstream proxy server):
+/// never subject to the internal-address policy, these are often local.
 pub async fn dial_direct_tcp(
     dest: &Destination,
     send_ip: Option<IpAddr>,
     strategy: DnsStrategy,
 ) -> Result<TcpStream> {
-    let target = resolve_dest(dest, strategy).await?;
+    let target = resolve_with(dest, strategy).await?;
     dial_tcp_addr(target, send_ip).await
 }
 
@@ -272,7 +309,28 @@ async fn dial_http_connect_tcp(
 
 /// Bind an outbound UDP socket matching `send_ip`, or dual-stack `[::]:0` (with `only_v6(false)`)
 /// when `send_ip` is unspecified so both IPv4 and IPv6 targets work on the same session socket.
-pub async fn bind_udp(send_ip: Option<IpAddr>, ipv6: bool) -> io::Result<UdpSocket> {
+pub async fn bind_udp(send_ip: Option<IpAddr>, ipv6: bool) -> io::Result<OutUdp> {
+    let sock = bind_udp_raw(send_ip, ipv6).await?;
+    let v6 = sock.local_addr()?.is_ipv6();
+    Ok(OutUdp { sock, v6 })
+}
+
+/// Outbound UDP socket that remembers its address family, so sending a packet
+/// does not need a `getsockname` syscall to decide on IPv4-mapped addressing.
+pub struct OutUdp {
+    sock: UdpSocket,
+    v6: bool,
+}
+
+impl std::ops::Deref for OutUdp {
+    type Target = UdpSocket;
+    #[inline]
+    fn deref(&self) -> &UdpSocket {
+        &self.sock
+    }
+}
+
+async fn bind_udp_raw(send_ip: Option<IpAddr>, ipv6: bool) -> io::Result<UdpSocket> {
     if let Some(ip) = send_ip {
         if !ip.is_unspecified() {
             return UdpSocket::bind(SocketAddr::new(ip, 0)).await;
@@ -300,13 +358,13 @@ pub async fn bind_udp(send_ip: Option<IpAddr>, ipv6: bool) -> io::Result<UdpSock
 
 /// Send a UDP datagram, automatically mapping IPv4 destinations to `::ffff:a.b.c.d`
 /// when `sock` is a dual-stack IPv6 socket.
-pub async fn send_udp_to(sock: &UdpSocket, payload: &[u8], mut addr: SocketAddr) -> io::Result<usize> {
-    if sock.local_addr().map(|l| l.is_ipv6()).unwrap_or(false) {
-        if let SocketAddr::V4(v4) = addr {
-            addr = SocketAddr::new(IpAddr::V6(v4.ip().to_ipv6_mapped()), v4.port());
-        }
+pub async fn send_udp_to(sock: &OutUdp, payload: &[u8], mut addr: SocketAddr) -> io::Result<usize> {
+    if sock.v6
+        && let SocketAddr::V4(v4) = addr
+    {
+        addr = SocketAddr::new(IpAddr::V6(v4.ip().to_ipv6_mapped()), v4.port());
     }
-    sock.send_to(payload, addr).await
+    sock.sock.send_to(payload, addr).await
 }
 
 /// Create a high-performance UDP socket bound to `addr` with `SO_REUSEADDR`, `SO_REUSEPORT`,
@@ -324,11 +382,47 @@ pub fn bind_quic_udp_socket(addr: SocketAddr) -> io::Result<std::net::UdpSocket>
     if addr.is_ipv6() {
         let _ = sock.set_only_v6(false);
     }
-    let _ = sock.set_recv_buffer_size(4 * 1024 * 1024);
-    let _ = sock.set_send_buffer_size(4 * 1024 * 1024);
+    set_udp_buffers(&sock, 4 * 1024 * 1024);
     sock.set_nonblocking(true)?;
     sock.bind(&addr.into())?;
     Ok(sock.into())
+}
+
+/// Request `bytes` of kernel send/receive buffer. The plain options are silently
+/// clamped to `net.core.{r,w}mem_max` (208 KiB by default), which on an untuned
+/// host leaves the one socket carrying every QUIC client with a buffer that
+/// overflows — dropped datagrams, retransmits, collapsed throughput. As root the
+/// `*FORCE` variants are not subject to that cap, so the node does not depend on
+/// someone having run the sysctl tuning. Best effort: without CAP_NET_ADMIN
+/// (unprivileged container) the clamped value stays.
+fn set_udp_buffers(sock: &Socket, bytes: usize) {
+    let _ = sock.set_recv_buffer_size(bytes);
+    let _ = sock.set_send_buffer_size(bytes);
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        let val = bytes.min(libc::c_int::MAX as usize) as libc::c_int;
+        for (opt, have) in [
+            (libc::SO_RCVBUFFORCE, sock.recv_buffer_size().unwrap_or(0)),
+            (libc::SO_SNDBUFFORCE, sock.send_buffer_size().unwrap_or(0)),
+        ] {
+            // getsockopt reports twice the usable size (kernel bookkeeping overhead).
+            if have >= bytes.saturating_mul(2) {
+                continue;
+            }
+            // SAFETY: `val` is a live c_int for the duration of the call and the
+            // length passed is its size; the fd is owned by `sock`.
+            unsafe {
+                libc::setsockopt(
+                    sock.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    opt,
+                    &val as *const libc::c_int as *const libc::c_void,
+                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                );
+            }
+        }
+    }
 }
 
 /// Create a high-performance TCP listener with `SO_REUSEADDR` and `SO_REUSEPORT` (Linux).
@@ -350,4 +444,26 @@ pub fn bind_tcp_listener(addr: SocketAddr) -> io::Result<tokio::net::TcpListener
     sock.listen(4096)?;
     let std_listener: std::net::TcpListener = sock.into();
     tokio::net::TcpListener::from_std(std_listener)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn internal_destinations_are_blocked_after_resolution() {
+        let block = DialConfig { block_private: true, dns_strategy: DnsStrategy::AsIs, ..DialConfig::default() };
+        let allow = DialConfig { dns_strategy: DnsStrategy::AsIs, ..DialConfig::default() };
+        let meta = Destination::tcp(Host::Ip("169.254.169.254".parse().unwrap()), 80);
+        assert!(resolve_dest(&meta, &block).await.is_err());
+        assert!(resolve_dest(&meta, &allow).await.is_ok());
+        // A name that resolves to loopback is refused as well (DNS-based bypass).
+        let local = Destination::tcp(Host::Domain("localhost".into()), 80);
+        assert!(resolve_dest(&local, &block).await.is_err());
+        assert!(resolve_dest(&local, &allow).await.is_ok());
+        let public = Destination::tcp(Host::Ip("1.1.1.1".parse().unwrap()), 443);
+        assert!(resolve_dest(&public, &block).await.is_ok());
+        // Operator-configured endpoints are exempt.
+        assert!(dial_tcp(&local, &block, None).await.is_err());
+    }
 }

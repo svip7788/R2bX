@@ -229,6 +229,8 @@ pub struct NodeLimiter {
     local_dyn_traffic: Mutex<FxHashMap<i64, (i64, u64)>>, // uid -> (window_start_unix, bytes)
     violations: Mutex<Vec<ViolationItem>>,
     ssh_guard: SshGuard,
+    /// Set once the node is being removed: no new connection may register.
+    stopped: AtomicBool,
 }
 
 pub enum LimitCheck {
@@ -265,7 +267,28 @@ impl NodeLimiter {
             local_dyn_traffic: Mutex::new(FxHashMap::default()),
             violations: Mutex::new(Vec::new()),
             ssh_guard: SshGuard::new(),
+            stopped: AtomicBool::new(false),
         })
+    }
+
+    /// Node is going away for good (removed from the panel, controller restart,
+    /// process exit): refuse new registrations and close every live connection,
+    /// so nothing keeps relaying against a user table nobody syncs or reports.
+    /// Returns the number of connections closed. Idempotent.
+    pub fn shutdown(&self) -> usize {
+        self.stopped.store(true, Ordering::Release);
+        let drained: Vec<UserConnTable> = {
+            let mut conns = self.conns.lock();
+            conns.drain().map(|(_, t)| t).collect()
+        };
+        let mut n = 0;
+        for t in drained {
+            for c in t.conns.into_values() {
+                c.cancel.cancel();
+                n += 1;
+            }
+        }
+        n
     }
 
     pub fn set_conn_limit(&self, limit: usize) {
@@ -664,6 +687,17 @@ impl NodeLimiter {
         let cancel = Arc::new(Cancel::new());
         {
             let mut conns = self.conns.lock();
+            // Checked under the lock `shutdown` drains with: a connection either
+            // sees the flag here or is in the table when it is drained.
+            if self.stopped.load(Ordering::Acquire) {
+                drop(conns);
+                if let Some(k) = new_dev
+                    && let Some(st) = self.devices.lock().get_mut(&uid)
+                {
+                    st.current.remove(&k);
+                }
+                return LimitCheck::Rejected("node_stopped");
+            }
             let table = conns.entry(uid).or_insert_with(|| UserConnTable {
                 conns: FxHashMap::default(),
             });
@@ -812,6 +846,13 @@ impl NodeLimiter {
         self.close_user_conns(uid);
     }
 
+    /// Cheap pre-check so per-packet paths can skip building the host string
+    /// when no block rule is configured (the common case).
+    #[inline]
+    pub fn has_domain_rules(&self) -> bool {
+        self.rules.load().domain_rules.is_some()
+    }
+
     pub fn check_domain_rule(&self, target: &str) -> bool {
         let rules = self.rules.load();
         rules
@@ -870,6 +911,20 @@ impl NodeLimiter {
     pub fn take_online_users(&self) -> HashMap<i64, Vec<String>> {
         let mut out: HashMap<i64, HashSet<String>> = HashMap::new();
         {
+            let conns = self.conns.lock();
+            for (&uid, table) in conns.iter() {
+                for c in table.conns.values() {
+                    if c.counted && !c.ip.is_empty() {
+                        let set = out.entry(uid).or_default();
+                        if !set.contains(c.ip.as_str()) {
+                            set.insert(c.ip.clone());
+                        }
+                    }
+                }
+            }
+        }
+        let ipv4_prefix = self.alive.read().ipv4_prefix;
+        {
             let mut devs = self.devices.lock();
             for (&uid, st) in devs.iter_mut() {
                 if !st.current.is_empty() {
@@ -882,17 +937,24 @@ impl NodeLimiter {
                     st.reported.clear();
                 }
             }
-            devs.retain(|_, st| !st.current.is_empty() || !st.reported.is_empty());
-        }
-        {
-            let conns = self.conns.lock();
-            for (&uid, table) in conns.iter() {
-                for c in table.conns.values() {
-                    if c.counted && !c.ip.is_empty() {
-                        out.entry(uid).or_default().insert(c.ip.clone());
+            // A device is only (re)entered into `current` when it opens a connection.
+            // One whose connections are all long-lived (a download, a game, a mux
+            // session) would be forgotten here after two cycles while still online and
+            // still reported: its next connection was then judged as a *new* device —
+            // rejected at the limit because the panel's count already includes it —
+            // and other devices were admitted past the limit. Keep every device with
+            // a live connection known.
+            for (&uid, ips) in out.iter() {
+                let st = devs.entry(uid).or_default();
+                for ip in ips {
+                    if let Ok(addr) = ip.parse::<IpAddr>() {
+                        st.reported
+                            .entry(device_key(addr, ipv4_prefix))
+                            .or_insert_with(|| ip.clone());
                     }
                 }
             }
+            devs.retain(|_, st| !st.current.is_empty() || !st.reported.is_empty());
         }
         out.into_iter()
             .map(|(uid, set)| (uid, set.into_iter().collect()))
@@ -1028,5 +1090,32 @@ mod tests {
         assert!(l.check_domain_rule("x.blocked.com"));
         assert!(l.check_domain_rule("mytorrent.site"));
         assert!(!l.check_domain_rule("example.com"));
+    }
+
+    #[test]
+    fn device_with_only_long_lived_connections_stays_known() {
+        let l = NodeLimiter::new(&LimitConfig::default());
+        l.sync_users(&[u(1, 0, 1, 0)]); // one device
+        let a: IpAddr = "1.1.1.1".parse().unwrap();
+        let b: IpAddr = "2.2.2.2".parse().unwrap();
+        let allowed = |ip| match l.check_and_register(1, ip, true) {
+            LimitCheck::Allowed { guard, .. } => guard,
+            LimitCheck::Rejected(r) => panic!("{r}"),
+        };
+        let g1 = allowed(a);
+        // Report cycles pass while device a keeps its one connection open.
+        for _ in 0..3 {
+            assert_eq!(l.take_online_users().get(&1), Some(&vec!["1.1.1.1".to_string()]));
+        }
+        // Another device is still over the limit...
+        assert!(matches!(l.check_and_register(1, b, true), LimitCheck::Rejected("device_limit")));
+        // ...and device a itself is not mistaken for a new one.
+        let g2 = allowed(a);
+
+        // Once it is really gone it is forgotten and the slot frees up.
+        drop((g1, g2));
+        l.take_online_users();
+        l.take_online_users();
+        let _g = allowed(b);
     }
 }

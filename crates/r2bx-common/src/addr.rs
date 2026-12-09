@@ -260,6 +260,33 @@ pub async fn read_vless_host<R: AsyncRead + Unpin>(r: &mut R) -> io::Result<Host
 }
 
 /// Normalize IPv4-mapped IPv6 addresses (`::ffff:1.2.3.4`) to plain IPv4.
+/// True for addresses a proxy user must not be able to reach through the node:
+/// loopback, RFC1918 / ULA, link-local (incl. cloud metadata 169.254.169.254),
+/// CGNAT, "this network", benchmarking, multicast, reserved and broadcast.
+pub fn is_internal_ip(ip: IpAddr) -> bool {
+    match normalize_ip(ip) {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            o[0] == 0
+                || v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || (o[0] == 100 && (o[1] & 0xc0) == 64) // 100.64.0.0/10
+                || (o[0] == 192 && o[1] == 0 && o[2] == 0) // 192.0.0.0/24
+                || (o[0] == 198 && (o[1] & 0xfe) == 18) // 198.18.0.0/15
+                || o[0] >= 224 // multicast, reserved, broadcast
+        }
+        IpAddr::V6(v6) => {
+            let s0 = v6.segments()[0];
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || (s0 & 0xfe00) == 0xfc00 // fc00::/7 unique local
+                || (s0 & 0xffc0) == 0xfe80 // fe80::/10 link-local
+                || (s0 & 0xff00) == 0xff00 // multicast
+        }
+    }
+}
+
 pub fn normalize_ip(ip: IpAddr) -> IpAddr {
     match ip {
         IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
@@ -267,5 +294,28 @@ pub fn normalize_ip(ip: IpAddr) -> IpAddr {
             None => IpAddr::V6(v6),
         },
         v4 => v4,
+    }
+}
+
+#[cfg(test)]
+mod internal_ip_tests {
+    use super::is_internal_ip;
+
+    #[test]
+    fn classifies_internal_and_public() {
+        for s in [
+            "127.0.0.1", "0.0.0.0", "10.1.2.3", "172.16.0.1", "172.31.255.255", "192.168.1.1",
+            "169.254.169.254", "100.64.0.1", "100.127.255.255", "198.18.0.1", "224.0.0.251",
+            "255.255.255.255", "::1", "::", "fc00::1", "fd12::1", "fe80::1", "ff02::1",
+            "::ffff:127.0.0.1", "::ffff:10.0.0.1",
+        ] {
+            assert!(is_internal_ip(s.parse().unwrap()), "{s} should be internal");
+        }
+        for s in [
+            "1.1.1.1", "8.8.8.8", "100.63.255.255", "100.128.0.1", "172.32.0.1", "198.20.0.1",
+            "223.5.5.5", "2606:4700:4700::1111", "::ffff:8.8.8.8",
+        ] {
+            assert!(!is_internal_ip(s.parse().unwrap()), "{s} should be public");
+        }
     }
 }

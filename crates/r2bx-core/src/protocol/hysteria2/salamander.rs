@@ -141,21 +141,30 @@ impl AsyncUdpSocket for SalamanderUdpSocket {
         bufs: &mut [IoSliceMut<'_>],
         meta: &mut [RecvMeta],
     ) -> Poll<io::Result<usize>> {
+        let cap = bufs.len().min(meta.len());
+        if cap == 0 {
+            return Poll::Ready(Ok(0));
+        }
+        let mut junk_rounds = 0u8;
         loop {
             match self.io.poll_recv_ready(cx) {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
                 Poll::Ready(Ok(())) => {}
             }
-            if bufs.is_empty() || meta.is_empty() {
-                return Poll::Ready(Ok(0));
-            }
             match self.io.try_io(Interest::READABLE, || {
                 let mut count = 0usize;
-                for i in 0..bufs.len().min(meta.len()) {
-                    match self.io.try_recv_from(&mut bufs[i]) {
+                // quinn pairs `meta[k]` with `bufs[k]`, so a datagram must always land in
+                // the slot its metadata will describe. A rejected (malformed) datagram
+                // leaves `count` alone and the next one overwrites the same buffer; the
+                // attempt budget keeps a junk flood from pinning this loop.
+                let mut attempts = cap * 2;
+                while count < cap && attempts > 0 {
+                    attempts -= 1;
+                    match self.io.try_recv_from(&mut bufs[count]) {
                         Ok((n, addr)) => {
-                            if let Some(plain_len) = self.obfs.deobfuscate_in_place(&mut bufs[i], n)
+                            if let Some(plain_len) =
+                                self.obfs.deobfuscate_in_place(&mut bufs[count], n)
                             {
                                 meta[count] = RecvMeta {
                                     addr,
@@ -183,7 +192,16 @@ impl AsyncUdpSocket for SalamanderUdpSocket {
                 }
                 Ok(count)
             }) {
-                Ok(0) => continue, // Dropped malformed (<9B) packet, keep polling
+                Ok(0) => {
+                    // Only malformed datagrams so far. Keep draining, but hand the worker
+                    // back periodically so a junk flood cannot starve other tasks.
+                    junk_rounds += 1;
+                    if junk_rounds >= 4 {
+                        cx.waker().wake_by_ref();
+                        return Poll::Pending;
+                    }
+                    continue;
+                }
                 Ok(n) => return Poll::Ready(Ok(n)),
                 Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => continue,
                 Err(e) => return Poll::Ready(Err(e)),
@@ -224,5 +242,48 @@ mod tests {
         let len = wire.len();
         let dec_len = s.deobfuscate_in_place(&mut wire, len).unwrap();
         assert_eq!(&wire[..dec_len], plain);
+    }
+
+    /// Malformed datagrams mixed into a batch must not shift later packets away
+    /// from the metadata slot quinn reads them through (`meta[k]` <-> `bufs[k]`).
+    #[tokio::test]
+    async fn junk_datagrams_do_not_misalign_batch() {
+        let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = server.local_addr().unwrap();
+        let sock = SalamanderUdpSocket::new(server, Salamander::new(b"secret-password").unwrap());
+        let obfs = Salamander::new(b"secret-password").unwrap();
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+
+        let first = b"first real quic packet".to_vec();
+        let second = b"second, longer real quic packet!".to_vec();
+        let mut wire = Vec::new();
+        client.send_to(b"junk", addr).await.unwrap();
+        obfs.obfuscate(&first, &mut wire);
+        client.send_to(&wire, addr).await.unwrap();
+        client.send_to(b"x", addr).await.unwrap();
+        obfs.obfuscate(&second, &mut wire);
+        client.send_to(&wire, addr).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+        let mut storage = [[0u8; 256]; 4];
+        let mut got: Vec<Vec<u8>> = Vec::new();
+        while got.len() < 2 {
+            let mut meta = [RecvMeta::default(); 4];
+            let n = {
+                let mut bufs: Vec<IoSliceMut<'_>> =
+                    storage.iter_mut().map(|b| IoSliceMut::new(b)).collect();
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(2),
+                    std::future::poll_fn(|cx| sock.poll_recv(cx, &mut bufs, &mut meta)),
+                )
+                .await
+                .expect("packets arrive")
+                .unwrap()
+            };
+            for k in 0..n {
+                got.push(storage[k][..meta[k].len].to_vec());
+            }
+        }
+        assert_eq!(got, vec![first, second]);
     }
 }

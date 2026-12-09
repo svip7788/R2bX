@@ -16,6 +16,11 @@ machine_id=""
 machine_token=""
 while [[ $# -gt 0 ]]; do
     case "$1" in
+        --panel|--machine-id|--token|--version|--core|--engine|--repo)
+            # `shift 2` with a single argument left fails without shifting: endless loop.
+            [[ $# -ge 2 ]] || { echo -e "${red}参数 $1 缺少取值${plain}"; exit 1; } ;;
+    esac
+    case "$1" in
         --panel) panel_url="$2"; shift 2 ;;
         --machine-id) machine_id="$2"; shift 2 ;;
         --token) machine_token="$2"; shift 2 ;;
@@ -78,7 +83,7 @@ install_base() {
     echo -e "${gray}安装基础依赖 (curl / unzip / ca-certificates)...${plain}"
     case "${release}" in
         centos)
-            yum install epel-release curl unzip tar ca-certificates -y >/dev/null 2>&1
+            yum install curl unzip tar ca-certificates -y >/dev/null 2>&1
             update-ca-trust force-enable >/dev/null 2>&1 || true
             ;;
         alpine)
@@ -136,8 +141,9 @@ start_or_restart_and_check() {
 fetch_official_sha256() {
     local ver="$1" asset="$2" sha=""
     local dgst_url="https://github.com/${repo}/releases/download/${ver}/${asset}.dgst"
+    # No awk character classes here: mawk 1.3.3 (Debian 10 / Ubuntu 18.04) lacks them.
     sha=$(curl -fsSL --connect-timeout 8 --max-time 15 "$dgst_url" 2>/dev/null \
-        | awk -F'=' '/^SHA2-256=|^SHA256=/{gsub(/[[:space:]]/,"",$2); print tolower($2); exit}')
+        | grep -E '^SHA(2-)?256=' | head -n1 | cut -d= -f2 | tr -d ' \r\t' | tr 'A-F' 'a-f')
     if [[ "$sha" =~ ^[0-9a-f]{64}$ ]]; then
         echo "$sha"
         return 0
@@ -145,7 +151,7 @@ fetch_official_sha256() {
     # Fallback: GitHub Releases API digest field
     local api_url="https://api.github.com/repos/${repo}/releases/tags/${ver}"
     sha=$(curl -fsSL --connect-timeout 8 --max-time 15 "$api_url" 2>/dev/null \
-        | grep -A 15 "\"name\": *\"${asset}\"" | grep '"digest":' | head -n1 \
+        | grep -A 40 "\"name\": *\"${asset}\"" | grep '"digest":' | head -n1 \
         | sed -E 's/.*"sha256:([0-9a-fA-F]{64})".*/\1/' | tr '[:upper:]' '[:lower:]')
     if [[ "$sha" =~ ^[0-9a-f]{64}$ ]]; then
         echo "$sha"
@@ -196,8 +202,15 @@ extract_zip_file() {
 }
 
 write_machine_config() {
+    # The config holds the panel token: keep it and its backups root-only, and
+    # keep only the 3 newest backups.
+    local old_umask
+    old_umask=$(umask)
+    umask 077
+    chmod 600 /etc/R2bX/config.json /etc/R2bX/config.json.bak.* 2>/dev/null || true
     if [[ -f /etc/R2bX/config.json ]]; then
         cp /etc/R2bX/config.json "/etc/R2bX/config.json.bak.$(date +%Y%m%d%H%M%S)"
+        ls -1t /etc/R2bX/config.json.bak.* 2>/dev/null | tail -n +4 | while IFS= read -r old; do rm -f "$old"; done
     fi
     local out
     if out=$(R2BX_MACHINE_TOKEN="$machine_token" /usr/local/R2bX/R2bX machine set -c /etc/R2bX/config.json \
@@ -208,6 +221,7 @@ write_machine_config() {
             *MACHINE_updated*) echo -e "${green}已更新机器 #${machine_id} 的配置${plain}" ;;
             *) echo -e "${green}已写入机器模式配置 /etc/R2bX/config.json（机器 #${machine_id}）${plain}" ;;
         esac
+        umask "$old_umask"
         return
     fi
     echo -e "${red}写入机器配置失败：${out}${plain}" && exit 1
@@ -234,7 +248,8 @@ depend() {
 }
 
 start_pre() {
-        ulimit -n 999999
+        # Unprivileged containers cannot raise the hard limit; never block the start on it.
+        ulimit -n 999999 2>/dev/null || ulimit -n "$(ulimit -Hn)" 2>/dev/null || true
 }
 
 reload() {
@@ -259,15 +274,17 @@ Group=root
 Type=simple
 LimitAS=infinity
 LimitRSS=infinity
-LimitCORE=infinity
+# No core dumps: they would contain the panel token and TLS/REALITY private keys.
+LimitCORE=0
 LimitNPROC=infinity
 LimitNOFILE=999999
 TasksMax=infinity
-OOMScoreAdjust=-500
+OOMScoreAdjust=-100
 WorkingDirectory=/usr/local/R2bX/
 ExecStart=/usr/local/R2bX/R2bX server
 ExecReload=/bin/kill -HUP $MAINPID
-TimeoutStopSec=15
+# Shutdown reports each node's last traffic to the panel (bounded); leave room for it.
+TimeoutStopSec=30
 Restart=always
 RestartSec=2
 
@@ -296,7 +313,10 @@ install_R2bX() {
     fi
 
     # 1. 全程在临时目录下载、SHA256 校验、解压、冒烟自检；失败绝不破坏线上正在运行的旧版本！
-    stage_dir=$(mktemp -d /tmp/r2bx-install.XXXXXX) || exit 1
+    # 暂存在安装目录下而不是 /tmp：/tmp 以 noexec 挂载时新二进制无法自检。
+    mkdir -p /usr/local/R2bX
+    rm -rf /usr/local/R2bX/.stage.* 2>/dev/null || true
+    stage_dir=$(mktemp -d /usr/local/R2bX/.stage.XXXXXX) || exit 1
     trap 'rm -rf "$stage_dir"' EXIT
 
     local asset="R2bX-linux-${arch}.zip"
@@ -307,7 +327,8 @@ install_R2bX() {
     local expected_panel=""
 
     # 优先尝试面板缓存（自带强 SHA256 校验）
-    if [[ -n "$panel_url" ]]; then
+    # 仅限 HTTPS 面板：明文 HTTP 下压缩包和它的 .sha256 可被同一个中间人一起替换。
+    if [[ "$panel_url" == https://* ]]; then
         local panel_zip="${panel_url%/}/downloads/r2bx/${last_version}/${asset}"
         expected_panel=$(curl -fsSL --connect-timeout 8 --max-time 15 "${panel_zip}.sha256" 2>/dev/null | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')
         if [[ "$expected_panel" =~ ^[0-9a-f]{64}$ ]] \
@@ -336,12 +357,11 @@ install_R2bX() {
             echo -e "${red}可使用 --panel 从面板缓存安装，或确认风险后设置 R2BX_INSECURE_SKIP_VERIFY=1 重试${plain}"
             exit 1
         fi
-        for mirror in "" \
-            "https://edgeone.gh-proxy.com/" \
-            "https://ghfast.top/" \
-            "https://gh-proxy.com/" \
-            "https://ghproxy.net/" \
-            "https://gh.llkk.cc/"; do
+        local mirrors=("" "https://edgeone.gh-proxy.com/" "https://ghfast.top/" \
+            "https://gh-proxy.com/" "https://ghproxy.net/" "https://gh.llkk.cc/")
+        # 没有校验值时（R2BX_INSECURE_SKIP_VERIFY=1）只信任 github.com 本身，不走第三方镜像。
+        [[ -n "$expected_sha" ]] || mirrors=("")
+        for mirror in "${mirrors[@]}"; do
             local try_url="${mirror}${gh_url}"
             echo -e "${gray}尝试下载: ${try_url}${plain}"
             if curl -fSL --connect-timeout 10 --max-time 180 --speed-limit 20480 --speed-time 15 \
@@ -373,15 +393,32 @@ install_R2bX() {
     fi
     echo -e "${green}新版本自检通过: ${smoke_ver}${plain}"
 
+    # 现有配置必须能被新版本解析，否则替换后服务起不来：先校验，不通过就不动线上版本。
+    if [[ $was_running == true && -f /etc/R2bX/config.json ]]; then
+        local cfg_err=""
+        if ! cfg_err=$("${extract_dir}/R2bX" check -c /etc/R2bX/config.json 2>&1); then
+            echo -e "${red}新版本无法解析现有配置 /etc/R2bX/config.json（已中止，原版本保持不变）：${plain}"
+            echo "$cfg_err"
+            exit 1
+        fi
+    fi
+
     # 3. 原子替换二进制并保留 R2bX.bak（支持 r2bx rollback 一键回滚）
     mkdir -p /usr/local/R2bX /etc/R2bX
+    local replaced_old=false
     if [[ -f /usr/local/R2bX/R2bX ]]; then
-        cp -f /usr/local/R2bX/R2bX /usr/local/R2bX/R2bX.bak
-        chmod 755 /usr/local/R2bX/R2bX.bak
+        # 重装同一版本时不覆盖备份，否则 .bak 与当前版本相同，回滚形同虚设。
+        if ! cmp -s "${extract_dir}/R2bX" /usr/local/R2bX/R2bX; then
+            cp -f /usr/local/R2bX/R2bX /usr/local/R2bX/R2bX.bak
+            chmod 755 /usr/local/R2bX/R2bX.bak
+            replaced_old=true
+        fi
     fi
+    local prev_version=""
+    [[ -s /usr/local/R2bX/.version ]] && prev_version=$(head -n1 /usr/local/R2bX/.version)
     install -m 755 "${extract_dir}/R2bX" /usr/local/R2bX/R2bX.new
     mv -f /usr/local/R2bX/R2bX.new /usr/local/R2bX/R2bX
-    for extra in README.md LICENSE config.json 99-r2bx-performance.conf R2bX.sh bbr.sh; do
+    for extra in README.md LICENSE config.json 99-r2bx-performance.conf R2bX.sh bbr.sh install.sh; do
         [[ -f "${extract_dir}/${extra}" ]] && cp -f "${extract_dir}/${extra}" "/usr/local/R2bX/${extra}"
     done
     echo "${last_version}" > /usr/local/R2bX/.version
@@ -396,20 +433,41 @@ install_R2bX() {
     if [[ -f /usr/local/R2bX/99-r2bx-performance.conf ]]; then
         cp /usr/local/R2bX/99-r2bx-performance.conf /etc/sysctl.d/99-r2bx-performance.conf
     fi
-    sysctl --system >/dev/null 2>&1 || true
+    # busybox 的 sysctl 没有 --system
+    sysctl --system >/dev/null 2>&1 \
+        || sysctl -p /etc/sysctl.d/99-r2bx-performance.conf >/dev/null 2>&1 || true
 
     # 6. 配置写入与启动/重启
+    local start_ok=true
     if [[ $machine_mode == true ]]; then
         write_machine_config
-        start_or_restart_and_check restart
+        start_or_restart_and_check restart || start_ok=false
     elif [[ ! -f /etc/R2bX/config.json ]]; then
-        [[ -f /usr/local/R2bX/config.json ]] && cp /usr/local/R2bX/config.json /etc/R2bX/config.json
-        chmod 600 /etc/R2bX/config.json 2>/dev/null || true
+        [[ -f /usr/local/R2bX/config.json ]] && install -m 600 /usr/local/R2bX/config.json /etc/R2bX/config.json
         echo -e "\n${yellow}全新安装完成，请先编辑 /etc/R2bX/config.json 后运行 r2bx start${plain}"
     elif [[ $was_running == true ]]; then
-        start_or_restart_and_check restart
+        start_or_restart_and_check restart || start_ok=false
     else
-        start_or_restart_and_check start
+        start_or_restart_and_check start || start_ok=false
+    fi
+
+    # 新版本起不来：之前在运行的节点自动换回旧二进制，不把线上节点留在宕机状态。
+    if [[ $start_ok != true ]]; then
+        if [[ $was_running == true && $replaced_old == true && -x /usr/local/R2bX/R2bX.bak ]]; then
+            echo -e "${yellow}新版本启动失败，正在回滚到之前的版本...${plain}"
+            install -m 755 /usr/local/R2bX/R2bX.bak /usr/local/R2bX/R2bX.new \
+                && mv -f /usr/local/R2bX/R2bX.new /usr/local/R2bX/R2bX
+            if [[ -n "$prev_version" ]]; then
+                echo "$prev_version" > /usr/local/R2bX/.version
+                echo "$prev_version" > /etc/R2bX/.panel_version
+            fi
+            if start_or_restart_and_check restart; then
+                echo -e "${yellow}已回滚并恢复运行；R2bX ${last_version} 未生效${plain}"
+            else
+                echo -e "${red}回滚后仍无法启动，请运行 r2bx log 查看日志${plain}"
+            fi
+        fi
+        exit 1
     fi
 
     # 以 root 运行的辅助脚本：优先用已通过 SHA256 校验的发布包内副本；

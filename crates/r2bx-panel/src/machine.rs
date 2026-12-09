@@ -112,13 +112,28 @@ impl MachineClient {
             .query(&self.auth_query())
             .send()
             .await
+            .map_err(reqwest::Error::without_url)
             .with_context(|| format!("POST {url}"))?;
         let status = resp.status();
-        let body = resp.bytes().await?;
+        let body = resp.bytes().await.map_err(reqwest::Error::without_url)?;
         if !status.is_success() {
-            bail!("fetch_nodes failed: {status} {}", String::from_utf8_lossy(&body));
+            bail!("fetch_nodes failed: {status} {}", crate::client::err_body(&body, &self.token));
         }
-        serde_json::from_slice(&body).context("decode machine nodes")
+        // The node list decides which inbounds run. A 200 body without `nodes`
+        // (an error or maintenance page) is not "this machine has no nodes": acting
+        // on it would stop every node.
+        #[derive(Deserialize)]
+        struct Raw {
+            #[serde(default)]
+            nodes: Option<Vec<MachineNode>>,
+            #[serde(default, deserialize_with = "de_null_default")]
+            base_config: MachineBaseConfig,
+        }
+        let raw: Raw = serde_json::from_slice(&body).context("decode machine nodes")?;
+        let Some(nodes) = raw.nodes else {
+            bail!("machine nodes response has no `nodes` field");
+        };
+        Ok(MachineNodesResponse { nodes, base_config: raw.base_config })
     }
 
     pub async fn report_status(&self, s: &MachineStatus) -> Result<()> {
@@ -130,6 +145,7 @@ impl MachineClient {
             .json(s)
             .send()
             .await
+            .map_err(reqwest::Error::without_url)
             .with_context(|| format!("POST {url}"))?;
         if !resp.status().is_success() {
             bail!("report_status failed: {}", resp.status());
@@ -145,11 +161,12 @@ impl MachineClient {
             .query(&self.auth_query())
             .send()
             .await
+            .map_err(reqwest::Error::without_url)
             .with_context(|| format!("POST {url}"))?;
         let status = resp.status();
-        let body = resp.bytes().await?;
+        let body = resp.bytes().await.map_err(reqwest::Error::without_url)?;
         if !status.is_success() {
-            bail!("machine handshake failed: {status} {}", String::from_utf8_lossy(&body));
+            bail!("machine handshake failed: {status} {}", crate::client::err_body(&body, &self.token));
         }
         serde_json::from_slice(&body).context("decode handshake")
     }

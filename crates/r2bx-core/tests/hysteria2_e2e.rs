@@ -163,6 +163,7 @@ async fn hysteria2_auth_tcp_probe_and_fragmented_udp_e2e() {
     let engine = Engine::new();
     let limiter = NodeLimiter::new(&LimitConfig::default());
     let options = NodeOptions {
+        allow_private_outbound: true, // tests dial 127.0.0.1
         listen_ip: "127.0.0.1".to_string(),
         send_ip: "0.0.0.0".to_string(),
         cert_config: CertConfig {
@@ -346,6 +347,7 @@ async fn hysteria2_salamander_obfs_e2e() {
     let engine = Engine::new();
     let limiter = NodeLimiter::new(&LimitConfig::default());
     let options = NodeOptions {
+        allow_private_outbound: true, // tests dial 127.0.0.1
         listen_ip: "127.0.0.1".to_string(),
         send_ip: "0.0.0.0".to_string(),
         cert_config: CertConfig {
