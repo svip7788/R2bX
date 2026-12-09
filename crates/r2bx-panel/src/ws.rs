@@ -346,6 +346,9 @@ fn build_ws_request(
         if machine_id > 0 {
             pairs.append_pair("machine_id", &machine_id.to_string());
             pairs.append_pair("caps", "multi");
+            // Lets the panel refuse another core (a leftover V2bX) that connects
+            // with the same machine credentials.
+            pairs.append_pair("core", "r2bx");
         } else {
             pairs.append_pair("node_id", &node_id.to_string());
         }
@@ -354,4 +357,19 @@ fn build_ws_request(
     req.headers_mut()
         .insert("User-Agent", HeaderValue::from_static(crate::USER_AGENT));
     Ok(req)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn machine_auth_reports_core() {
+        let req = build_ws_request("https://panel.example/ws", "tok", 7, 0).unwrap();
+        let q = req.uri().query().unwrap();
+        assert!(req.uri().scheme_str() == Some("wss"));
+        assert!(q.contains("machine_id=7") && q.contains("caps=multi") && q.contains("core=r2bx"), "{q}");
+        let node = build_ws_request("https://panel.example/ws", "tok", 0, 3).unwrap();
+        assert!(!node.uri().query().unwrap().contains("core="));
+    }
 }

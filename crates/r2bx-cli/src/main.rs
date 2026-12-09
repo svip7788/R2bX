@@ -1,4 +1,5 @@
 mod controller;
+mod legacy;
 mod machine;
 mod status_linux;
 
@@ -381,7 +382,11 @@ async fn run_server(config_path: &PathBuf, watch: bool) -> Result<()> {
     info!(version = VERSION, engine = "rust", watch, "Starting R2bX");
     let engine = Engine::new();
     let mut runtime = RunningRuntime::new();
+    // Only once R2bX itself came up: if it can't, the installer can still bring
+    // V2bX back. Ports V2bX held are picked up by the 30s listener retry.
+    let legacy_conf = conf.clone();
     runtime.apply(conf, &engine, false).await?;
+    legacy::remove_replaced_v2bx(&legacy_conf).await;
 
     let mut last_stamp = read_file_stamp(config_path);
     let mut watch_tick = tokio::time::interval(Duration::from_secs(2));

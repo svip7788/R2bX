@@ -113,6 +113,32 @@ check_status() {
     fi
 }
 
+# 机器模式下同机只运行一个内核：V2bX 与 R2bX 用同一个机器身份连面板会互相挤掉连接，节点端口也会冲突。
+# 先停掉 V2bX 腾出端口；R2bX 正常启动后由它自己删除 V2bX（R2bX 起不来时下面会恢复 V2bX）。
+v2bx_stopped=false
+stop_v2bx() {
+    local stopped=false
+    if [[ -x /usr/local/V2bX/V2bX ]]; then
+        if [[ "${release}" == "alpine" ]]; then
+            service V2bX stop >/dev/null 2>&1 && stopped=true
+            rc-update del V2bX default >/dev/null 2>&1 || true
+        elif command -v systemctl >/dev/null 2>&1; then
+            systemctl is-active --quiet V2bX 2>/dev/null && stopped=true
+            systemctl disable --now V2bX >/dev/null 2>&1 || true
+        fi
+    fi
+    if pgrep -x V2bX >/dev/null 2>&1; then
+        pkill -x V2bX >/dev/null 2>&1 || true
+        sleep 1
+        pkill -9 -x V2bX >/dev/null 2>&1 || true
+        stopped=true
+    fi
+    v2bx_stopped=$stopped
+    if [[ $stopped == true ]]; then
+        echo -e "${yellow}已停用本机的 V2bX（同机只运行一个内核），R2bX 启动后会自动删除 V2bX${plain}"
+    fi
+}
+
 wait_running() {
     local i
     for i in 1 2 3 4 5; do
@@ -441,6 +467,7 @@ install_R2bX() {
     local start_ok=true
     if [[ $machine_mode == true ]]; then
         write_machine_config
+        stop_v2bx
         start_or_restart_and_check restart || start_ok=false
     elif [[ ! -f /etc/R2bX/config.json ]]; then
         [[ -f /usr/local/R2bX/config.json ]] && install -m 600 /usr/local/R2bX/config.json /etc/R2bX/config.json
@@ -465,6 +492,17 @@ install_R2bX() {
                 echo -e "${yellow}已回滚并恢复运行；R2bX ${last_version} 未生效${plain}"
             else
                 echo -e "${red}回滚后仍无法启动，请运行 r2bx log 查看日志${plain}"
+            fi
+        elif [[ $v2bx_stopped == true && -x /usr/local/V2bX/V2bX ]]; then
+            # 从 V2bX 切过来但 R2bX 起不来：恢复 V2bX，不让节点停摆
+            echo -e "${yellow}R2bX 启动失败，正在恢复之前运行的 V2bX...${plain}"
+            if [[ "${release}" == "alpine" ]]; then
+                service R2bX stop >/dev/null 2>&1 || true
+                rc-update add V2bX default >/dev/null 2>&1 || true
+                service V2bX start >/dev/null 2>&1 || true
+            else
+                systemctl disable --now R2bX >/dev/null 2>&1 || true
+                systemctl enable --now V2bX >/dev/null 2>&1 || true
             fi
         fi
         exit 1
