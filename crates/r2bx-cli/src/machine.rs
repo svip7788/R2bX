@@ -2,12 +2,13 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, bail, Result};
 use serde::Deserialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use tokio::io::AsyncWriteExt;
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 use tracing::{error, info, warn};
@@ -25,13 +26,28 @@ const WS_PULL_SECS: u64 = 300;
 const STATUS_INTERVAL_SECS: u64 = 60;
 const MAX_CMD_OUTPUT: usize = 64 * 1024;
 const DEFAULT_REPO: &str = "svip7788/R2bX";
+const SCRIPT_PATH: &str = "/usr/bin/R2bX";
 const BBR_SCRIPT: &str = include_str!("../../../scripts/bbr.sh");
 const GITHUB_MIRRORS: &[&str] = &[
     "https://github.com/",
-    "https://ghfast.top/https://github.com/",
+    "https://edgeone.gh-proxy.com/https://github.com/",
+    "https://gh.idayer.com/https://github.com/",
+    "https://ghfile.geekertao.top/https://github.com/",
     "https://gh-proxy.com/https://github.com/",
+    "https://gh.llkk.cc/https://github.com/",
+    "https://ghfast.top/https://github.com/",
     "https://ghproxy.net/https://github.com/",
 ];
+const RELAXED_MIRRORS: &[&str] = &[
+    "https://github.com/",
+    "https://gh-proxy.com/https://github.com/",
+    "https://ghfast.top/https://github.com/",
+];
+
+const PROBE_BYTES: usize = 1 << 20; // 1 MiB
+const PROBE_TIMEOUT: Duration = Duration::from_secs(8);
+const SPEED_WINDOW: Duration = Duration::from_secs(15);
+const PROGRESS_INTERVAL: Duration = Duration::from_secs(5);
 
 static OP_BUSY: AtomicBool = AtomicBool::new(false);
 
@@ -42,6 +58,7 @@ struct RunningNode {
 
 pub struct MachineManager {
     shutdown: Arc<Notify>,
+    reload: Arc<Notify>,
     task: JoinHandle<()>,
 }
 
@@ -57,17 +74,28 @@ impl MachineManager {
     pub fn start(cfg: MachineConfig, engine: Arc<Engine>, version: String) -> Result<Self> {
         let client = Arc::new(MachineClient::new(&cfg)?);
         let shutdown = Arc::new(Notify::new());
+        let reload = Arc::new(Notify::new());
         let sd = shutdown.clone();
+        let rl = reload.clone();
 
         let task = tokio::spawn(async move {
-            run_machine_loop(cfg, client, engine, version, sd).await;
+            run_machine_loop(cfg, client, engine, version, sd, rl).await;
         });
 
-        Ok(Self { shutdown, task })
+        Ok(Self {
+            shutdown,
+            reload,
+            task,
+        })
+    }
+
+    /// Trigger an immediate non-disruptive sync of node list & node configs.
+    pub fn trigger_sync(&self) {
+        self.reload.notify_one();
     }
 
     pub async fn close(self) {
-        self.shutdown.notify_waiters();
+        self.shutdown.notify_one();
         let _ = self.task.await;
     }
 }
@@ -78,6 +106,7 @@ async fn run_machine_loop(
     engine: Arc<Engine>,
     version: String,
     shutdown: Arc<Notify>,
+    reload: Arc<Notify>,
 ) {
     info!(machine_id = cfg.machine_id, panel = %cfg.api_host, "Machine mode started");
 
@@ -87,20 +116,51 @@ async fn run_machine_loop(
     let mut running: HashMap<i64, RunningNode> = HashMap::new();
     let mut pull_secs = DEFAULT_PULL_SECS;
 
-    // Initial node sync
-    sync_nodes(&cfg, &client, &engine, ws_handle.as_ref(), None, &mut running, &mut pull_secs).await;
+    // Initial node sync — use fast exponential backoff if boot-time network is not ready yet.
+    let mut consecutive_sync_err: u32 = if sync_nodes(
+        &cfg,
+        &client,
+        &engine,
+        ws_handle.as_ref(),
+        None,
+        &mut running,
+        &mut pull_secs,
+    )
+    .await
+    {
+        0
+    } else {
+        1
+    };
 
     let mut status_collector = StatusCollector::new();
     // Initial status report after 5s (lets net speed delta sample cleanly, matching Go version).
     let status_start = tokio::time::Instant::now() + Duration::from_secs(5);
-    let mut status_tick = tokio::time::interval_at(status_start, Duration::from_secs(STATUS_INTERVAL_SECS));
+    let mut status_tick =
+        tokio::time::interval_at(status_start, Duration::from_secs(STATUS_INTERVAL_SECS));
 
-    let mut pull_tick = tokio::time::interval(Duration::from_secs(pull_secs));
+    let init_pull_wait = if consecutive_sync_err > 0 {
+        3
+    } else if ws_handle.as_ref().map(|w| w.is_connected()).unwrap_or(false) {
+        WS_PULL_SECS
+    } else {
+        pull_secs
+    };
+    let mut pull_tick = tokio::time::interval(Duration::from_secs(init_pull_wait));
     pull_tick.tick().await;
 
     loop {
         tokio::select! {
             _ = shutdown.notified() => break,
+            _ = reload.notified() => {
+                info!(machine_id = cfg.machine_id, "Machine hot-reload requested, syncing nodes and configs");
+                if sync_nodes(&cfg, &client, &engine, ws_handle.as_ref(), None, &mut running, &mut pull_secs).await {
+                    consecutive_sync_err = 0;
+                }
+                for rn in running.values() {
+                    rn.ctrl.trigger_sync();
+                }
+            }
             _ = status_tick.tick() => {
                 let mut status = status_collector.collect();
                 status.v2bx = V2bXStatus {
@@ -117,9 +177,21 @@ async fn run_machine_loop(
                     ws_handle = h;
                     ws_rx = rx;
                 }
-                sync_nodes(&cfg, &client, &engine, ws_handle.as_ref(), None, &mut running, &mut pull_secs).await;
+                let ok = sync_nodes(&cfg, &client, &engine, ws_handle.as_ref(), None, &mut running, &mut pull_secs).await;
+                if ok {
+                    consecutive_sync_err = 0;
+                } else {
+                    consecutive_sync_err = consecutive_sync_err.saturating_add(1);
+                }
                 let ws_online = ws_handle.as_ref().map(|w| w.is_connected()).unwrap_or(false);
-                let next_secs = if ws_online { WS_PULL_SECS } else { pull_secs };
+                let next_secs = if consecutive_sync_err > 0 {
+                    // 3s -> 6s -> 12s -> 24s -> capped at pull_secs
+                    (3u64 << (consecutive_sync_err - 1).min(4)).min(pull_secs)
+                } else if ws_online {
+                    WS_PULL_SECS
+                } else {
+                    pull_secs
+                };
                 pull_tick = tokio::time::interval(Duration::from_secs(next_secs));
                 pull_tick.tick().await;
             }
@@ -135,6 +207,7 @@ async fn run_machine_loop(
                     &engine,
                     &version,
                     ws_handle.as_ref(),
+                    &reload,
                     &mut running,
                     &mut pull_secs,
                     evt,
@@ -180,6 +253,7 @@ async fn handle_machine_ws_event(
     engine: &Arc<Engine>,
     version: &str,
     ws: Option<&WSHandle>,
+    reload: &Arc<Notify>,
     running: &mut HashMap<i64, RunningNode>,
     pull_secs: &mut u64,
     evt: WSEvent,
@@ -196,7 +270,7 @@ async fn handle_machine_ws_event(
         }
         "machine.command" => {
             if let Ok(cmd) = serde_json::from_value::<MachineCommand>(evt.data) {
-                handle_command(cfg, version, ws, running, cmd).await;
+                handle_command(cfg, version, ws, reload, running, cmd).await;
             }
         }
         _ => {
@@ -240,12 +314,14 @@ async fn handle_command(
     cfg: &MachineConfig,
     version: &str,
     ws: Option<&WSHandle>,
+    reload: &Arc<Notify>,
     running: &HashMap<i64, RunningNode>,
     cmd: MachineCommand,
 ) {
     let Some(ws) = ws.cloned() else { return };
     let cfg = cfg.clone();
     let version = version.to_string();
+    let reload = reload.clone();
     let mut ids: Vec<String> = running.keys().map(|id| id.to_string()).collect();
     ids.sort();
 
@@ -261,7 +337,7 @@ async fn handle_command(
         match cmd.action.as_str() {
             "status" => {
                 let mut text = format!(
-                    "版本: {}\n机器 ID: {}（{}）\nWebSocket: {}\n内核: rust\n运行节点({}): {}",
+                    "版本: {}\n机器 ID: {}（{}）\nWebSocket: {}\n内核: rust (R2bX)\n运行节点({}): {}",
                     read_installed_version(&version),
                     cfg.machine_id,
                     cfg.api_host,
@@ -269,12 +345,12 @@ async fn handle_command(
                     ids.len(),
                     ids.join(", ")
                 );
-                if let Ok(o) = run_shell(
-                    "systemctl status R2bX --no-pager -l 2>&1 | sed -n '1,12p'",
-                    Duration::from_secs(10),
-                )
-                .await
-                {
+                let svc_cmd = if Path::new("/run/systemd/system").exists() {
+                    "systemctl status R2bX --no-pager -l 2>&1 | sed -n '1,12p'"
+                } else {
+                    "rc-service R2bX status 2>&1"
+                };
+                if let Ok(o) = run_shell(svc_cmd, Duration::from_secs(10)).await {
                     if !o.trim().is_empty() {
                         text.push('\n');
                         text.push_str(&o);
@@ -316,6 +392,10 @@ async fn handle_command(
                 Ok(out) => reply(true, out),
                 Err(e) => reply(false, format!(">>> 失败: {e}")),
             },
+            "reload" => {
+                reload.notify_one();
+                reply(true, "已触发热重载（无需重启进程）".to_string());
+            }
             "restart" => {
                 if OP_BUSY.swap(true, Ordering::AcqRel) {
                     reply(false, "有升级/重启正在进行".to_string());
@@ -398,13 +478,13 @@ async fn restart_self() {
             return;
         }
     }
-    // Prefer SIGTERM to self so `wait_shutdown()` performs graceful node/socket shutdown
-    // before systemd `Restart=always` restarts the process.
+    // Prefer SIGTERM to self so `wait_shutdown()` performs graceful traffic flush & socket shutdown
+    // before systemd `Restart=always` (RestartSec=2) restarts the process.
     #[cfg(unix)]
     unsafe {
         libc::kill(std::process::id() as libc::pid_t, libc::SIGTERM);
     }
-    tokio::time::sleep(Duration::from_secs(3)).await;
+    tokio::time::sleep(Duration::from_secs(6)).await;
     std::process::exit(0);
 }
 
@@ -416,34 +496,278 @@ impl Drop for TempDirGuard {
     }
 }
 
+fn is_sha256_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Fetch expected SHA256 exclusively from official GitHub endpoints (.dgst first, then Releases API).
+/// Never trust mirrors for digest verification.
 async fn fetch_github_sha256(
     http: &reqwest::Client,
     repo: &str,
     version: &str,
     asset: &str,
 ) -> Option<String> {
-    let url = format!("https://github.com/{repo}/releases/download/{version}/{asset}.dgst");
-    let resp = tokio::time::timeout(Duration::from_secs(15), http.get(&url).send())
-        .await
-        .ok()?
-        .ok()?;
-    if !resp.status().is_success() {
-        return None;
+    let dgst_url = format!("https://github.com/{repo}/releases/download/{version}/{asset}.dgst");
+    if let Ok(Ok(resp)) = tokio::time::timeout(Duration::from_secs(15), http.get(&dgst_url).send()).await {
+        if resp.status().is_success() {
+            if let Ok(body) = resp.text().await {
+                for line in body.lines() {
+                    let line = line.trim();
+                    if let Some(rest) = line
+                        .strip_prefix("SHA2-256=")
+                        .or_else(|| line.strip_prefix("SHA256="))
+                    {
+                        let hex = rest.trim().to_ascii_lowercase();
+                        if is_sha256_hex(&hex) {
+                            return Some(hex);
+                        }
+                    }
+                }
+            }
+        }
     }
-    let body = resp.text().await.ok()?;
-    for line in body.lines() {
-        let line = line.trim();
-        if let Some(rest) = line
-            .strip_prefix("SHA2-256=")
-            .or_else(|| line.strip_prefix("SHA256="))
-        {
-            let hex = rest.trim().to_ascii_lowercase();
-            if hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-                return Some(hex);
+
+    // Fallback: GitHub Releases API `assets[].digest` ("sha256:<64hex>")
+    let api_url = format!("https://api.github.com/repos/{repo}/releases/tags/{version}");
+    if let Ok(Ok(resp)) = tokio::time::timeout(Duration::from_secs(15), http.get(&api_url).send()).await {
+        if resp.status().is_success() {
+            if let Ok(val) = resp.json::<Value>().await {
+                if let Some(assets) = val.get("assets").and_then(|v| v.as_array()) {
+                    for a in assets {
+                        let name = a.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                        if name == asset {
+                            if let Some(d) = a
+                                .get("digest")
+                                .and_then(|v| v.as_str())
+                                .and_then(|s| s.strip_prefix("sha256:"))
+                            {
+                                let hex = d.trim().to_ascii_lowercase();
+                                if is_sha256_hex(&hex) {
+                                    return Some(hex);
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
     }
     None
+}
+
+/// Probe up to 1 MiB from `url` using HTTP Range and return throughput in bytes/sec (0.0 on failure).
+async fn probe_mirror_speed(http: &reqwest::Client, url: &str) -> f64 {
+    let start = Instant::now();
+    let req = http
+        .get(url)
+        .header("Range", format!("bytes=0-{}", PROBE_BYTES - 1));
+    let fut = async {
+        let mut resp = req.send().await.ok()?;
+        let status = resp.status();
+        if status != reqwest::StatusCode::OK && status != reqwest::StatusCode::PARTIAL_CONTENT {
+            return None;
+        }
+        let mut received: usize = 0;
+        while received < PROBE_BYTES {
+            match resp.chunk().await {
+                Ok(Some(chunk)) => received += chunk.len(),
+                _ => break,
+            }
+        }
+        Some(received)
+    };
+    let received = tokio::time::timeout(PROBE_TIMEOUT, fut)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or(0);
+    if received < 64 * 1024 {
+        return 0.0;
+    }
+    let elapsed = start.elapsed().as_secs_f64().max(0.001);
+    received as f64 / elapsed
+}
+
+/// Concurrently probe all candidate URLs and sort fastest-first (failed ones stay last in original order).
+async fn rank_mirrors(http: &reqwest::Client, urls: &[String]) -> Vec<String> {
+    let mut handles = Vec::with_capacity(urls.len());
+    for (idx, u) in urls.iter().enumerate() {
+        let http = http.clone();
+        let url = u.clone();
+        handles.push(tokio::spawn(async move {
+            let speed = probe_mirror_speed(&http, &url).await;
+            (idx, url, speed)
+        }));
+    }
+    let mut results = Vec::with_capacity(urls.len());
+    for h in handles {
+        if let Ok(item) = h.await {
+            results.push(item);
+        }
+    }
+    results.sort_by(|a, b| {
+        b.2.partial_cmp(&a.2)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    results.into_iter().map(|(_, url, _)| url).collect()
+}
+
+/// Stream download directly to disk while computing SHA256 incrementally (zero RAM spike),
+/// emitting periodic progress updates and aborting slow mirrors automatically.
+async fn download_streaming<F>(
+    http: &reqwest::Client,
+    url: &str,
+    dest: &Path,
+    max_time: Duration,
+    min_speed_bps: u64,
+    expected_sha: Option<&str>,
+    progress: &F,
+) -> Result<()>
+where
+    F: Fn(String),
+{
+    let deadline = Instant::now() + max_time;
+    let mut resp = tokio::time::timeout(Duration::from_secs(20), http.get(url).send())
+        .await
+        .map_err(|_| anyhow!("连接超时"))??;
+    if !resp.status().is_success() {
+        bail!("HTTP {}", resp.status());
+    }
+    let total = resp.content_length();
+    let mut file = tokio::fs::File::create(dest).await?;
+    let mut hasher = Sha256::new();
+
+    let mut done: u64 = 0;
+    let mut window_bytes: u64 = 0;
+    let mut window_start = Instant::now();
+    let mut last_report = Instant::now();
+    let mut slow_windows: u8 = 0;
+
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            bail!("超过 {} 秒未下载完成", max_time.as_secs());
+        }
+        let read_budget = (deadline - now).min(Duration::from_secs(30));
+        let chunk_opt = tokio::time::timeout(read_budget, resp.chunk())
+            .await
+            .map_err(|_| anyhow!("读取超时"))??;
+        let Some(chunk) = chunk_opt else {
+            break;
+        };
+        if chunk.is_empty() {
+            continue;
+        }
+        file.write_all(&chunk).await?;
+        hasher.update(&chunk);
+        done += chunk.len() as u64;
+        window_bytes += chunk.len() as u64;
+
+        let win_elapsed = window_start.elapsed();
+        if last_report.elapsed() >= PROGRESS_INTERVAL {
+            let speed = window_bytes as f64 / win_elapsed.as_secs_f64().max(0.001);
+            if let Some(tot) = total {
+                progress(format!(
+                    "已下载 {:.1}/{:.1} MB，{:.0} KB/s",
+                    done as f64 / 1e6,
+                    tot as f64 / 1e6,
+                    speed / 1024.0
+                ));
+            } else {
+                progress(format!(
+                    "已下载 {:.1} MB，{:.0} KB/s",
+                    done as f64 / 1e6,
+                    speed / 1024.0
+                ));
+            }
+            last_report = Instant::now();
+        }
+        if win_elapsed >= SPEED_WINDOW {
+            let speed = window_bytes as f64 / win_elapsed.as_secs_f64().max(0.001);
+            if min_speed_bps > 0 && speed < min_speed_bps as f64 {
+                slow_windows += 1;
+                if slow_windows >= 2 {
+                    bail!("速度持续低于 {} KB/s", min_speed_bps >> 10);
+                }
+            } else {
+                slow_windows = 0;
+            }
+            window_bytes = 0;
+            window_start = Instant::now();
+        }
+    }
+
+    file.flush().await?;
+    drop(file);
+
+    if done == 0 {
+        bail!("下载内容为空");
+    }
+    if let Some(exp) = expected_sha {
+        let actual = hex::encode(hasher.finalize());
+        if actual != exp {
+            bail!("SHA256 校验失败: {actual}");
+        }
+    }
+    Ok(())
+}
+
+/// Sync `/usr/bin/R2bX` management script after upgrading binary (best-effort, validated with `bash -n`).
+async fn refresh_management_script<F>(
+    http: &reqwest::Client,
+    repo: &str,
+    version: &str,
+    progress: &F,
+) where
+    F: Fn(String),
+{
+    let script_path = Path::new(SCRIPT_PATH);
+    if !script_path.exists() {
+        return;
+    }
+    let raw = format!("https://raw.githubusercontent.com/{repo}/{version}/install/R2bX.sh");
+    let raw_head = format!("https://raw.githubusercontent.com/{repo}/HEAD/install/R2bX.sh");
+    let candidates = [
+        raw.clone(),
+        format!("https://ghfast.top/{raw}"),
+        raw_head.clone(),
+        format!("https://ghfast.top/{raw_head}"),
+    ];
+    let tmp = PathBuf::from(format!("{SCRIPT_PATH}.new"));
+    for url in &candidates {
+        let Ok(Ok(resp)) = tokio::time::timeout(Duration::from_secs(20), http.get(url).send()).await else {
+            continue;
+        };
+        if !resp.status().is_success() {
+            continue;
+        }
+        let Ok(bytes) = resp.bytes().await else { continue };
+        if bytes.is_empty() || tokio::fs::write(&tmp, &bytes).await.is_err() {
+            continue;
+        }
+        let syntax_ok = tokio::process::Command::new("bash")
+            .args(["-n", tmp.to_string_lossy().as_ref()])
+            .status()
+            .await
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !syntax_ok {
+            let _ = tokio::fs::remove_file(&tmp).await;
+            continue;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = tokio::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).await;
+        }
+        if tokio::fs::rename(&tmp, script_path).await.is_ok() {
+            progress("管理脚本已同步更新".to_string());
+            return;
+        }
+    }
+    let _ = tokio::fs::remove_file(&tmp).await;
 }
 
 #[derive(Deserialize, Default)]
@@ -510,7 +834,6 @@ async fn run_upgrade(
     let http = reqwest::Client::builder()
         .user_agent("V2bX")
         .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(300))
         .build()?;
 
     let arch = release_arch()?;
@@ -519,7 +842,7 @@ async fn run_upgrade(
         .sha256
         .get(&asset)
         .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()));
+        .filter(|s| is_sha256_hex(s));
     if expected_sha.is_none() {
         expected_sha = fetch_github_sha256(&http, repo, version, &asset).await;
     }
@@ -527,19 +850,25 @@ async fn run_upgrade(
         progress("未能从 GitHub 获取 SHA256，仅校验压缩包完整性".to_string());
     }
 
-    let mut urls = Vec::new();
     let mirror = p.mirror.trim();
-    if mirror.starts_with("https://") || mirror.starts_with("http://") {
+    let panel_url = if mirror.starts_with("https://") || mirror.starts_with("http://") {
         let base = if mirror.ends_with('/') {
             mirror.to_string()
         } else {
             format!("{mirror}/")
         };
-        urls.push(format!("{base}{asset}"));
-    }
+        Some(format!("{base}{asset}"))
+    } else {
+        None
+    };
+
     let gh_path = format!("{repo}/releases/download/{version}/{asset}");
+    let mut candidate_urls = Vec::with_capacity(GITHUB_MIRRORS.len() + 1);
+    if let Some(ref pu) = panel_url {
+        candidate_urls.push(pu.clone());
+    }
     for m in GITHUB_MIRRORS {
-        urls.push(format!("{m}{gh_path}"));
+        candidate_urls.push(format!("{m}{gh_path}"));
     }
 
     let ts = SystemTime::now()
@@ -552,30 +881,62 @@ async fn run_upgrade(
     let zip_file = stage.join("R2bX.zip");
     let extract_dir = stage.join("files");
 
+    progress("并发测速下载源...".to_string());
+    let ranked = rank_mirrors(&http, &candidate_urls).await;
+
     let mut downloaded = false;
-    for url in &urls {
+    for url in &ranked {
         progress(format!("下载: {url}"));
-        match http.get(url).send().await {
-            Ok(resp) if resp.status().is_success() => match resp.bytes().await {
-                Ok(bytes) if !bytes.is_empty() => {
-                    if let Some(ref exp) = expected_sha {
-                        let actual = hex::encode(Sha256::digest(&bytes));
-                        if &actual != exp {
-                            progress(format!("SHA256 校验失败: {actual}"));
-                            continue;
-                        }
-                    }
-                    tokio::fs::write(&zip_file, &bytes).await?;
+        match download_streaming(
+            &http,
+            url,
+            &zip_file,
+            Duration::from_secs(600),
+            100 << 10, // 100 KB/s min speed
+            expected_sha.as_deref(),
+            &progress,
+        )
+        .await
+        {
+            Ok(()) => {
+                downloaded = true;
+                break;
+            }
+            Err(e) => progress(format!("失败: {e}")),
+        }
+    }
+
+    if !downloaded {
+        progress("所有下载源均较慢，放宽限速重试".to_string());
+        let mut relaxed = Vec::with_capacity(RELAXED_MIRRORS.len() + 1);
+        if let Some(ref pu) = panel_url {
+            relaxed.push(pu.clone());
+        }
+        for m in RELAXED_MIRRORS {
+            relaxed.push(format!("{m}{gh_path}"));
+        }
+        for url in &relaxed {
+            progress(format!("下载: {url}"));
+            match download_streaming(
+                &http,
+                url,
+                &zip_file,
+                Duration::from_secs(1800),
+                20 << 10, // 20 KB/s min speed
+                expected_sha.as_deref(),
+                &progress,
+            )
+            .await
+            {
+                Ok(()) => {
                     downloaded = true;
                     break;
                 }
-                Ok(_) => progress("下载内容为空".to_string()),
-                Err(e) => progress(format!("读取失败: {e}")),
-            },
-            Ok(resp) => progress(format!("HTTP {}", resp.status())),
-            Err(e) => progress(format!("下载失败: {e}")),
+                Err(e) => progress(format!("失败: {e}")),
+            }
         }
     }
+
     if !downloaded {
         bail!("所有下载源均失败");
     }
@@ -632,7 +993,16 @@ async fn run_upgrade(
     let _ = tokio::fs::write(exe_dir.join(".version"), format!("{version}\n")).await;
     let _ = tokio::fs::write(Path::new("/etc/R2bX/.panel_version"), format!("{version}\n")).await;
 
-    progress(format!("已替换 {}（旧版本备份为 R2bX.bak）", exe.display()));
+    // Install sysctl baseline if missing and bundled
+    let sysctl_src = extract_dir.join("99-r2bx-performance.conf");
+    let sysctl_dst = Path::new("/etc/sysctl.d/99-r2bx-performance.conf");
+    if sysctl_src.exists() && !sysctl_dst.exists() {
+        let _ = tokio::fs::create_dir_all("/etc/sysctl.d").await;
+        let _ = tokio::fs::copy(&sysctl_src, sysctl_dst).await;
+    }
+
+    progress(format!("已替换 {}（旧版本备份为 R2bX.bak，可用 r2bx rollback 回滚）", exe.display()));
+    refresh_management_script(&http, repo, version, &progress).await;
     Ok((true, format!(">>> 升级到 {version} 完成，即将重启")))
 }
 
@@ -644,6 +1014,7 @@ fn exec_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("/usr/local/R2bX"))
 }
 
+/// Returns `true` if sync succeeded (or pushed nodes were applied), `false` if HTTP fetch failed.
 async fn sync_nodes(
     cfg: &MachineConfig,
     client: &MachineClient,
@@ -652,7 +1023,7 @@ async fn sync_nodes(
     pushed: Option<Vec<MachineNode>>,
     running: &mut HashMap<i64, RunningNode>,
     pull_secs: &mut u64,
-) {
+) -> bool {
     let nodes = match pushed {
         Some(n) => n,
         None => match client.fetch_nodes().await {
@@ -664,7 +1035,7 @@ async fn sync_nodes(
             }
             Err(e) => {
                 error!("Fetch machine nodes failed: {e}");
-                return;
+                return false;
             }
         },
     };
@@ -715,4 +1086,5 @@ async fn sync_nodes(
             }
         }
     }
+    true
 }

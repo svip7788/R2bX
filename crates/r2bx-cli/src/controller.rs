@@ -126,10 +126,19 @@ impl NodeController {
         let _ = self.ws_evt_tx.try_send(evt);
     }
 
+    /// Force an immediate config & user sync from panel (e.g. on SIGHUP / remote reload).
+    pub fn trigger_sync(&self) {
+        let _ = self.ws_evt_tx.try_send(WSEvent {
+            event: "sync.config".to_string(),
+            data: serde_json::Value::Null,
+            timestamp: None,
+        });
+    }
+
     pub async fn close(self) {
-        self.shutdown.notify_waiters();
+        self.shutdown.notify_one();
         let _ = self.task.await;
-        self.engine.del_node(&self.tag);
+        self.engine.del_node(&self.tag).await;
     }
 }
 
@@ -158,7 +167,23 @@ async fn run_node_loop(
 
     loop {
         tokio::select! {
-            _ = shutdown.notified() => break,
+            _ = shutdown.notified() => {
+                // Flush pending traffic & violations before exit (bounded so shutdown stays fast).
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    report_cycle(
+                        &tag,
+                        &client,
+                        &engine,
+                        &limiter,
+                        ws_handle.as_ref(),
+                        0,
+                        &mut v2_report_supported,
+                    ),
+                )
+                .await;
+                break;
+            }
             Some(evt) = ws_evt_rx.recv() => {
                 handle_ws_event(
                     &tag,
@@ -318,17 +343,13 @@ async fn apply_node_update(
     apply_node_policies(limiter, &new_info, cfg);
 
     if need_rebuild {
-        info!(tag, "Core node config changed, rebuilding inbound");
-        let snapshot_users = engine.snapshot_users(tag);
+        info!(tag, "Core node config changed, rebuilding inbound seamlessly");
         if let Err(e) = engine
             .add_node(tag.to_string(), &new_info, &cfg.options, limiter.clone())
             .await
         {
-            error!(tag, "Rebuild inbound failed: {e:#}");
+            error!(tag, "Rebuild inbound failed (keeping previous state if alive): {e:#}");
             return;
-        }
-        if !snapshot_users.is_empty() {
-            let _ = engine.replace_users(tag, &snapshot_users);
         }
     } else {
         info!(tag, "Hot-reloaded node policies without rebuilding inbound");

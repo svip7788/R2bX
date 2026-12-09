@@ -366,5 +366,5 @@ async fn anytls_v2_proxy_and_fallback_e2e() {
         assert!(text.contains("FALLBACK"), "expected fallback response, got: {text}");
     }
 
-    engine.close_all();
+    engine.close_all().await;
 }

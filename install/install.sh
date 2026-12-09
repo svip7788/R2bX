@@ -3,6 +3,7 @@
 red='\033[0;31m'
 green='\033[0;32m'
 yellow='\033[0;33m'
+gray='\033[0;90m'
 plain='\033[0m'
 
 cur_dir=$(pwd)
@@ -24,6 +25,7 @@ while [[ $# -gt 0 ]]; do
         *) target_version="$1"; shift ;;
     esac
 done
+
 machine_mode=false
 if [[ -n "$panel_url" || -n "$machine_id" || -n "$machine_token" ]]; then
     if [[ -z "$panel_url" || -z "$machine_token" || ! "$machine_id" =~ ^[0-9]+$ ]]; then
@@ -62,26 +64,31 @@ else
     echo -e "${red}R2bX 目前仅支持 x86_64 / arm64，当前架构: ${raw_arch}${plain}"
     exit 1
 fi
-echo "架构: ${arch}"
+echo -e "架构: ${green}${arch}${plain} (${raw_arch})"
 
+# 幂等依赖检查：已装齐时直接跳过 apt/yum update，更新速度提升 5~10x
 install_base() {
+    if command -v curl >/dev/null 2>&1 && command -v unzip >/dev/null 2>&1 && command -v sha256sum >/dev/null 2>&1; then
+        return 0
+    fi
+    echo -e "${gray}安装基础依赖 (curl / unzip / ca-certificates)...${plain}"
     case "${release}" in
         centos)
-            yum install epel-release wget curl unzip tar ca-certificates -y >/dev/null 2>&1
-            update-ca-trust force-enable >/dev/null 2>&1
+            yum install epel-release curl unzip tar ca-certificates -y >/dev/null 2>&1
+            update-ca-trust force-enable >/dev/null 2>&1 || true
             ;;
         alpine)
-            apk add wget curl unzip tar ca-certificates >/dev/null 2>&1
-            update-ca-certificates >/dev/null 2>&1
+            apk add --no-cache curl unzip tar ca-certificates bash coreutils >/dev/null 2>&1
+            update-ca-certificates >/dev/null 2>&1 || true
             ;;
         debian|ubuntu)
             apt-get update -y >/dev/null 2>&1
-            apt-get install wget curl unzip tar ca-certificates -y >/dev/null 2>&1
-            update-ca-certificates >/dev/null 2>&1
+            apt-get install curl unzip tar ca-certificates -y >/dev/null 2>&1
+            update-ca-certificates >/dev/null 2>&1 || true
             ;;
         arch)
             pacman -Sy --noconfirm >/dev/null 2>&1
-            pacman -S --noconfirm --needed wget curl unzip tar ca-certificates >/dev/null 2>&1
+            pacman -S --noconfirm --needed curl unzip tar ca-certificates >/dev/null 2>&1
             ;;
     esac
 }
@@ -97,18 +104,76 @@ check_status() {
     fi
 }
 
-start_and_check() {
+wait_running() {
+    local i
+    for i in 1 2 3 4 5; do
+        sleep 1
+        check_status && return 0
+    done
+    return 1
+}
+
+start_or_restart_and_check() {
+    local action="$1"
     if [[ "${release}" == "alpine" ]]; then
-        service R2bX start
+        service R2bX "${action}"
     else
-        systemctl start R2bX
+        systemctl "${action}" R2bX
     fi
-    sleep 2
-    if check_status; then
-        echo -e "\n${green}R2bX 启动成功${plain}"
+    if wait_running; then
+        echo -e "\n${green}R2bX 运行正常${plain}"
     else
         echo -e "\n${red}R2bX 启动失败，请运行 r2bx log 查看日志${plain}"
+        return 1
     fi
+}
+
+# 仅从官方 GitHub 拉取 SHA256（避免镜像同时篡改包与校验文件）
+fetch_official_sha256() {
+    local ver="$1" asset="$2" sha=""
+    local dgst_url="https://github.com/${repo}/releases/download/${ver}/${asset}.dgst"
+    sha=$(curl -fsSL --connect-timeout 8 --max-time 15 "$dgst_url" 2>/dev/null \
+        | awk -F'=' '/^SHA2-256=|^SHA256=/{gsub(/[[:space:]]/,"",$2); print tolower($2); exit}')
+    if [[ "$sha" =~ ^[0-9a-f]{64}$ ]]; then
+        echo "$sha"
+        return 0
+    fi
+    # Fallback: GitHub Releases API digest field
+    local api_url="https://api.github.com/repos/${repo}/releases/tags/${ver}"
+    sha=$(curl -fsSL --connect-timeout 8 --max-time 15 "$api_url" 2>/dev/null \
+        | grep -A 15 "\"name\": *\"${asset}\"" | grep '"digest":' | head -n1 \
+        | sed -E 's/.*"sha256:([0-9a-fA-F]{64})".*/\1/' | tr '[:upper:]' '[:lower:]')
+    if [[ "$sha" =~ ^[0-9a-f]{64}$ ]]; then
+        echo "$sha"
+        return 0
+    fi
+    return 1
+}
+
+fetch_latest_version() {
+    local ver=""
+    # 优先走 GitHub releases/latest 302 重定向（不受 GitHub API 60次/小时 限流！）
+    ver=$(curl -fsSLI -o /dev/null -w '%{url_effective}' --connect-timeout 10 --max-time 20 \
+        "https://github.com/${repo}/releases/latest" 2>/dev/null | sed -n 's#.*/releases/tag/\([^/?]*\).*#\1#p')
+    if [[ -n "$ver" && "$ver" != "latest" ]]; then
+        echo "$ver"
+        return 0
+    fi
+    # 兜底走 GitHub API
+    ver=$(curl -fsSL --connect-timeout 10 --max-time 20 \
+        "https://api.github.com/repos/${repo}/releases/latest" 2>/dev/null \
+        | grep '"tag_name":' | sed -E 's/.*"([^"]+)".*/\1/' | head -n1)
+    [[ -n "$ver" ]] && echo "$ver"
+}
+
+verify_zip_file() {
+    local file="$1" expected="$2"
+    [[ -s "$file" ]] || return 1
+    unzip -tq "$file" >/dev/null 2>&1 || return 1
+    if [[ -n "$expected" ]]; then
+        echo "${expected}  ${file}" | sha256sum -c - >/dev/null 2>&1 || return 1
+    fi
+    return 0
 }
 
 write_machine_config() {
@@ -129,59 +194,9 @@ write_machine_config() {
     echo -e "${red}写入机器配置失败：${out}${plain}" && exit 1
 }
 
-install_R2bX() {
-    rm -rf /usr/local/R2bX/
-    mkdir -p /usr/local/R2bX/
-    cd /usr/local/R2bX/ || exit 1
-
-    if [[ -z "$1" || "$1" == "latest" ]]; then
-        last_version=$(curl -Ls "https://api.github.com/repos/${repo}/releases/latest" | grep '"tag_name":' | sed -E 's/.*"([^"]+)".*/\1/')
-        if [[ -z "$last_version" ]]; then
-            echo -e "${red}检测 R2bX 最新版本失败，请稍后重试或通过 --version 手动指定版本号${plain}"
-            exit 1
-        fi
-        echo -e "检测到 R2bX 最新版本：${last_version}，开始安装"
-    else
-        last_version="$1"
-        echo -e "开始安装 R2bX ${last_version}"
-    fi
-
-    url="https://github.com/${repo}/releases/download/${last_version}/R2bX-linux-${arch}.zip"
-    downloaded=false
-    if [[ -n "$panel_url" ]]; then
-        panel_zip="${panel_url%/}/downloads/r2bx/${last_version}/R2bX-linux-${arch}.zip"
-        expected=$(curl -fsSL --max-time 15 "${panel_zip}.sha256" 2>/dev/null)
-        if [[ "$expected" =~ ^[0-9a-f]{64}$ ]] \
-            && wget --no-check-certificate -q --timeout=30 --tries=2 -O /usr/local/R2bX/R2bX-linux.zip "$panel_zip" \
-            && echo "${expected}  /usr/local/R2bX/R2bX-linux.zip" | sha256sum -c - >/dev/null 2>&1; then
-            downloaded=true
-            echo -e "已从面板缓存下载 R2bX ${last_version}"
-        fi
-    fi
-    for mirror in "" "https://ghfast.top/" "https://gh-proxy.com/"; do
-        [[ $downloaded == true ]] && break
-        if wget --no-check-certificate -q --timeout=30 --tries=2 -O /usr/local/R2bX/R2bX-linux.zip "${mirror}${url}" \
-            && [[ -s /usr/local/R2bX/R2bX-linux.zip ]]; then
-            downloaded=true
-            break
-        fi
-        echo -e "${yellow}下载失败: ${mirror}${url}，尝试下一个源${plain}"
-    done
-    if [[ $downloaded != true ]]; then
-        echo -e "${red}下载 R2bX ${last_version} 失败，请确保此版本已发布且本机可访问 GitHub${plain}"
-        exit 1
-    fi
-
-    unzip -oq R2bX-linux.zip || { echo -e "${red}解压失败，压缩包可能不完整${plain}"; exit 1; }
-    rm -f R2bX-linux.zip
-    chmod +x R2bX
-    mkdir -p /etc/R2bX/
-    echo "${last_version}" > /usr/local/R2bX/.version
-    echo "${last_version}" > /etc/R2bX/.panel_version
-
+install_service_unit() {
     if [[ "${release}" == "alpine" ]]; then
-        rm -f /etc/init.d/R2bX
-        cat <<EOF > /etc/init.d/R2bX
+        cat <<'EOF' > /etc/init.d/R2bX
 #!/sbin/openrc-run
 
 name="R2bX"
@@ -193,6 +208,7 @@ command_user="root"
 
 pidfile="/run/R2bX.pid"
 command_background="yes"
+extra_started_commands="reload"
 
 depend() {
         need net
@@ -201,16 +217,22 @@ depend() {
 start_pre() {
         ulimit -n 999999
 }
+
+reload() {
+        ebegin "Reloading R2bX"
+        start-stop-daemon --signal HUP --pidfile "${pidfile}"
+        eend $?
+}
 EOF
         chmod +x /etc/init.d/R2bX
-        rc-update add R2bX default
+        rc-update add R2bX default >/dev/null 2>&1 || true
     else
-        rm -f /etc/systemd/system/R2bX.service
-        cat <<EOF > /etc/systemd/system/R2bX.service
+        cat <<'EOF' > /etc/systemd/system/R2bX.service
 [Unit]
-Description=R2bX Service
-After=network.target nss-lookup.target
-Wants=network.target
+Description=R2bX Rust Proxy Node Engine
+After=network-online.target nss-lookup.target
+Wants=network-online.target
+StartLimitIntervalSec=0
 
 [Service]
 User=root
@@ -222,56 +244,168 @@ LimitCORE=infinity
 LimitNPROC=infinity
 LimitNOFILE=999999
 TasksMax=infinity
+OOMScoreAdjust=-500
 WorkingDirectory=/usr/local/R2bX/
 ExecStart=/usr/local/R2bX/R2bX server
+ExecReload=/bin/kill -HUP $MAINPID
+TimeoutStopSec=15
 Restart=always
-RestartSec=10
+RestartSec=2
 
 [Install]
 WantedBy=multi-user.target
 EOF
         systemctl daemon-reload
-        systemctl stop R2bX >/dev/null 2>&1 || true
-        systemctl enable R2bX
+        systemctl enable R2bX >/dev/null 2>&1 || true
     fi
+}
+
+install_R2bX() {
+    local was_running=false
+    check_status && was_running=true
+
+    if [[ -z "$1" || "$1" == "latest" ]]; then
+        last_version=$(fetch_latest_version)
+        if [[ -z "$last_version" ]]; then
+            echo -e "${red}检测 R2bX 最新版本失败，请稍后重试或通过 --version 手动指定版本号${plain}"
+            exit 1
+        fi
+        echo -e "检测到 R2bX 最新版本：${green}${last_version}${plain}"
+    else
+        last_version="$1"
+        echo -e "开始安装 R2bX ${green}${last_version}${plain}"
+    fi
+
+    # 1. 全程在临时目录下载、SHA256 校验、解压、冒烟自检；失败绝不破坏线上正在运行的旧版本！
+    stage_dir=$(mktemp -d /tmp/r2bx-install.XXXXXX) || exit 1
+    trap 'rm -rf "$stage_dir"' EXIT
+
+    local asset="R2bX-linux-${arch}.zip"
+    local gh_url="https://github.com/${repo}/releases/download/${last_version}/${asset}"
+    local zip_path="${stage_dir}/${asset}"
+    local extract_dir="${stage_dir}/files"
+    local downloaded=false
+
+    # 优先尝试面板缓存（自带强 SHA256 校验）
+    if [[ -n "$panel_url" ]]; then
+        local panel_zip="${panel_url%/}/downloads/r2bx/${last_version}/${asset}"
+        local expected_panel=""
+        expected_panel=$(curl -fsSL --connect-timeout 8 --max-time 15 "${panel_zip}.sha256" 2>/dev/null | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')
+        if [[ "$expected_panel" =~ ^[0-9a-f]{64}$ ]] \
+            && curl -fsSL --connect-timeout 10 --max-time 180 -o "$zip_path" "$panel_zip" \
+            && verify_zip_file "$zip_path" "$expected_panel"; then
+            downloaded=true
+            echo -e "${green}已从面板缓存下载并通过 SHA256 校验${plain}"
+        fi
+    fi
+
+    # 从 GitHub 官方 + 多镜像下载（自动校验官方 .dgst SHA256）
+    if [[ $downloaded != true ]]; then
+        local expected_sha=""
+        expected_sha=$(fetch_official_sha256 "$last_version" "$asset") || true
+        if [[ -n "$expected_sha" ]]; then
+            echo -e "${gray}已获取官方 SHA256: ${expected_sha:0:16}...${plain}"
+        fi
+        for mirror in "" \
+            "https://edgeone.gh-proxy.com/" \
+            "https://ghfast.top/" \
+            "https://gh-proxy.com/" \
+            "https://ghproxy.net/" \
+            "https://gh.llkk.cc/"; do
+            local try_url="${mirror}${gh_url}"
+            echo -e "${gray}尝试下载: ${try_url}${plain}"
+            if curl -fSL --connect-timeout 10 --max-time 180 --speed-limit 20480 --speed-time 15 \
+                -o "$zip_path" "$try_url" 2>/dev/null \
+                && verify_zip_file "$zip_path" "$expected_sha"; then
+                downloaded=true
+                break
+            fi
+            rm -f "$zip_path"
+            echo -e "${yellow}下载或校验失败，切换下一个源...${plain}"
+        done
+    fi
+
+    if [[ $downloaded != true ]]; then
+        echo -e "${red}下载 R2bX ${last_version} 失败（现有运行中的服务未受任何影响）${plain}"
+        exit 1
+    fi
+
+    mkdir -p "$extract_dir"
+    unzip -oq "$zip_path" -d "$extract_dir" || { echo -e "${red}解压失败${plain}"; exit 1; }
+    [[ -f "${extract_dir}/R2bX" ]] || { echo -e "${red}压缩包中缺少 R2bX 二进制${plain}"; exit 1; }
+    chmod 755 "${extract_dir}/R2bX"
+
+    # 2. 替换前运行新二进制冒烟校验（防止架构不匹配或损坏包替换线上）
+    local smoke_ver=""
+    if ! smoke_ver=$("${extract_dir}/R2bX" version 2>&1); then
+        echo -e "${red}新版本自检失败: ${smoke_ver}（已中止，原版本保持不变）${plain}"
+        exit 1
+    fi
+    echo -e "${green}新版本自检通过: ${smoke_ver}${plain}"
+
+    # 3. 原子替换二进制并保留 R2bX.bak（支持 r2bx rollback 一键回滚）
+    mkdir -p /usr/local/R2bX /etc/R2bX
+    if [[ -f /usr/local/R2bX/R2bX ]]; then
+        cp -f /usr/local/R2bX/R2bX /usr/local/R2bX/R2bX.bak
+        chmod 755 /usr/local/R2bX/R2bX.bak
+    fi
+    install -m 755 "${extract_dir}/R2bX" /usr/local/R2bX/R2bX.new
+    mv -f /usr/local/R2bX/R2bX.new /usr/local/R2bX/R2bX
+    for extra in README.md LICENSE config.json 99-r2bx-performance.conf; do
+        [[ -f "${extract_dir}/${extra}" ]] && cp -f "${extract_dir}/${extra}" "/usr/local/R2bX/${extra}"
+    done
+    echo "${last_version}" > /usr/local/R2bX/.version
+    echo "${last_version}" > /etc/R2bX/.panel_version
+
+    # 4. 写入/升级 systemd 或 OpenRC 服务配置
+    install_service_unit
     echo -e "${green}R2bX ${last_version}${plain} 安装完成，已设置开机自启"
 
-    if [[ $machine_mode == true ]]; then
-        write_machine_config
-        start_and_check
-    elif [[ ! -f /etc/R2bX/config.json ]]; then
-        [[ -f config.json ]] && cp config.json /etc/R2bX/config.json
-        echo -e "\n全新安装，请先编辑 /etc/R2bX/config.json 后运行 r2bx start"
-    else
-        start_and_check
-    fi
-
+    # 5. 内核性能参数（安全幂等）
     mkdir -p /etc/sysctl.d
-    if [[ ! -f /etc/sysctl.d/99-r2bx-performance.conf && -f 99-r2bx-performance.conf ]]; then
-        cp 99-r2bx-performance.conf /etc/sysctl.d/99-r2bx-performance.conf
+    if [[ ! -f /etc/sysctl.d/99-r2bx-performance.conf && -f /usr/local/R2bX/99-r2bx-performance.conf ]]; then
+        cp /usr/local/R2bX/99-r2bx-performance.conf /etc/sysctl.d/99-r2bx-performance.conf
     fi
     sysctl --system >/dev/null 2>&1 || true
 
+    # 6. 配置写入与启动/重启
     if [[ $machine_mode == true ]]; then
-        local bbr_url="https://raw.githubusercontent.com/${repo}/HEAD/scripts/bbr.sh"
-        if curl -fsSL --connect-timeout 10 -o /tmp/r2bx-bbr.sh "$bbr_url" || curl -fsSL --connect-timeout 15 -o /tmp/r2bx-bbr.sh "https://ghfast.top/${bbr_url}"; then
-            sh /tmp/r2bx-bbr.sh || true
-        else
-            echo -e "${yellow}下载 BBR 脚本失败，可稍后在面板执行${plain}"
-        fi
-        rm -f /tmp/r2bx-bbr.sh
+        write_machine_config
+        start_or_restart_and_check restart
+    elif [[ ! -f /etc/R2bX/config.json ]]; then
+        [[ -f /usr/local/R2bX/config.json ]] && cp /usr/local/R2bX/config.json /etc/R2bX/config.json
+        chmod 600 /etc/R2bX/config.json 2>/dev/null || true
+        echo -e "\n${yellow}全新安装完成，请先编辑 /etc/R2bX/config.json 后运行 r2bx start${plain}"
+    elif [[ $was_running == true ]]; then
+        start_or_restart_and_check restart
+    else
+        start_or_restart_and_check start
     fi
 
+    # 7. 机器模式自动优化 BBR
+    if [[ $machine_mode == true ]]; then
+        local bbr_url="https://raw.githubusercontent.com/${repo}/HEAD/scripts/bbr.sh"
+        if curl -fsSL --connect-timeout 10 -o "${stage_dir}/bbr.sh" "$bbr_url" \
+            || curl -fsSL --connect-timeout 15 -o "${stage_dir}/bbr.sh" "https://ghfast.top/${bbr_url}"; then
+            sh "${stage_dir}/bbr.sh" || true
+        else
+            echo -e "${yellow}下载 BBR 脚本失败，可稍后运行 r2bx bbr 或在面板执行${plain}"
+        fi
+    fi
+
+    # 8. 安装/更新管理脚本（语法校验通过后原子覆盖）
     local script_url="https://raw.githubusercontent.com/${repo}/HEAD/install/R2bX.sh"
-    if curl -fsSL --connect-timeout 10 -o /usr/bin/R2bX "$script_url" || curl -fsSL --connect-timeout 15 -o /usr/bin/R2bX "https://ghfast.top/${script_url}"; then
-        chmod +x /usr/bin/R2bX
+    if (curl -fsSL --connect-timeout 10 -o "${stage_dir}/R2bX.sh" "$script_url" \
+        || curl -fsSL --connect-timeout 15 -o "${stage_dir}/R2bX.sh" "https://ghfast.top/${script_url}") \
+        && bash -n "${stage_dir}/R2bX.sh"; then
+        install -m 755 "${stage_dir}/R2bX.sh" /usr/bin/R2bX
         ln -sf /usr/bin/R2bX /usr/bin/r2bx
     fi
 
     cd "$cur_dir" || true
-    echo -e "${green}安装流程全部完成！输入 r2bx 查看管理菜单${plain}"
+    echo -e "\n${green}安装流程全部完成！输入 r2bx 打开交互式管理菜单${plain}"
 }
 
-echo -e "${green}开始安装 R2bX${plain}"
+echo -e "${green}开始安装 R2bX (纯 Rust 极速节点引擎)${plain}"
 install_base
 install_R2bX "$target_version"

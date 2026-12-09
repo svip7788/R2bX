@@ -1,8 +1,9 @@
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
+use std::time::Duration;
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use parking_lot::Mutex;
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
@@ -10,15 +11,20 @@ use tracing::info;
 
 use r2bx_common::config::NodeOptions;
 use r2bx_common::limiter::NodeLimiter;
-use r2bx_common::types::{NodeInfo, ProtocolConfig, UserInfo, UserTraffic};
+use r2bx_common::types::{NodeInfo, ProtocolConfig, SecurityMode, UserInfo, UserTraffic};
 use r2bx_common::user_table::UserTable;
 
+use crate::cert::build_tls_server_config;
 use crate::outbound::{DialConfig, DnsStrategy};
 use crate::protocol;
+use crate::protocol::vless::reality::RealityConfig;
+
+const STOP_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Runtime handle for a single running inbound node inside the Rust engine.
 pub struct NodeHandle {
     pub tag: String,
+    pub listen_addr: SocketAddr,
     pub users: Arc<UserTable>,
     pub limiter: Arc<NodeLimiter>,
     shutdown: Arc<Notify>,
@@ -26,9 +32,16 @@ pub struct NodeHandle {
 }
 
 impl NodeHandle {
-    pub fn stop(self) {
-        self.shutdown.notify_waiters();
-        self.task.abort();
+    /// Gracefully signal the listener loop to exit and wait for its bound socket to drop.
+    pub async fn stop(mut self) {
+        self.shutdown.notify_one();
+        if tokio::time::timeout(STOP_WAIT_TIMEOUT, &mut self.task)
+            .await
+            .is_err()
+        {
+            self.task.abort();
+            let _ = self.task.await;
+        }
     }
 }
 
@@ -49,7 +62,47 @@ impl Engine {
         "rust"
     }
 
-    /// Start a new node inbound listener. Replaces any existing node with the same `tag`.
+    /// Pre-validate TLS / REALITY config before stopping an existing same-port listener
+    /// so broken certificate or key edits never take down an already-healthy node.
+    fn prevalidate_config(tag: &str, info: &NodeInfo, options: &NodeOptions) -> Result<()> {
+        match &info.protocol {
+            ProtocolConfig::AnyTls(cfg) => {
+                let alpn = if cfg.has_fallback() {
+                    vec![b"http/1.1".to_vec()]
+                } else {
+                    Vec::new()
+                };
+                let _ = build_tls_server_config(&options.cert_config, alpn)
+                    .with_context(|| format!("prevalidate AnyTLS TLS config for {tag}"))?;
+            }
+            ProtocolConfig::Hysteria2(_) => {
+                let _ = build_tls_server_config(&options.cert_config, vec![b"h3".to_vec()])
+                    .with_context(|| format!("prevalidate Hysteria2 TLS config for {tag}"))?;
+            }
+            ProtocolConfig::Vless(cfg) => match info.security {
+                SecurityMode::Reality => {
+                    let _ = RealityConfig::from_panel_settings(&cfg.tls_settings, &cfg.reality_config)
+                        .with_context(|| format!("prevalidate REALITY config for {tag}"))?;
+                }
+                SecurityMode::Tls => {
+                    let _ = build_tls_server_config(&options.cert_config, Vec::new())
+                        .with_context(|| format!("prevalidate VLESS TLS config for {tag}"))?;
+                }
+                SecurityMode::None => {}
+            },
+        }
+        Ok(())
+    }
+
+    /// Start or seamlessly rebuild a node inbound listener.
+    ///
+    /// Improvements over stop-then-start:
+    /// - Reuses the existing `Arc<UserTable>` when rebuilding the same `tag`, preserving
+    ///   all authenticated users (zero auth gap) and all pending traffic counters (zero billing loss).
+    /// - When the listen address changed (e.g., port migration), binds and starts the new listener
+    ///   FIRST and only stops the old listener after the new one succeeds (zero downtime + auto rollback).
+    /// - When the listen address is unchanged, pre-validates TLS/REALITY config BEFORE stopping the old
+    ///   listener and awaits old socket drop before rebinding (eliminates `EADDRINUSE` races).
     pub async fn add_node(
         &self,
         tag: String,
@@ -57,12 +110,10 @@ impl Engine {
         options: &NodeOptions,
         limiter: Arc<NodeLimiter>,
     ) -> Result<Arc<UserTable>> {
-        self.del_node(&tag);
-
-        let users = Arc::new(UserTable::new());
-        let shutdown = Arc::new(Notify::new());
-
-        let listen_ip: IpAddr = options.listen_ip.parse().unwrap_or(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
+        let listen_ip: IpAddr = options
+            .listen_ip
+            .parse()
+            .unwrap_or(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
         let listen_addr = SocketAddr::new(listen_ip, info.server_port);
 
         let send_ip = options
@@ -74,6 +125,27 @@ impl Engine {
             send_ip,
             dns_strategy: DnsStrategy::parse(&options.dns_type),
         };
+
+        // Peek existing node (if rebuilding): reuse its UserTable to avoid auth gaps & traffic loss.
+        let (existing_users, same_addr) = {
+            let guard = self.nodes.lock();
+            match guard.get(&tag) {
+                Some(old) => (Some(old.users.clone()), old.listen_addr == listen_addr),
+                None => (None, false),
+            }
+        };
+
+        // Pre-validate TLS / REALITY settings before touching a live same-port listener.
+        if same_addr {
+            Self::prevalidate_config(&tag, info, options)?;
+            let old = self.nodes.lock().remove(&tag);
+            if let Some(old) = old {
+                old.stop().await;
+            }
+        }
+
+        let users = existing_users.unwrap_or_else(|| Arc::new(UserTable::new()));
+        let shutdown = Arc::new(Notify::new());
 
         let task = match &info.protocol {
             ProtocolConfig::AnyTls(cfg) => {
@@ -127,18 +199,27 @@ impl Engine {
 
         let handle = NodeHandle {
             tag: tag.clone(),
+            listen_addr,
             users: users.clone(),
             limiter,
             shutdown,
             task,
         };
-        self.nodes.lock().insert(tag, handle);
+        let replaced = self.nodes.lock().insert(tag, handle);
+        // If we migrated to a different listen address, stop the old listener AFTER the new one is live.
+        if let Some(old) = replaced {
+            let old_tag = old.tag.clone();
+            let old_listen = old.listen_addr;
+            old.stop().await;
+            info!(tag = %old_tag, %old_listen, "rust core: stopped previous listener after port migration");
+        }
         Ok(users)
     }
 
-    pub fn del_node(&self, tag: &str) {
-        if let Some(handle) = self.nodes.lock().remove(tag) {
-            handle.stop();
+    pub async fn del_node(&self, tag: &str) {
+        let handle = self.nodes.lock().remove(tag);
+        if let Some(handle) = handle {
+            handle.stop().await;
             info!(tag = %tag, "rust core: node stopped");
         }
     }
@@ -229,10 +310,123 @@ impl Engine {
             .collect()
     }
 
-    pub fn close_all(&self) {
+    pub async fn close_all(&self) {
         let drained: Vec<NodeHandle> = self.nodes.lock().drain().map(|(_, v)| v).collect();
         for h in drained {
-            h.stop();
+            h.stop().await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use r2bx_common::config::{CertConfig, LimitConfig};
+    use r2bx_common::types::{AnyTlsConfig, NodeRules};
+    use std::net::TcpListener;
+
+    fn pick_free_port() -> u16 {
+        TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port()
+    }
+
+    fn make_anytls_node(port: u16) -> (NodeInfo, NodeOptions) {
+        let info = NodeInfo {
+            id: 1,
+            node_type: "anytls".to_string(),
+            server_port: port,
+            security: SecurityMode::Tls,
+            push_interval: Duration::from_secs(60),
+            pull_interval: Duration::from_secs(60),
+            rules: NodeRules::default(),
+            cert_config: None,
+            dynamic_speed_limit: None,
+            ip_watch: None,
+            conn_limit: None,
+            user_egress: None,
+            core_hash: "h1".to_string(),
+            protocol: ProtocolConfig::AnyTls(AnyTlsConfig {
+                padding_scheme: Vec::new(),
+                fallback_addr: String::new(),
+                fallback_port: 0,
+                server_name: "localhost".to_string(),
+            }),
+        };
+        let mut opts = NodeOptions::default();
+        opts.listen_ip = "127.0.0.1".to_string();
+        opts.cert_config = CertConfig {
+            cert_mode: "self".to_string(),
+            cert_domain: "localhost".to_string(),
+            ..CertConfig::default()
+        };
+        (info, opts)
+    }
+
+    #[tokio::test]
+    async fn rebuild_preserves_users_traffic_and_survives_bad_config() {
+        let engine = Engine::new();
+        let limiter = NodeLimiter::new(&LimitConfig::default());
+        let port1 = pick_free_port();
+        let (info1, opts1) = make_anytls_node(port1);
+
+        let users = engine
+            .add_node("node-1".to_string(), &info1, &opts1, limiter.clone())
+            .await
+            .unwrap();
+        engine
+            .replace_users(
+                "node-1",
+                &[UserInfo {
+                    id: 42,
+                    uuid: "00000000-0000-0000-0000-000000000042".to_string(),
+                    speed_limit: 0,
+                    device_limit: 0,
+                    conn_limit: 0,
+                }],
+            )
+            .unwrap();
+        // Record pending traffic before rebuild
+        let snap = users.load();
+        snap.by_uid.get(&42).unwrap().add_up(12345);
+        snap.by_uid.get(&42).unwrap().add_down(67890);
+
+        // 1. Bad cert on same-port rebuild MUST fail without taking down the live node!
+        let mut bad_opts = opts1.clone();
+        bad_opts.cert_config.cert_mode = "file".to_string();
+        bad_opts.cert_config.cert_file = "/nonexistent/cert.pem".to_string();
+        bad_opts.cert_config.key_file = "/nonexistent/key.pem".to_string();
+        assert!(engine
+            .add_node("node-1".to_string(), &info1, &bad_opts, limiter.clone())
+            .await
+            .is_err());
+
+        // Existing node + users + pending traffic are still intact
+        assert_eq!(engine.snapshot_users("node-1").len(), 1);
+
+        // 2. Valid same-port rebuild succeeds cleanly without EADDRINUSE and preserves pending traffic
+        engine
+            .add_node("node-1".to_string(), &info1, &opts1, limiter.clone())
+            .await
+            .unwrap();
+        assert_eq!(engine.snapshot_users("node-1").len(), 1);
+
+        // 3. Port-migration rebuild starts new port BEFORE stopping old port and still preserves traffic
+        let port2 = pick_free_port();
+        let (info2, opts2) = make_anytls_node(port2);
+        engine
+            .add_node("node-1".to_string(), &info2, &opts2, limiter.clone())
+            .await
+            .unwrap();
+
+        let traffic = engine.take_traffic("node-1", 0);
+        assert_eq!(traffic.len(), 1);
+        assert_eq!(traffic[0].uid, 42);
+        assert_eq!(traffic[0].upload, 12345);
+        assert_eq!(traffic[0].download, 67890);
+
+        engine.close_all().await;
     }
 }

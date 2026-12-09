@@ -317,7 +317,7 @@ async fn hysteria2_auth_tcp_probe_and_fragmented_udp_e2e() {
     let closed = tokio::time::timeout(Duration::from_secs(2), conn.closed()).await;
     assert!(closed.is_ok(), "QUIC connection should be closed after user removal");
 
-    engine.close_all();
+    engine.close_all().await;
 }
 
 #[tokio::test]
@@ -432,5 +432,5 @@ async fn hysteria2_salamander_obfs_e2e() {
     assert_eq!(&echoed, payload);
 
     conn.close(VarInt::from_u32(0x100), b"done");
-    engine.close_all();
+    engine.close_all().await;
 }

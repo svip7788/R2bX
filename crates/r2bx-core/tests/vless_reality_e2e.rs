@@ -512,5 +512,5 @@ async fn vless_reality_x25519_mlkem768_vision_udp_and_fallback_e2e() {
     assert!(traffic[0].upload > 50);
     assert!(traffic[0].download > 50);
 
-    engine.close_all();
+    engine.close_all().await;
 }

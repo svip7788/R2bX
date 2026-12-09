@@ -2,16 +2,20 @@ mod controller;
 mod machine;
 mod status_linux;
 
+use std::collections::HashMap;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime};
 
 use anyhow::{bail, Context, Result};
 use base64::Engine as _;
 use clap::{Parser, Subcommand};
+use sha2::{Digest, Sha256};
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 
-use r2bx_common::config::{Conf, MachineConfig};
+use r2bx_common::config::{normalize_supported_node_type, Conf, MachineConfig, NodeConfig};
 use r2bx_core::Engine;
 
 #[global_allocator]
@@ -23,7 +27,11 @@ pub const VERSION: &str = match option_env!("R2BX_VERSION") {
 };
 
 #[derive(Parser)]
-#[command(name = "R2bX", version = VERSION, about = "R2bX Ultra-Low-Overhead Rust Proxy Node Engine")]
+#[command(
+    name = "R2bX",
+    version = VERSION,
+    about = "R2bX Ultra-Low-Overhead Rust Proxy Node Engine"
+)]
 struct Cli {
     #[command(subcommand)]
     command: Commands,
@@ -33,6 +41,14 @@ struct Cli {
 enum Commands {
     /// Start R2bX server
     Server {
+        #[arg(short = 'c', long = "config", default_value = "/etc/R2bX/config.json")]
+        config: PathBuf,
+        /// Watch config file for changes and hot-reload automatically
+        #[arg(short = 'w', long = "watch", default_value_t = true, action = clap::ArgAction::Set)]
+        watch: bool,
+    },
+    /// Validate config.json syntax and node/machine definitions without starting
+    Check {
         #[arg(short = 'c', long = "config", default_value = "/etc/R2bX/config.json")]
         config: PathBuf,
     },
@@ -80,9 +96,8 @@ async fn main() -> Result<()> {
             println!("R2bX {VERSION} (rust)");
             Ok(())
         }
-        Commands::X25519 => {
-            generate_x25519()
-        }
+        Commands::Check { config } => check_config(&config),
+        Commands::X25519 => generate_x25519(),
         Commands::Machine { action } => match action {
             MachineAction::Set {
                 config,
@@ -100,8 +115,49 @@ async fn main() -> Result<()> {
             }
             MachineAction::Remove { config, panel } => machine_remove(&config, &panel),
         },
-        Commands::Server { config } => run_server(&config).await,
+        Commands::Server { config, watch } => run_server(&config, watch).await,
     }
+}
+
+fn check_config(config_path: &Path) -> Result<()> {
+    let conf = Conf::load_from_path(config_path)?;
+    let machines = conf.enabled_machines();
+    if !machines.is_empty() {
+        for m in &machines {
+            if m.api_host.trim().is_empty() || m.token.trim().is_empty() || m.machine_id <= 0 {
+                bail!("invalid machine entry in {}", config_path.display());
+            }
+        }
+        println!(
+            "OK: machine mode ({} panel{}) - {}",
+            machines.len(),
+            if machines.len() > 1 { "s" } else { "" },
+            config_path.display()
+        );
+        return Ok(());
+    }
+    if conf.nodes.is_empty() {
+        bail!("no Nodes or Machine configured in {}", config_path.display());
+    }
+    for (idx, n) in conf.nodes.iter().enumerate() {
+        if n.api.api_host.trim().is_empty() || n.api.node_id <= 0 {
+            bail!("node #{idx}: missing ApiHost or invalid NodeID");
+        }
+        if normalize_supported_node_type(&n.api.node_type).is_none() {
+            bail!(
+                "node #{idx} (id={}): unsupported NodeType {:?} (supported: anytls, hysteria2, vless)",
+                n.api.node_id,
+                n.api.node_type
+            );
+        }
+    }
+    println!(
+        "OK: standalone mode ({} node{}) - {}",
+        conf.nodes.len(),
+        if conf.nodes.len() > 1 { "s" } else { "" },
+        config_path.display()
+    );
+    Ok(())
 }
 
 fn init_logging(level: &str) {
@@ -119,72 +175,288 @@ fn init_logging(level: &str) {
         .try_init();
 }
 
-async fn run_server(config_path: &PathBuf) -> Result<()> {
+struct RunningRuntime {
+    machines: HashMap<String, (String, machine::MachineManager)>,
+    nodes: HashMap<String, (String, controller::NodeController)>,
+}
+
+impl RunningRuntime {
+    fn new() -> Self {
+        Self {
+            machines: HashMap::new(),
+            nodes: HashMap::new(),
+        }
+    }
+
+    /// Apply `conf` via minimal diff: unchanged panels and nodes stay online with zero interruption,
+    /// and if `trigger_sync_unchanged` is true (SIGHUP), unchanged ones immediately pull latest config.
+    async fn apply(
+        &mut self,
+        conf: Conf,
+        engine: &Arc<Engine>,
+        trigger_sync_unchanged: bool,
+    ) -> Result<()> {
+        let machines = conf.enabled_machines();
+        if !machines.is_empty() {
+            if !conf.nodes.is_empty() {
+                warn!("Machine mode enabled, Nodes in config are ignored");
+            }
+            // Stop any standalone nodes if switching into machine mode.
+            for (_, (_, ctrl)) in self.nodes.drain() {
+                ctrl.close().await;
+            }
+
+            let mut desired: HashMap<String, (String, MachineConfig)> = HashMap::new();
+            for mc in machines {
+                let key = mc.panel_key();
+                let sig = serde_json::to_string(&mc).unwrap_or_default();
+                desired.insert(key, (sig, mc));
+            }
+
+            let to_stop: Vec<String> = self
+                .machines
+                .iter()
+                .filter(|(k, (sig, _))| {
+                    desired.get(*k).map(|(s, _)| s != sig).unwrap_or(true)
+                })
+                .map(|(k, _)| k.clone())
+                .collect();
+            for k in to_stop {
+                if let Some((_, mgr)) = self.machines.remove(&k) {
+                    info!(panel = %k, "Stopping removed/changed machine manager");
+                    mgr.close().await;
+                }
+            }
+
+            if trigger_sync_unchanged {
+                for (_, mgr) in self.machines.values() {
+                    mgr.trigger_sync();
+                }
+            }
+
+            for (k, (sig, mc)) in desired {
+                if self.machines.contains_key(&k) {
+                    continue;
+                }
+                match machine::MachineManager::start(mc, engine.clone(), VERSION.to_string()) {
+                    Ok(mgr) => {
+                        self.machines.insert(k, (sig, mgr));
+                    }
+                    Err(e) => error!(panel = %k, "Start machine manager failed: {e:#}"),
+                }
+            }
+            return Ok(());
+        }
+
+        if conf.nodes.is_empty() {
+            bail!("no Nodes or Machine configured");
+        }
+
+        // Stop any machine managers if switching into standalone mode.
+        for (_, (_, mgr)) in self.machines.drain() {
+            mgr.close().await;
+        }
+
+        let mut desired: HashMap<String, (String, NodeConfig)> = HashMap::new();
+        for nc in conf.nodes {
+            let tag = format!("[{}]-{}:{}", nc.api.api_host, nc.api.node_type, nc.api.node_id);
+            let sig = serde_json::to_string(&nc).unwrap_or_default();
+            desired.insert(tag, (sig, nc));
+        }
+
+        let to_stop: Vec<String> = self
+            .nodes
+            .iter()
+            .filter(|(tag, (sig, _))| desired.get(*tag).map(|(s, _)| s != sig).unwrap_or(true))
+            .map(|(tag, _)| tag.clone())
+            .collect();
+        for tag in to_stop {
+            if let Some((_, ctrl)) = self.nodes.remove(&tag) {
+                info!(%tag, "Stopping removed/changed standalone node");
+                ctrl.close().await;
+            }
+        }
+
+        if trigger_sync_unchanged {
+            for (_, ctrl) in self.nodes.values() {
+                ctrl.trigger_sync();
+            }
+        }
+
+        for (tag, (sig, nc)) in desired {
+            if self.nodes.contains_key(&tag) {
+                continue;
+            }
+            match controller::NodeController::start(nc, 0, engine.clone(), None).await {
+                Ok(ctrl) => {
+                    self.nodes.insert(tag, (sig, ctrl));
+                }
+                Err(e) => error!(%tag, "Failed to start standalone node: {e:#}"),
+            }
+        }
+        Ok(())
+    }
+
+    async fn close_all(mut self) {
+        for (_, (_, mgr)) in self.machines.drain() {
+            mgr.close().await;
+        }
+        for (_, (_, ctrl)) in self.nodes.drain() {
+            ctrl.close().await;
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct FileStamp {
+    mtime: Option<SystemTime>,
+    len: u64,
+    hash: [u8; 32],
+}
+
+fn read_file_stamp(path: &Path) -> Option<FileStamp> {
+    let meta = fs::metadata(path).ok()?;
+    let bytes = fs::read(path).ok()?;
+    let hash: [u8; 32] = Sha256::digest(&bytes).into();
+    Some(FileStamp {
+        mtime: meta.modified().ok(),
+        len: meta.len(),
+        hash,
+    })
+}
+
+fn file_meta_changed(path: &Path, prev: &Option<FileStamp>) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    match prev {
+        Some(p) => p.len != meta.len() || p.mtime != meta.modified().ok(),
+        None => true,
+    }
+}
+
+async fn run_server(config_path: &PathBuf, watch: bool) -> Result<()> {
     let conf = Conf::load_from_path(config_path)?;
     init_logging(&conf.log.level);
 
-    info!(version = VERSION, engine = "rust", "Starting R2bX");
+    info!(version = VERSION, engine = "rust", watch, "Starting R2bX");
     let engine = Engine::new();
+    let mut runtime = RunningRuntime::new();
+    runtime.apply(conf, &engine, false).await?;
 
-    let machines = conf.enabled_machines();
-    if !machines.is_empty() {
-        if !conf.nodes.is_empty() {
-            warn!("Machine mode enabled, Nodes in config are ignored");
-        }
-        let mut managers = Vec::with_capacity(machines.len());
-        for mc in machines {
-            let mgr = machine::MachineManager::start(mc, engine.clone(), VERSION.to_string())?;
-            managers.push(mgr);
-        }
-        wait_shutdown().await;
-        for mgr in managers {
-            mgr.close().await;
-        }
-        engine.close_all();
-        return Ok(());
-    }
+    let mut last_stamp = read_file_stamp(config_path);
+    let mut watch_tick = tokio::time::interval(Duration::from_secs(2));
+    watch_tick.tick().await;
 
-    if conf.nodes.is_empty() {
-        bail!("no Nodes or Machine configured in {}", config_path.display());
-    }
-
-    let mut controllers = Vec::with_capacity(conf.nodes.len());
-    for nc in conf.nodes {
-        match controller::NodeController::start(nc, 0, engine.clone(), None).await {
-            Ok(ctrl) => controllers.push(ctrl),
-            Err(e) => error!("Failed to start node: {e:#}"),
-        }
-    }
-
-    wait_shutdown().await;
-    for ctrl in controllers {
-        ctrl.close().await;
-    }
-    engine.close_all();
-    Ok(())
-}
-
-async fn wait_shutdown() {
     #[cfg(unix)]
-    {
+    let (mut sigterm, mut sighup) = {
         use tokio::signal::unix::{signal, SignalKind};
-        let mut sigterm = signal(SignalKind::terminate()).ok();
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => {}
+        (
+            signal(SignalKind::terminate()).ok(),
+            signal(SignalKind::hangup()).ok(),
+        )
+    };
+
+    loop {
+        #[cfg(unix)]
+        let event = tokio::select! {
+            _ = tokio::signal::ctrl_c() => LoopEvent::Shutdown,
             _ = async {
                 if let Some(s) = sigterm.as_mut() {
                     s.recv().await;
                 } else {
                     std::future::pending::<()>().await;
                 }
-            } => {}
+            } => LoopEvent::Shutdown,
+            _ = async {
+                if let Some(s) = sighup.as_mut() {
+                    s.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => LoopEvent::Reload { force_sync: true },
+            _ = watch_tick.tick(), if watch => {
+                if file_meta_changed(config_path, &last_stamp) {
+                    if let Some(new_stamp) = read_file_stamp(config_path) {
+                        if last_stamp.as_ref().map(|s| s.hash != new_stamp.hash).unwrap_or(true) {
+                            last_stamp = Some(new_stamp);
+                            LoopEvent::Reload { force_sync: false }
+                        } else {
+                            last_stamp = Some(new_stamp);
+                            LoopEvent::Continue
+                        }
+                    } else {
+                        LoopEvent::Continue
+                    }
+                } else {
+                    LoopEvent::Continue
+                }
+            }
+        };
+
+        #[cfg(not(unix))]
+        let event = tokio::select! {
+            _ = tokio::signal::ctrl_c() => LoopEvent::Shutdown,
+            _ = watch_tick.tick(), if watch => {
+                if file_meta_changed(config_path, &last_stamp) {
+                    if let Some(new_stamp) = read_file_stamp(config_path) {
+                        if last_stamp.as_ref().map(|s| s.hash != new_stamp.hash).unwrap_or(true) {
+                            last_stamp = Some(new_stamp);
+                            LoopEvent::Reload { force_sync: false }
+                        } else {
+                            last_stamp = Some(new_stamp);
+                            LoopEvent::Continue
+                        }
+                    } else {
+                        LoopEvent::Continue
+                    }
+                } else {
+                    LoopEvent::Continue
+                }
+            }
+        };
+
+        match event {
+            LoopEvent::Continue => {}
+            LoopEvent::Shutdown => {
+                info!("Shutdown signal received, flushing traffic and stopping R2bX");
+                break;
+            }
+            LoopEvent::Reload { force_sync } => {
+                info!(
+                    config = %config_path.display(),
+                    force_sync,
+                    "Reloading R2bX configuration (zero-downtime diff)"
+                );
+                match Conf::load_from_path(config_path) {
+                    Ok(new_conf) => {
+                        if let Err(e) = runtime.apply(new_conf, &engine, force_sync).await {
+                            error!("Reload config rejected (keeping existing nodes alive): {e:#}");
+                        } else {
+                            last_stamp = read_file_stamp(config_path);
+                            info!("R2bX hot-reload completed");
+                        }
+                    }
+                    Err(e) => {
+                        error!(
+                            "Failed to parse {} during reload (keeping existing nodes alive): {e:#}",
+                            config_path.display()
+                        );
+                    }
+                }
+            }
         }
     }
-    #[cfg(not(unix))]
-    {
-        let _ = tokio::signal::ctrl_c().await;
-    }
-    info!("Shutdown signal received, stopping R2bX");
+
+    runtime.close_all().await;
+    engine.close_all().await;
+    Ok(())
+}
+
+enum LoopEvent {
+    Continue,
+    Reload { force_sync: bool },
+    Shutdown,
 }
 
 fn machine_set(path: &PathBuf, panel: &str, machine_id: i64, token: &str) -> Result<()> {
@@ -243,7 +515,10 @@ fn machine_set(path: &PathBuf, panel: &str, machine_id: i64, token: &str) -> Res
         fs::create_dir_all(parent)?;
     }
     let json = serde_json::to_string_pretty(&conf)?;
-    fs::write(path, json).with_context(|| format!("write {}", path.display()))?;
+    // Atomic write (temp file + rename) so a live config watcher never observes a half-written file.
+    let tmp = path.with_extension("json.tmp");
+    fs::write(&tmp, &json).with_context(|| format!("write {}", tmp.display()))?;
+    fs::rename(&tmp, path).with_context(|| format!("rename {} -> {}", tmp.display(), path.display()))?;
     println!("{status}");
     Ok(())
 }
@@ -278,7 +553,9 @@ fn machine_remove(path: &PathBuf, panel: &str) -> Result<()> {
         bail!("panel {} not found in {}", panel, path.display());
     }
     let json = serde_json::to_string_pretty(&conf)?;
-    fs::write(path, json).with_context(|| format!("write {}", path.display()))?;
+    let tmp = path.with_extension("json.tmp");
+    fs::write(&tmp, &json).with_context(|| format!("write {}", tmp.display()))?;
+    fs::rename(&tmp, path).with_context(|| format!("rename {} -> {}", tmp.display(), path.display()))?;
     println!("MACHINE_removed {panel}");
     Ok(())
 }
@@ -287,7 +564,6 @@ fn generate_x25519() -> Result<()> {
     use aws_lc_rs::agreement::{PrivateKey, X25519};
     use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 
-    // Generate 32 random bytes, clamp per RFC 7748, and derive public key via X25519.
     let rng = SystemRandom::new();
     let mut priv_bytes = [0u8; 32];
     rng.fill(&mut priv_bytes)

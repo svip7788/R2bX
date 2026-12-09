@@ -10,7 +10,9 @@
   - **Hysteria2**：基于 `quinn` + 原生自适应 `BBR -> Brutal` 拥塞控制 + 无锁 `Salamander` BLAKE2b 混淆 + Linux UDP GSO/GRO + HTTP/3 233 认证 / 404 伪装 + 分片 UDP 重组。
   - **AnyTLS**：v1/v2 帧协议 + 动态 Padding Scheme + 透明回落 + sing-box UoT v2 UDP。
 - **Xboard-pro 全功能兼容**：
-  - 机器模式（单站/多站 `sync.nodes` / `machine.command`: `status` / `logs` / `bbr` / `restart` / `upgrade`）。
+  - 机器模式（单站/多站 `sync.nodes` / `machine.command`: `status` / `logs` / `bbr` / `reload` / `restart` / `upgrade`）。
+  - 极速原子安装与升级：临时目录下载 + 官方 GitHub SHA256 强校验 + 多镜像并发测速 + 流式落盘零内存峰值 + 新版本冒烟自检 + 保留 `R2bX.bak` 支持 `r2bx rollback` 一键回滚。
+  - 零中断热重载：`SIGHUP`（`r2bx reload` / `systemctl reload R2bX`）与 `-w/--watch` 配置监听，按节点/面板精准 Diff 重载，复用用户表与未上报流量计数器（零认证空窗、零流量丢失、配置错误自动拒绝不炸服）。
   - WebSocket 实时下发（`sync.config` 热更新不掉线、`sync.users` / `sync.user.delta`、`sync.devices` 超限踢出、`speed.limit` / `speed.share`）。
   - 无锁 GCRA 令牌桶限速（单机 + 全局动态限速）、IPv4 前缀设备合并、并发连接限制、BT 嗅探封禁、22 端口防扫描（SSHGuard）、80 端口明文探针本地秒回（支持 `mihomo unified-delay` Keep-Alive）、用户分流/指定出口（`bind:IP` / `socks5` / `http`）。
 
@@ -26,7 +28,13 @@ curl -fsSL https://raw.githubusercontent.com/svip7788/R2bX/main/install/install.
 ## 常用命令
 
 ```bash
-R2bX server -c /etc/R2bX/config.json   # 启动节点服务
+r2bx                                    # 打开交互式管理菜单（显示实时版本/运行时长/内存 RSS/BBR）
+r2bx reload                             # 零中断热重载配置与节点 (SIGHUP)
+r2bx check                              # 校验 /etc/R2bX/config.json 语法与字段
+r2bx update [版本]                      # 原子更新到最新或指定版本
+r2bx rollback                           # 一键回滚到上一版本 (R2bX.bak)
+R2bX server -c /etc/R2bX/config.json    # 启动节点服务（默认开启 -w 配置热监听）
+R2bX check -c /etc/R2bX/config.json     # 校验配置文件
 R2bX version                            # 查看版本
 R2bX x25519                             # 生成 REALITY X25519 密钥对
 R2bX machine set --panel URL --machine-id 1 --token TOKEN

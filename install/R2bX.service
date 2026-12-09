@@ -1,7 +1,8 @@
 [Unit]
-Description=R2bX Service
-After=network.target nss-lookup.target
-Wants=network.target
+Description=R2bX Rust Proxy Node Engine
+After=network-online.target nss-lookup.target
+Wants=network-online.target
+StartLimitIntervalSec=0
 
 [Service]
 User=root
@@ -13,10 +14,13 @@ LimitCORE=infinity
 LimitNPROC=infinity
 LimitNOFILE=999999
 TasksMax=infinity
+OOMScoreAdjust=-500
 WorkingDirectory=/usr/local/R2bX/
 ExecStart=/usr/local/R2bX/R2bX server
+ExecReload=/bin/kill -HUP $MAINPID
+TimeoutStopSec=15
 Restart=always
-RestartSec=10
+RestartSec=2
 
 [Install]
 WantedBy=multi-user.target
