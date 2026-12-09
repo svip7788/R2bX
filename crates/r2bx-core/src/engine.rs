@@ -297,6 +297,11 @@ impl Engine {
         }
     }
 
+    pub fn user_count(&self, tag: &str) -> usize {
+        let guard = self.nodes.lock();
+        guard.get(tag).map(|h| h.users.len()).unwrap_or(0)
+    }
+
     pub fn snapshot_users(&self, tag: &str) -> Vec<UserInfo> {
         let guard = self.nodes.lock();
         let Some(h) = guard.get(tag) else {

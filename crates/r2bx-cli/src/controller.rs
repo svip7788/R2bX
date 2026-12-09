@@ -11,7 +11,7 @@ use r2bx_common::config::NodeConfig;
 use r2bx_common::limiter::NodeLimiter;
 use r2bx_common::types::NodeInfo;
 use r2bx_core::Engine;
-use r2bx_panel::client::{to_fx_map, PanelClient};
+use r2bx_panel::client::{to_fx_map, PanelClient, UserListUpdate};
 use r2bx_panel::ws::{
     spawn_ws_client, WSDevicesData, WSEvent, WSSpeedLimitData, WSSpeedShareData, WSUserDeltaData,
     WSUsersData, WSHandle,
@@ -44,11 +44,14 @@ impl NodeController {
             .ok_or_else(|| anyhow::anyhow!("empty initial node info"))?;
         apply_panel_cert_override(&mut cfg, &info);
 
-        let users = client
+        let initial_users = match client
             .get_user_list()
             .await
             .context("initial get_user_list")?
-            .unwrap_or_default();
+        {
+            Some(UserListUpdate::Full(u)) => u,
+            _ => Vec::new(),
+        };
 
         let limiter = NodeLimiter::new(&cfg.options.limit_config);
         apply_node_policies(&limiter, &info, &cfg);
@@ -65,12 +68,12 @@ impl NodeController {
         engine
             .add_node(tag.clone(), &info, &cfg.options, limiter.clone())
             .await?;
-        engine.replace_users(&tag, &users)?;
+        engine.replace_users(&tag, &initial_users)?;
 
         info!(
             tag = %tag,
             port = info.server_port,
-            users = users.len(),
+            users = initial_users.len(),
             "Node controller started"
         );
 
@@ -224,8 +227,8 @@ async fn run_node_loop(
                     apply_node_update(&tag, &mut cfg, &mut cur_info, new_info, &engine, &limiter).await;
                 }
                 if !ws_online {
-                    if let Ok(Some(users)) = client.get_user_list().await {
-                        let _ = engine.replace_users(&tag, &users);
+                    if let Ok(Some(upd)) = client.get_user_list().await {
+                        apply_user_list_update(&tag, &mut client, &engine, upd);
                     }
                     if let Ok(alive) = client.get_user_alive().await {
                         limiter.update_alive_counts(
@@ -267,14 +270,14 @@ async fn handle_ws_event(
                 if let Ok(Some(new_info)) = client.get_node_info().await {
                     apply_node_update(tag, cfg, cur_info, new_info, engine, limiter).await;
                 }
-                if let Ok(Some(users)) = client.get_user_list().await {
-                    let _ = engine.replace_users(tag, &users);
+                if let Ok(Some(upd)) = client.get_user_list().await {
+                    apply_user_list_update(tag, client, engine, upd);
                 }
             }
         }
         "sync.users" => {
             if let Ok(d) = serde_json::from_value::<WSUsersData>(evt.data) {
-                client.set_cached_users(d.users.clone());
+                client.mark_users_synced();
                 let _ = engine.replace_users(tag, &d.users);
             }
         }
@@ -436,6 +439,37 @@ async fn report_cycle(
     if !online.is_empty() {
         if let Err(e) = client.report_online_users_v1(&online).await {
             warn!(tag, "V1 online users report failed: {e}");
+        }
+    }
+}
+
+fn apply_user_list_update(
+    tag: &str,
+    client: &mut PanelClient,
+    engine: &Arc<Engine>,
+    upd: UserListUpdate,
+) {
+    match upd {
+        UserListUpdate::Full(users) => {
+            let _ = engine.replace_users(tag, &users);
+        }
+        UserListUpdate::Delta { add, remove, total } => {
+            if !remove.is_empty() {
+                let _ = engine.remove_uids(tag, &remove);
+            }
+            if !add.is_empty() {
+                let _ = engine.upsert_users(tag, &add);
+            }
+            let have = engine.user_count(tag);
+            if total > 0 && have != total {
+                warn!(
+                    tag,
+                    have,
+                    panel_total = total,
+                    "User delta count mismatch; forcing full refresh next cycle"
+                );
+                client.reset_user_ver();
+            }
         }
     }
 }

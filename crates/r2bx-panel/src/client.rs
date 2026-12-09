@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::net::IpAddr;
 use std::time::{Duration, Instant};
 
@@ -21,12 +21,6 @@ use crate::ws::HandshakeResponse;
 
 const DEFAULT_FULL_REFRESH: Duration = Duration::from_secs(300);
 const DELTA_FULL_REFRESH: Duration = Duration::from_secs(6 * 3600);
-const HOT_RELOAD_KEYS: &[&str] = &[
-    "dynamic_speed_limit",
-    "ip_watch",
-    "conn_limit",
-    "user_egress",
-];
 
 #[derive(Debug, Default, Clone, Deserialize)]
 pub struct AliveMap {
@@ -78,6 +72,15 @@ impl std::fmt::Display for UnsupportedReportError {
 }
 impl std::error::Error for UnsupportedReportError {}
 
+pub enum UserListUpdate {
+    Full(Vec<UserInfo>),
+    Delta {
+        add: Vec<UserInfo>,
+        remove: Vec<i64>,
+        total: usize,
+    },
+}
+
 /// Per-node HTTP client for Xboard-pro (supports both standalone V1 and machine-mode V2).
 pub struct PanelClient {
     http: HttpClient,
@@ -92,7 +95,6 @@ pub struct PanelClient {
     user_etag: String,
     user_ver: String,
     last_full_fetch: Option<Instant>,
-    cached_users: Vec<UserInfo>,
 }
 
 pub(crate) fn build_http_client(send_ip: &str, timeout_secs: u64) -> Result<HttpClient> {
@@ -126,7 +128,6 @@ impl PanelClient {
             user_etag: String::new(),
             user_ver: String::new(),
             last_full_fetch: None,
-            cached_users: Vec::new(),
         })
     }
 
@@ -214,9 +215,18 @@ impl PanelClient {
         parse_node_info(self.node_id, &self.node_type, raw)
     }
 
+    pub fn reset_user_ver(&mut self) {
+        self.user_ver.clear();
+        self.user_etag.clear();
+    }
+
+    pub fn mark_users_synced(&mut self) {
+        self.last_full_fetch = Some(Instant::now());
+    }
+
     /// Fetch user list (supports msgpack, ETag 304, and Xboard-pro `ver` delta sync).
-    /// Returns `Ok(None)` when unchanged (304).
-    pub async fn get_user_list(&mut self) -> Result<Option<Vec<UserInfo>>> {
+    /// Returns `Ok(None)` when unchanged (304). Never keeps a duplicate copy of users in RAM.
+    pub async fn get_user_list(&mut self) -> Result<Option<UserListUpdate>> {
         let url = self.api_path("/api/v1/server/UniProxy/user");
         let refresh_window = if self.user_ver.is_empty() {
             DEFAULT_FULL_REFRESH
@@ -273,9 +283,7 @@ impl PanelClient {
             self.user_ver.clear();
             self.user_etag = etag;
             self.last_full_fetch = Some(Instant::now());
-            self.cached_users.clear();
-            self.cached_users.shrink_to_fit();
-            return Ok(Some(parsed.users));
+            return Ok(Some(UserListUpdate::Full(parsed.users)));
         }
 
         let parsed: UserListJson =
@@ -285,36 +293,18 @@ impl PanelClient {
             if ver == "0" {
                 bail!("unexpected delta user list without base version");
             }
-            let merged = apply_user_delta(&self.cached_users, &parsed.add, &parsed.remove);
-            if merged.len() != parsed.total {
-                self.user_ver.clear();
-                bail!(
-                    "user list delta mismatch: have {}, panel has {}",
-                    merged.len(),
-                    parsed.total
-                );
-            }
             self.user_ver = parsed.ver;
-            self.cached_users = merged.clone();
-            return Ok(Some(merged));
+            return Ok(Some(UserListUpdate::Delta {
+                add: parsed.add,
+                remove: parsed.remove,
+                total: parsed.total,
+            }));
         }
 
         self.user_ver = parsed.ver;
         self.user_etag = etag;
         self.last_full_fetch = Some(Instant::now());
-        if self.user_ver.is_empty() {
-            // Panel does not use `ver` delta sync; avoid keeping a redundant 50k+ user copy in RAM.
-            self.cached_users.clear();
-            self.cached_users.shrink_to_fit();
-        } else {
-            self.cached_users = parsed.users.clone();
-        }
-        Ok(Some(parsed.users))
-    }
-
-    pub fn set_cached_users(&mut self, users: Vec<UserInfo>) {
-        self.cached_users = users;
-        self.last_full_fetch = Some(Instant::now());
+        Ok(Some(UserListUpdate::Full(parsed.users)))
     }
 
     pub async fn get_user_alive(&self) -> Result<AliveMap> {
@@ -436,27 +426,8 @@ impl PanelClient {
     }
 }
 
-fn apply_user_delta(base: &[UserInfo], add: &[UserInfo], remove: &[i64]) -> Vec<UserInfo> {
-    let mut drop_ids: HashSet<i64> = HashSet::with_capacity(remove.len() + add.len());
-    for &id in remove {
-        drop_ids.insert(id);
-    }
-    for u in add {
-        drop_ids.insert(u.id);
-    }
-    let mut out = Vec::with_capacity(base.len() + add.len());
-    for u in base {
-        if !drop_ids.contains(&u.id) {
-            out.push(u.clone());
-        }
-    }
-    out.extend(add.iter().cloned());
-    out
-}
-
 pub fn parse_node_info(node_id: i64, node_type: &str, body: &[u8]) -> Result<NodeInfo> {
     let v: Value = serde_json::from_slice(body).context("parse node config json")?;
-    let core_hash = compute_core_hash(&v);
 
     let server_port = v
         .get("server_port")
@@ -644,6 +615,14 @@ pub fn parse_node_info(node_id: i64, node_type: &str, body: &[u8]) -> Result<Nod
         .get("user_egress")
         .and_then(|x| serde_json::from_value::<UserEgress>(x.clone()).ok());
 
+    let core_hash = compute_canonical_core_hash(
+        node_type,
+        server_port,
+        security,
+        &protocol,
+        cert_config.as_ref(),
+    );
+
     Ok(NodeInfo {
         id: node_id,
         node_type: node_type.to_string(),
@@ -662,20 +641,17 @@ pub fn parse_node_info(node_id: i64, node_type: &str, body: &[u8]) -> Result<Nod
     })
 }
 
-fn compute_core_hash(v: &Value) -> String {
-    let Some(obj) = v.as_object() else {
-        return String::new();
-    };
-    let mut map = serde_json::Map::new();
-    for (k, val) in obj {
-        if !HOT_RELOAD_KEYS.contains(&k.as_str()) {
-            map.insert(k.clone(), val.clone());
-        }
-    }
-    match serde_json::to_vec(&Value::Object(map)) {
-        Ok(bytes) => hex::encode(Sha256::digest(&bytes)),
-        Err(_) => String::new(),
-    }
+/// Hash ONLY the parsed inbound-defining fields so panel metadata/timestamp differences
+/// between HTTP `/config` and WS `sync.config` never trigger false-positive inbound rebuilds.
+fn compute_canonical_core_hash(
+    node_type: &str,
+    server_port: u16,
+    security: SecurityMode,
+    protocol: &ProtocolConfig,
+    cert_config: Option<&PanelCertConfig>,
+) -> String {
+    let canonical = format!("{node_type}|{server_port}|{security:?}|{protocol:?}|{cert_config:?}");
+    hex::encode(Sha256::digest(canonical.as_bytes()))
 }
 
 fn parse_route_matches(val: Option<&Value>) -> Vec<String> {
