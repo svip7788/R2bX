@@ -1,8 +1,41 @@
-/// Zero-copy first-packet protocol & domain sniffer (TLS SNI, HTTP Host, BitTorrent).
+//! Zero-copy first-packet protocol & domain sniffer (TLS SNI, HTTP Host, BitTorrent).
+//!
+//! BitTorrent detection mirrors V2bX-pro (`core/xray/app/dispatcher/sniffer.go` +
+//! `bittorrent.go`): TCP peer handshake, plaintext HTTP tracker announce/scrape,
+//! UDP tracker connect (BEP 15), Mainline DHT (BEP 5) and uTP ST_SYN (BEP 29).
+//! uTP is a weak single-packet signal: it only counts as BitTorrent once the same
+//! user has produced [`UTP_CONFIRM_HITS`] hits within [`UTP_WINDOW`] (see [`confirm_utp`]).
+
+use std::sync::LazyLock;
+use std::time::{Duration, Instant};
+
+use parking_lot::Mutex;
+use rustc_hash::FxHashMap;
+
+pub const BITTORRENT: &str = "bittorrent";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SniffResult {
     pub protocol: &'static str,
     pub domain: Option<String>,
+    /// Weak BitTorrent signal (uTP SYN): must be confirmed with [`confirm_utp`]
+    /// before banning, because a single 20-byte datagram can collide with game/VoIP traffic.
+    pub weak_bt: bool,
+}
+
+impl SniffResult {
+    #[inline]
+    pub fn is_bittorrent(&self) -> bool {
+        self.protocol == BITTORRENT
+    }
+
+    fn bittorrent(domain: Option<String>, weak_bt: bool) -> Self {
+        Self {
+            protocol: BITTORRENT,
+            domain,
+            weak_bt,
+        }
+    }
 }
 
 /// Sniff TCP payload in place without allocating extra buffers.
@@ -10,34 +43,37 @@ pub fn sniff_tcp(data: &[u8]) -> Option<SniffResult> {
     if data.is_empty() {
         return None;
     }
+    if is_http_tracker_request(data) {
+        return Some(SniffResult::bittorrent(sniff_http_host(data), false));
+    }
     if is_bittorrent_tcp(data) {
-        return Some(SniffResult {
-            protocol: "bittorrent",
-            domain: None,
-        });
+        return Some(SniffResult::bittorrent(None, false));
     }
     if let Some(sni) = sniff_tls_sni(data) {
         return Some(SniffResult {
             protocol: "tls",
             domain: Some(sni),
+            weak_bt: false,
         });
     }
     if let Some(host) = sniff_http_host(data) {
         return Some(SniffResult {
             protocol: "http",
             domain: Some(host),
+            weak_bt: false,
         });
     }
     None
 }
 
-/// Sniff UDP payload for BitTorrent DHT / uTP hints.
+/// Sniff a UDP datagram for BitTorrent: DHT and UDP tracker connect (strong, they stay
+/// plaintext under MSE/PE) and uTP ST_SYN (weak, `weak_bt = true`).
 pub fn sniff_udp(data: &[u8]) -> Option<SniffResult> {
-    if is_bittorrent_dht(data) {
-        return Some(SniffResult {
-            protocol: "bittorrent",
-            domain: None,
-        });
+    if is_dht_message(data) || is_udp_tracker_connect(data) {
+        return Some(SniffResult::bittorrent(None, false));
+    }
+    if is_utp_syn(data) && is_strict_utp_syn(data) {
+        return Some(SniffResult::bittorrent(None, true));
     }
     None
 }
@@ -46,14 +82,158 @@ fn is_bittorrent_tcp(data: &[u8]) -> bool {
     data.len() >= 20 && data[0] == 19 && &data[1..20] == b"BitTorrent protocol"
 }
 
-fn is_bittorrent_dht(data: &[u8]) -> bool {
-    // Standard bencoded KRPC message: `d1:ad2:id20:...` or `d1:q` / `d1:r` / `d1:y1:`
-    data.len() >= 16
-        && data[0] == b'd'
-        && data.windows(5).any(|w| w == b"1:y1:")
-        && (data.windows(4).any(|w| w == b"1:ad")
-            || data.windows(4).any(|w| w == b"1:rd")
-            || data.windows(4).any(|w| w == b"1:q"))
+#[inline]
+fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+/// Mainline DHT (KRPC, BEP 5) query or response. Requires a complete bencoded dict
+/// (`d...e`, >= 32 bytes) carrying both the `a`/`r` body with a 20-byte node id and
+/// the matching `y` type, so arbitrary bencode-looking payloads do not match.
+fn is_dht_message(p: &[u8]) -> bool {
+    if p.len() < 32 || p[0] != b'd' || p[p.len() - 1] != b'e' {
+        return false;
+    }
+    (contains(p, b"1:ad2:id20:") && contains(p, b"1:y1:q"))
+        || (contains(p, b"1:rd2:id20:") && contains(p, b"1:y1:r"))
+}
+
+/// UDP tracker protocol connect request (BEP 15): magic protocol id + action 0.
+fn is_udp_tracker_connect(p: &[u8]) -> bool {
+    const PROTOCOL_ID: u64 = 0x0417_2710_1980;
+    p.len() >= 16
+        && u64::from_be_bytes([p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7]]) == PROTOCOL_ID
+        && p[8..12] == [0, 0, 0, 0]
+}
+
+/// Plaintext HTTP tracker announce/scrape request (BEP 3 / BEP 48): a `GET`
+/// request line carrying `info_hash=` plus `peer_id=` (announce) or `/scrape`.
+fn is_http_tracker_request(b: &[u8]) -> bool {
+    if !b.starts_with(b"GET ") {
+        return false;
+    }
+    let Some(end) = b.iter().position(|&c| c == b'\n') else {
+        return false;
+    };
+    let line = &b[..end];
+    contains(line, b"info_hash=") && (contains(line, b"peer_id=") || contains(line, b"/scrape"))
+}
+
+/// uTP ST_SYN header shape (xray-core `bittorrent.SniffUTP`): type 4 / version 1,
+/// zero timestamp_difference, and a well-formed extension chain that consumes the
+/// whole datagram (a SYN carries no payload).
+fn is_utp_syn(b: &[u8]) -> bool {
+    if b.len() < 20 || b[0] != 0x41 || b[8..12] != [0, 0, 0, 0] {
+        return false;
+    }
+    let mut extension = b[1];
+    let mut offset = 20usize;
+    while extension != 0 {
+        if b.len() < offset + 2 {
+            return false;
+        }
+        let length = b[offset + 1] as usize;
+        match extension {
+            1 if length >= 4 && length.is_multiple_of(4) => {} // selective ack
+            2 if length == 8 => {}                             // extension bits (uTorrent SYN)
+            _ => return false,
+        }
+        if b.len() < offset + 2 + length {
+            return false;
+        }
+        extension = b[offset];
+        offset += 2 + length;
+    }
+    b.len() == offset
+}
+
+/// BEP 29 ST_SYN invariants on top of [`is_utp_syn`]: `wnd_size != 0 && ack_nr == 0`.
+fn is_strict_utp_syn(b: &[u8]) -> bool {
+    b.len() >= 20 && b[12..16] != [0, 0, 0, 0] && b[18..20] == [0, 0]
+}
+
+/// Sliding window in which uTP hits are counted per user.
+pub const UTP_WINDOW: Duration = Duration::from_secs(60);
+/// Hits within [`UTP_WINDOW`] needed before uTP is treated as BitTorrent.
+pub const UTP_CONFIRM_HITS: usize = 3;
+const UTP_SWEEP_INTERVAL: Duration = Duration::from_secs(300);
+const UTP_MAX_TRACKED_USERS: usize = 65_536;
+
+struct UtpHits {
+    hits: Vec<Instant>,
+    last_seen: Instant,
+}
+
+struct UtpInner {
+    users: FxHashMap<i64, UtpHits>,
+    last_sweep: Option<Instant>,
+}
+
+/// Bounded, time-pruned per-user uTP hit counter (V2bX-pro `confirmUTP`).
+pub struct UtpConfirmer {
+    inner: Mutex<UtpInner>,
+}
+
+impl Default for UtpConfirmer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl UtpConfirmer {
+    pub fn new() -> Self {
+        Self {
+            inner: Mutex::new(UtpInner {
+                users: FxHashMap::default(),
+                last_sweep: None,
+            }),
+        }
+    }
+
+    /// Record a uTP hit for `uid` at `now`; true once the user reached
+    /// [`UTP_CONFIRM_HITS`] hits within [`UTP_WINDOW`] (the counter then resets).
+    pub fn confirm_at(&self, uid: i64, now: Instant) -> bool {
+        let mut inner = self.inner.lock();
+        let sweep_due = inner
+            .last_sweep
+            .is_none_or(|t| now.saturating_duration_since(t) >= UTP_SWEEP_INTERVAL);
+        if sweep_due || inner.users.len() >= UTP_MAX_TRACKED_USERS {
+            inner.last_sweep = Some(now);
+            inner
+                .users
+                .retain(|_, s| now.saturating_duration_since(s.last_seen) < UTP_WINDOW);
+        }
+        if inner.users.len() >= UTP_MAX_TRACKED_USERS && !inner.users.contains_key(&uid) {
+            // Every slot belongs to a user active within the window: stay bounded.
+            return false;
+        }
+        let s = inner.users.entry(uid).or_insert_with(|| UtpHits {
+            hits: Vec::with_capacity(UTP_CONFIRM_HITS),
+            last_seen: now,
+        });
+        s.last_seen = now;
+        s.hits
+            .retain(|&t| now.saturating_duration_since(t) < UTP_WINDOW);
+        s.hits.push(now);
+        if s.hits.len() >= UTP_CONFIRM_HITS {
+            s.hits.clear();
+            return true;
+        }
+        false
+    }
+
+    #[cfg(test)]
+    fn tracked(&self) -> usize {
+        self.inner.lock().users.len()
+    }
+}
+
+static UTP_CONFIRMER: LazyLock<UtpConfirmer> = LazyLock::new(UtpConfirmer::new);
+
+/// Record a uTP hit for `uid`; true when uTP is confirmed as BitTorrent for that user
+/// (3 hits within 1 minute), so a single uTP-looking datagram never causes a ban.
+pub fn confirm_utp(uid: i64) -> bool {
+    UTP_CONFIRMER.confirm_at(uid, Instant::now())
 }
 
 /// Extract SNI from a TLS ClientHello record.
@@ -133,7 +313,14 @@ pub fn sniff_tls_sni(data: &[u8]) -> Option<String> {
 
 fn sniff_http_host(data: &[u8]) -> Option<String> {
     const METHODS: &[&[u8]] = &[
-        b"GET ", b"POST ", b"HEAD ", b"PUT ", b"DELETE ", b"OPTIONS ", b"PATCH ", b"CONNECT ",
+        b"GET ",
+        b"POST ",
+        b"HEAD ",
+        b"PUT ",
+        b"DELETE ",
+        b"OPTIONS ",
+        b"PATCH ",
+        b"CONNECT ",
     ];
     if !METHODS.iter().any(|m| data.starts_with(m)) {
         return None;
@@ -171,6 +358,201 @@ mod tests {
         assert_eq!(r.domain.as_deref(), Some("example.com"));
 
         let bt = b"\x13BitTorrent protocol\x00\x00\x00\x00\x00\x00\x00\x00";
-        assert_eq!(sniff_tcp(bt).unwrap().protocol, "bittorrent");
+        let r = sniff_tcp(bt).unwrap();
+        assert!(r.is_bittorrent());
+        assert!(!r.weak_bt);
+    }
+
+    const ID: &str = "abcdefghij0123456789";
+
+    fn strong_bt(r: Option<SniffResult>) -> bool {
+        r.is_some_and(|r| r.is_bittorrent() && !r.weak_bt)
+    }
+
+    #[test]
+    fn http_tracker_announce_and_scrape() {
+        // V2bX-pro sniffer_test.go samples.
+        let r = sniff_tcp(
+            b"GET /announce?info_hash=%12&peer_id=-TR4050-abcdefghijkl HTTP/1.1\r\nHost: t.example.com:6969\r\n\r\n",
+        )
+        .unwrap();
+        assert!(r.is_bittorrent() && !r.weak_bt);
+        assert_eq!(r.domain.as_deref(), Some("t.example.com"));
+
+        let r = sniff_tcp(
+            b"GET http://tracker.example.org:1337/announce?info_hash=%12&peer_id=-TR4050-abcdefghijkl HTTP/1.1\r\nHost: tracker.example.org:1337\r\n\r\n",
+        )
+        .unwrap();
+        assert!(r.is_bittorrent());
+        assert_eq!(r.domain.as_deref(), Some("tracker.example.org"));
+
+        assert!(strong_bt(sniff_tcp(
+            b"GET /scrape?info_hash=%aa%bb HTTP/1.1\r\nHost: t.example.com\r\n\r\n"
+        )));
+    }
+
+    #[test]
+    fn http_tracker_false_positives() {
+        // Plain page stays plain HTTP.
+        let r = sniff_tcp(b"GET /index.html HTTP/1.1\r\nHost: example.com\r\n\r\n").unwrap();
+        assert_eq!(r.protocol, "http");
+        assert_eq!(r.domain.as_deref(), Some("example.com"));
+        // info_hash alone (no peer_id, not /scrape) is not an announce.
+        let r = sniff_tcp(b"GET /search?info_hash=abc HTTP/1.1\r\nHost: example.com\r\n\r\n");
+        assert_eq!(r.unwrap().protocol, "http");
+        // Markers only outside the request line do not count.
+        let r =
+            sniff_tcp(b"GET / HTTP/1.1\r\nHost: example.com\r\nX-Q: info_hash=1&peer_id=2\r\n\r\n");
+        assert_eq!(r.unwrap().protocol, "http");
+        // Only GET requests are tracker requests.
+        let r = sniff_tcp(
+            b"POST /announce?info_hash=%12&peer_id=x HTTP/1.1\r\nHost: example.com\r\n\r\n",
+        );
+        assert_eq!(r.unwrap().protocol, "http");
+        // Incomplete request line: no decision.
+        assert!(sniff_tcp(b"GET /announce?info_hash=%12&peer_id=x").is_none());
+    }
+
+    #[test]
+    fn dht_messages() {
+        let query = format!("d1:ad2:id20:{ID}9:info_hash20:{ID}e1:q9:get_peers1:t2:aa1:y1:qe");
+        assert!(strong_bt(sniff_udp(query.as_bytes())));
+        // Non-canonical key order (the old `1:q` window branch could never match).
+        let reordered = format!("d1:t2:aa1:y1:q1:q9:get_peers1:ad2:id20:{ID}9:info_hash20:{ID}ee");
+        assert!(strong_bt(sniff_udp(reordered.as_bytes())));
+        let response = format!("d1:rd2:id20:{ID}5:token8:aoeusnthe1:t2:aa1:y1:re");
+        assert!(strong_bt(sniff_udp(response.as_bytes())));
+    }
+
+    #[test]
+    fn dht_false_positives() {
+        // Truncated (no closing `e`).
+        let trunc = format!("d1:ad2:id20:{ID}e1:q4:ping1:t2:aa1:y1:q");
+        assert!(sniff_udp(trunc.as_bytes()).is_none());
+        // Too short.
+        assert!(sniff_udp(b"d1:ad2:id20:e1:y1:qe").is_none());
+        // Query body with response type (mismatched pair).
+        let mixed = format!("d1:ad2:id20:{ID}e1:q4:ping1:t2:aa1:y1:re");
+        assert!(sniff_udp(mixed.as_bytes()).is_none());
+        // KRPC error message carries neither body.
+        assert!(sniff_udp(b"d1:eli201e23:A Generic Error Ocurrede1:t2:aa1:y1:ee").is_none());
+        // Arbitrary bencoded dict.
+        assert!(sniff_udp(b"d4:spaml1:a1:bee3:cow3:moo4:spam4:eggse").is_none());
+    }
+
+    #[test]
+    fn udp_tracker_connect() {
+        let pkt = b"\x00\x00\x04\x17\x27\x10\x19\x80\x00\x00\x00\x00\x12\x34\x56\x78";
+        assert!(strong_bt(sniff_udp(pkt)));
+        // Announce (action 1) is not a connect; wrong magic; short packet.
+        assert!(
+            sniff_udp(b"\x00\x00\x04\x17\x27\x10\x19\x80\x00\x00\x00\x01\x12\x34\x56\x78")
+                .is_none()
+        );
+        assert!(
+            sniff_udp(b"\x00\x00\x04\x17\x27\x10\x19\x81\x00\x00\x00\x00\x12\x34\x56\x78")
+                .is_none()
+        );
+        assert!(
+            sniff_udp(b"\x00\x00\x04\x17\x27\x10\x19\x80\x00\x00\x00\x00\x12\x34\x56").is_none()
+        );
+    }
+
+    fn make_utp_syn(wnd: u32, ack: u16) -> Vec<u8> {
+        let mut b = vec![0u8; 20];
+        b[0] = 0x41;
+        b[2..4].copy_from_slice(&0x1234u16.to_be_bytes());
+        b[4..8].copy_from_slice(&0x8c3a_91d2u32.to_be_bytes());
+        b[12..16].copy_from_slice(&wnd.to_be_bytes());
+        b[16..18].copy_from_slice(&1u16.to_be_bytes());
+        b[18..20].copy_from_slice(&ack.to_be_bytes());
+        b
+    }
+
+    #[test]
+    fn utp_syn_is_weak_bittorrent() {
+        let r = sniff_udp(&make_utp_syn(0x0010_0000, 0)).unwrap();
+        assert!(r.is_bittorrent() && r.weak_bt);
+
+        // uTorrent SYN with an 8-byte extension-bits extension.
+        let mut ext = make_utp_syn(0x0010_0000, 0);
+        ext[1] = 2;
+        ext.extend_from_slice(&[0, 8, 0, 0, 0, 0, 0, 0x10, 0, 0]);
+        assert!(sniff_udp(&ext).is_some_and(|r| r.weak_bt));
+    }
+
+    #[test]
+    fn utp_false_positives() {
+        // Non-zero ack_nr or zero wnd_size must not look like a SYN (V2bX-pro strict check).
+        assert!(sniff_udp(&make_utp_syn(0x0010_0000, 1)).is_none());
+        assert!(sniff_udp(&make_utp_syn(0, 0)).is_none());
+        // Non-zero timestamp_difference.
+        let mut b = make_utp_syn(0x0010_0000, 0);
+        b[8] = 1;
+        assert!(sniff_udp(&b).is_none());
+        // ST_DATA (type 0) / ST_STATE (type 2) headers.
+        let mut b = make_utp_syn(0x0010_0000, 0);
+        b[0] = 0x01;
+        assert!(sniff_udp(&b).is_none());
+        b[0] = 0x21;
+        assert!(sniff_udp(&b).is_none());
+        // SYN must not carry payload.
+        let mut b = make_utp_syn(0x0010_0000, 0);
+        b.extend_from_slice(b"payload");
+        assert!(sniff_udp(&b).is_none());
+        // Malformed extension chain (unknown type / bad length / truncated).
+        let mut b = make_utp_syn(0x0010_0000, 0);
+        b[1] = 3;
+        b.extend_from_slice(&[0, 4, 0, 0, 0, 0]);
+        assert!(sniff_udp(&b).is_none());
+        let mut b = make_utp_syn(0x0010_0000, 0);
+        b[1] = 1;
+        b.extend_from_slice(&[0, 3, 0, 0, 0]);
+        assert!(sniff_udp(&b).is_none());
+        let mut b = make_utp_syn(0x0010_0000, 0);
+        b[1] = 2;
+        b.extend_from_slice(&[0, 8, 0, 0]);
+        assert!(sniff_udp(&b).is_none());
+        // Too short.
+        assert!(sniff_udp(&make_utp_syn(0x0010_0000, 0)[..19]).is_none());
+    }
+
+    #[test]
+    fn utp_needs_three_hits_within_a_minute() {
+        let c = UtpConfirmer::new();
+        let now = Instant::now();
+        assert!(!c.confirm_at(7, now));
+        assert!(!c.confirm_at(7, now + Duration::from_secs(10)));
+        // Another user's hits are independent.
+        assert!(!c.confirm_at(8, now + Duration::from_secs(15)));
+        assert!(
+            c.confirm_at(7, now + Duration::from_secs(20)),
+            "third hit confirms"
+        );
+        // Counter resets after a confirmation...
+        assert!(!c.confirm_at(7, now + Duration::from_secs(25)));
+        assert!(!c.confirm_at(7, now + Duration::from_secs(30)));
+        // ...and hits older than the window expire.
+        let later = now + Duration::from_secs(30) + UTP_WINDOW + Duration::from_secs(1);
+        assert!(!c.confirm_at(7, later));
+        assert!(!c.confirm_at(7, later + Duration::from_secs(1)));
+        assert!(c.confirm_at(7, later + Duration::from_secs(2)));
+        // Hits spread wider than the window never confirm.
+        let c = UtpConfirmer::new();
+        for i in 0..10u64 {
+            assert!(!c.confirm_at(9, now + Duration::from_secs(31 * i)));
+        }
+    }
+
+    #[test]
+    fn utp_confirmer_prunes_idle_users() {
+        let c = UtpConfirmer::new();
+        let now = Instant::now();
+        for uid in 0..100 {
+            c.confirm_at(uid, now);
+        }
+        assert_eq!(c.tracked(), 100);
+        c.confirm_at(1000, now + UTP_SWEEP_INTERVAL);
+        assert_eq!(c.tracked(), 1, "idle users swept");
     }
 }

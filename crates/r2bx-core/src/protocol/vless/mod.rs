@@ -24,7 +24,7 @@ use r2bx_common::config::NodeOptions;
 use r2bx_common::limiter::{ConnGuard, LimitCheck, NodeLimiter};
 use r2bx_common::probe::{match_probe_response, PROBE_PORT};
 use r2bx_common::ratelimit::BucketHolder;
-use r2bx_common::sniffer::{sniff_tcp, sniff_udp};
+use r2bx_common::sniffer::sniff_tcp;
 use r2bx_common::sshguard::SSH_PORT;
 use r2bx_common::types::{SecurityMode, VlessConfig};
 use r2bx_common::user_table::{UserSlot, UserTable};
@@ -34,6 +34,7 @@ use crate::copy::{Activity, DEFAULT_CONN_IDLE};
 use crate::outbound::{
     bind_tcp_listener, dial_tcp, DialConfig, OutUdpTransport, SessionUdpRouter,
 };
+use crate::protocol::udp_guard::{check_udp_packet, udp_bittorrent, SeenDests, UdpVerdict};
 use crate::proxy_proto::read_proxy_protocol;
 
 use self::reality::{accept_reality, RealityAccept, RealityConfig, RealityReadHalf, RealityWriteHalf};
@@ -434,10 +435,6 @@ async fn handle_reality_vless(
     }
 
     let target_host = req.dest.host_str();
-    if cfg.limiter.has_ip_watch() {
-        cfg.limiter
-            .check_ip_watch(user.uid, &client_ip_str, &orig_host, &target_host);
-    }
     if cfg.limiter.check_domain_rule(&target_host) {
         return Ok(());
     }
@@ -445,6 +442,11 @@ async fn handle_reality_vless(
         && cfg.limiter.check_ssh(user.uid, &client_ip_str, &target_host)
     {
         return Ok(());
+    }
+    // ip_watch after block rules (V2bX-pro order): rejected attempts never count.
+    if cfg.limiter.has_ip_watch() {
+        cfg.limiter
+            .check_ip_watch(user.uid, &client_ip_str, &orig_host, &target_host);
     }
 
     // 3. Plaintext HTTP latency probe fast-reply (supports HTTP/1.1 keep-alive for mihomo unified-delay)
@@ -734,12 +736,13 @@ async fn handle_reality_udp(
         Host::Domain(_) => None,
     };
     let client_ip_str = client_ip.to_string();
+    if cfg.limiter.check_domain_rule(&target_host) {
+        return Ok(());
+    }
+    // Once per session (single destination), after the block rule.
     if cfg.limiter.has_ip_watch() {
         cfg.limiter
             .check_ip_watch(user.uid, &client_ip_str, &target_host, &target_host);
-    }
-    if cfg.limiter.check_domain_rule(&target_host) {
-        return Ok(());
     }
     let override_outbound = match cfg.limiter.resolve_user_egress(user.uid) {
         Ok(Some(ob)) => Some(ob),
@@ -809,6 +812,7 @@ async fn handle_reality_udp(
 
     // Uplink VLESS UDP framing: `[2B BE len][payload]`
     let mut pending = initial_buf;
+    let mut first_pkt = true;
     loop {
         // Parse with a cursor and compact once per read: draining per packet
         // memmoved the whole remaining buffer for every small datagram (O(n²)).
@@ -820,16 +824,14 @@ async fn handle_reality_udp(
             }
             let payload = &pending[off + 2..off + 2 + plen];
             off += 2 + plen;
-            if !cfg.disable_sniffing {
-                if let Some(s) = sniff_udp(payload) {
-                    if s.protocol == "bittorrent" && !cfg.limiter.allow_bt() {
-                        cfg.limiter
-                            .ban_bittorrent(user.uid, &client_ip_str, &dest.to_string());
-                        done.cancel();
-                        crate::copy::join_or_abort(down_task, crate::copy::RELAY_TASK_GRACE).await;
-                        return Ok(());
-                    }
-                }
+            // The weak uTP signal only counts on the flow's first datagram.
+            let first = std::mem::take(&mut first_pkt);
+            if !cfg.disable_sniffing && udp_bittorrent(&cfg.limiter, user.uid, payload, first) {
+                cfg.limiter
+                    .ban_bittorrent(user.uid, &client_ip_str, &dest.to_string());
+                done.cancel();
+                crate::copy::join_or_abort(down_task, crate::copy::RELAY_TASK_GRACE).await;
+                return Ok(());
             }
             user.add_up(payload.len() as u64);
             if let Some(bh) = &bucket {
@@ -1007,6 +1009,7 @@ async fn handle_reality_xudp(
 
     let client_ip_str = client_ip.to_string();
     let mut session_targets: HashMap<u16, Destination> = HashMap::new();
+    let mut seen = SeenDests::default();
     loop {
         let mut off = 0usize;
         while let Some((frame, consumed)) = match try_parse_xudp_frame(&pending[off..]) {
@@ -1037,14 +1040,6 @@ async fn handle_reality_xudp(
                 continue;
             }
             let target_dest = if let Some(dest) = frame.dest {
-                let dh = dest.host_str();
-                if cfg.limiter.has_ip_watch() {
-                    cfg.limiter
-                        .check_ip_watch(user.uid, &client_ip_str, &dh, &dh);
-                }
-                if cfg.limiter.has_domain_rules() && cfg.limiter.check_domain_rule(&dh) {
-                    continue;
-                }
                 if frame.status == MUX_STATUS_NEW && session_targets.len() < MAX_XUDP_SESSIONS {
                     session_targets.insert(frame.session_id, dest.clone());
                 }
@@ -1054,20 +1049,24 @@ async fn handle_reality_xudp(
             };
 
             if let (Some(target_dest), Some(payload)) = (target_dest, frame.payload) {
-                if !cfg.disable_sniffing {
-                    if let Some(s) = sniff_udp(&payload) {
-                        if s.protocol == "bittorrent" && !cfg.limiter.allow_bt() {
-                            cfg.limiter.ban_bittorrent(
-                                user.uid,
-                                &client_ip_str,
-                                &target_dest.to_string(),
-                            );
-                            done.cancel();
-                            router.shutdown().await;
-                            crate::copy::join_or_abort(down_task, crate::copy::RELAY_TASK_GRACE)
-                                .await;
-                            return Ok(());
-                        }
+                // BT -> block rule -> ip_watch (once per new destination, not per packet).
+                match check_udp_packet(
+                    &cfg.limiter,
+                    !cfg.disable_sniffing,
+                    &mut seen,
+                    user.uid,
+                    &client_ip_str,
+                    &target_dest,
+                    &payload,
+                ) {
+                    UdpVerdict::Forward => {}
+                    UdpVerdict::Drop => continue,
+                    UdpVerdict::Ban => {
+                        done.cancel();
+                        router.shutdown().await;
+                        crate::copy::join_or_abort(down_task, crate::copy::RELAY_TASK_GRACE)
+                            .await;
+                        return Ok(());
                     }
                 }
                 last_sid.store(frame.session_id, Ordering::Relaxed);
@@ -1213,10 +1212,6 @@ where
     }
 
     let target_host = req.dest.host_str();
-    if cfg.limiter.has_ip_watch() {
-        cfg.limiter
-            .check_ip_watch(user.uid, &client_ip_str, &orig_host, &target_host);
-    }
     if cfg.limiter.check_domain_rule(&target_host) {
         return Ok(());
     }
@@ -1224,6 +1219,11 @@ where
         && cfg.limiter.check_ssh(user.uid, &client_ip_str, &target_host)
     {
         return Ok(());
+    }
+    // ip_watch after block rules (V2bX-pro order): rejected attempts never count.
+    if cfg.limiter.has_ip_watch() {
+        cfg.limiter
+            .check_ip_watch(user.uid, &client_ip_str, &orig_host, &target_host);
     }
     if req.dest.port == PROBE_PORT && !initial.is_empty() {
         if let Some(resp) = match_probe_response(&target_host, &initial) {
@@ -1295,12 +1295,13 @@ where
         Host::Domain(_) => None,
     };
     let client_ip_str = client_ip.to_string();
+    if cfg.limiter.check_domain_rule(&target_host) {
+        return Ok(());
+    }
+    // Once per session (single destination), after the block rule.
     if cfg.limiter.has_ip_watch() {
         cfg.limiter
             .check_ip_watch(user.uid, &client_ip_str, &target_host, &target_host);
-    }
-    if cfg.limiter.check_domain_rule(&target_host) {
-        return Ok(());
     }
     let override_outbound = match cfg.limiter.resolve_user_egress(user.uid) {
         Ok(Some(ob)) => Some(ob),
@@ -1370,6 +1371,7 @@ where
     });
 
     let mut pending = Vec::new();
+    let mut first_pkt = true;
     loop {
         // Parse with a cursor and compact once per read: draining per packet
         // memmoved the whole remaining buffer for every small datagram (O(n²)).
@@ -1381,16 +1383,14 @@ where
             }
             let payload = &pending[off + 2..off + 2 + plen];
             off += 2 + plen;
-            if !cfg.disable_sniffing {
-                if let Some(s) = sniff_udp(payload) {
-                    if s.protocol == "bittorrent" && !cfg.limiter.allow_bt() {
-                        cfg.limiter
-                            .ban_bittorrent(user.uid, &client_ip_str, &dest.to_string());
-                        done.cancel();
-                        crate::copy::join_or_abort(down_task, crate::copy::RELAY_TASK_GRACE).await;
-                        return Ok(());
-                    }
-                }
+            // The weak uTP signal only counts on the flow's first datagram.
+            let first = std::mem::take(&mut first_pkt);
+            if !cfg.disable_sniffing && udp_bittorrent(&cfg.limiter, user.uid, payload, first) {
+                cfg.limiter
+                    .ban_bittorrent(user.uid, &client_ip_str, &dest.to_string());
+                done.cancel();
+                crate::copy::join_or_abort(down_task, crate::copy::RELAY_TASK_GRACE).await;
+                return Ok(());
             }
             user.add_up(payload.len() as u64);
             if let Some(bh) = &bucket {
@@ -1526,6 +1526,7 @@ where
     let client_ip_str = client_ip.to_string();
     let mut pending = Vec::new();
     let mut session_targets: HashMap<u16, Destination> = HashMap::new();
+    let mut seen = SeenDests::default();
     loop {
         let mut off = 0usize;
         while let Some((frame, consumed)) = match try_parse_xudp_frame(&pending[off..]) {
@@ -1555,14 +1556,6 @@ where
                 continue;
             }
             let target_dest = if let Some(dest) = frame.dest {
-                let dh = dest.host_str();
-                if cfg.limiter.has_ip_watch() {
-                    cfg.limiter
-                        .check_ip_watch(user.uid, &client_ip_str, &dh, &dh);
-                }
-                if cfg.limiter.has_domain_rules() && cfg.limiter.check_domain_rule(&dh) {
-                    continue;
-                }
                 if frame.status == MUX_STATUS_NEW && session_targets.len() < MAX_XUDP_SESSIONS {
                     session_targets.insert(frame.session_id, dest.clone());
                 }
@@ -1571,20 +1564,24 @@ where
                 session_targets.get(&frame.session_id).cloned()
             };
             if let (Some(target_dest), Some(payload)) = (target_dest, frame.payload) {
-                if !cfg.disable_sniffing {
-                    if let Some(s) = sniff_udp(&payload) {
-                        if s.protocol == "bittorrent" && !cfg.limiter.allow_bt() {
-                            cfg.limiter.ban_bittorrent(
-                                user.uid,
-                                &client_ip_str,
-                                &target_dest.to_string(),
-                            );
-                            done.cancel();
-                            router.shutdown().await;
-                            crate::copy::join_or_abort(down_task, crate::copy::RELAY_TASK_GRACE)
-                                .await;
-                            return Ok(());
-                        }
+                // BT -> block rule -> ip_watch (once per new destination, not per packet).
+                match check_udp_packet(
+                    &cfg.limiter,
+                    !cfg.disable_sniffing,
+                    &mut seen,
+                    user.uid,
+                    &client_ip_str,
+                    &target_dest,
+                    &payload,
+                ) {
+                    UdpVerdict::Forward => {}
+                    UdpVerdict::Drop => continue,
+                    UdpVerdict::Ban => {
+                        done.cancel();
+                        router.shutdown().await;
+                        crate::copy::join_or_abort(down_task, crate::copy::RELAY_TASK_GRACE)
+                            .await;
+                        return Ok(());
                     }
                 }
                 last_sid.store(frame.session_id, Ordering::Relaxed);
