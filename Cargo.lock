@@ -1524,6 +1524,7 @@ dependencies = [
  "rustc-hash",
  "rustls",
  "rustls-pemfile",
+ "serde_json",
  "sha2",
  "shadowsocks",
  "socket2 0.5.10",

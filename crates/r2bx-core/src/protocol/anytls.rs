@@ -606,6 +606,7 @@ async fn run_stream_task(
         session_closed.cancel();
         return;
     }
+    let user = user.track_live(&cfg.tag);
 
     // 2. UoT v2 UDP stream
     if let Host::Domain(ref d) = host {
@@ -673,8 +674,10 @@ async fn run_stream_task(
     };
     let client_ip_str = client_ip.to_string();
 
+    let mut proto = "";
     if !cfg.disable_sniffing && !initial.is_empty() {
         if let Some(sniff) = sniff_tcp(&initial) {
+            proto = sniff.protocol;
             if sniff.protocol == "bittorrent" && !cfg.limiter.allow_bt() {
                 cfg.limiter
                     .ban_bittorrent(user.uid, &client_ip_str, &dest.to_string());
@@ -750,20 +753,19 @@ async fn run_stream_task(
     }
 
     // 8. Per-user egress / relay outbound selection
-    let override_outbound = match cfg.limiter.resolve_user_egress(user.uid) {
-        Ok(Some(ob)) => Some(ob),
-        Ok(None) => cfg.limiter.match_relay_outbound(&target_host, orig_ip, dest.port),
-        Err(()) => {
-            let _ = frame_tx
-                .send(OutFrame {
-                    cmd: CMD_FIN,
-                    sid,
-                    data: Vec::new(),
-                })
-                .await;
-            return;
-        }
+    let Ok((override_outbound, live_out)) =
+        crate::live::route(&cfg.limiter, user.uid, &target_host, orig_ip, dest.port)
+    else {
+        let _ = frame_tx
+            .send(OutFrame {
+                cmd: CMD_FIN,
+                sid,
+                data: Vec::new(),
+            })
+            .await;
+        return;
     };
+    user.live_open("tcp", &dest, proto, live_out);
 
     // 9. Dial outbound TCP (inside per-stream task -> zero HOL blocking!)
     let stream = tokio::select! {
@@ -1184,6 +1186,7 @@ async fn run_uot_v2_stream(
                 }
             }
 
+            crate::live::open_udp(&user, &cfg.limiter, user_egress.is_some(), pkt_dest, payload);
             user.add_up(payload.len() as u64);
             if let Some(bh) = &bucket {
                 bh.wait(payload.len()).await;

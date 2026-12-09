@@ -475,6 +475,7 @@ async fn handle_tcp_stream(
         conn.close(VarInt::from_u32(H3_ERR_NO_ERROR), b"credential revoked");
         return;
     }
+    let user = user.track_live(&cfg.tag);
 
     // 3. Immediately respond TCPResponse OK so the client starts sending application data
     //    (needed for SNI/HTTP/BT sniffing & HTTP latency probes).
@@ -507,8 +508,10 @@ async fn handle_tcp_stream(
     };
     let client_ip_str = client_ip.to_string();
 
+    let mut proto = "";
     if !cfg.disable_sniffing && !initial.is_empty() {
         if let Some(sniff) = sniff_tcp(&initial) {
+            proto = sniff.protocol;
             if sniff.protocol == "bittorrent" && !cfg.limiter.allow_bt() {
                 cfg.limiter
                     .ban_bittorrent(user.uid, &client_ip_str, &dest.to_string());
@@ -582,14 +585,13 @@ async fn handle_tcp_stream(
         }
     }
 
-    let override_outbound = match cfg.limiter.resolve_user_egress(user.uid) {
-        Ok(Some(ob)) => Some(ob),
-        Ok(None) => cfg.limiter.match_relay_outbound(&target_host, orig_ip, dest.port),
-        Err(()) => {
-            let _ = send.finish();
-            return;
-        }
+    let Ok((override_outbound, live_out)) =
+        crate::live::route(&cfg.limiter, user.uid, &target_host, orig_ip, dest.port)
+    else {
+        let _ = send.finish();
+        return;
     };
+    user.live_open("tcp", &dest, proto, live_out);
 
     // 5. Dial outbound TCP
     let tcp = tokio::select! {
@@ -813,7 +815,8 @@ async fn run_udp_datagram_loop(
                 );
 
                 let s_conn = conn.clone();
-                let s_user = user.clone();
+                // One live-view entry per UDP session.
+                let s_user = user.clone().track_live(&cfg.tag);
                 let s_cfg = cfg.clone();
                 let s_map = sessions.clone();
                 let own = cancel.clone();
@@ -1000,6 +1003,7 @@ async fn run_udp_session_worker(
             UdpVerdict::Drop => continue,
             UdpVerdict::Ban => break,
         }
+        crate::live::open_udp(&user, &cfg.limiter, user_egress.is_some(), &dest, &payload);
         user.add_up(payload.len() as u64);
         if let Some(bh) = &bucket {
             bh.wait(payload.len()).await;

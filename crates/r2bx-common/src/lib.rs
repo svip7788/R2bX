@@ -4,6 +4,7 @@ pub mod cancel;
 pub mod config;
 pub mod ipwatch;
 pub mod limiter;
+pub mod livelog;
 pub mod outbound;
 pub mod probe;
 pub mod ratelimit;

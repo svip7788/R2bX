@@ -155,6 +155,22 @@ async fn anytls_v2_proxy_and_fallback_e2e() {
         )
         .unwrap();
 
+    // Admin live view watching uid 42 on this node's "panel" (tag prefix).
+    let live: Arc<std::sync::Mutex<Vec<serde_json::Value>>> = Arc::default();
+    let live_sink = live.clone();
+    r2bx_common::livelog::watch(
+        "e2e-live",
+        "test-",
+        42,
+        Duration::from_secs(60),
+        Arc::new(move |name: &str, data: serde_json::Value| {
+            assert_eq!(name, "machine.live.event");
+            assert_eq!(data["sid"], "e2e-live");
+            let evs = data["events"].as_array().unwrap().clone();
+            live_sink.lock().unwrap().extend(evs);
+        }),
+    );
+
     let connector = insecure_tls_connector();
     let server_name = ServerName::try_from("localhost").unwrap();
 
@@ -235,10 +251,12 @@ async fn anytls_v2_proxy_and_fallback_e2e() {
     assert_eq!(traffic[0].download, b"hello-rust-anytls!".len() as u64);
 
     // 5. Test 2-frame open (SYN + PSH(addr only) -> SYNACK -> PSH(HTTP probe)) + UoT v2 UDP echo
+    let udp_addr_seen;
     {
         // Start local UDP echo server
         let udp_srv = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let udp_addr = udp_srv.local_addr().unwrap();
+        udp_addr_seen = udp_addr;
         tokio::spawn(async move {
             let mut buf = [0u8; 2048];
             while let Ok((n, from)) = udp_srv.recv_from(&mut buf).await {
@@ -351,6 +369,42 @@ async fn anytls_v2_proxy_and_fallback_e2e() {
         let rlen = u16::from_be_bytes([uot_resp[consumed], uot_resp[consumed + 1]]) as usize;
         assert_eq!(&uot_resp[consumed + 2..consumed + 2 + rlen], udp_payload);
     }
+
+    // Live view: one open/close per proxied stream (TCP) and per UoT session (UDP);
+    // the HTTP probe answered locally is not a connection.
+    let closes = |net: &str| {
+        live.lock()
+            .unwrap()
+            .iter()
+            .filter(|e| e["k"] == "close" && e["net"] == net)
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    for _ in 0..50 {
+        if !closes("tcp").is_empty() && !closes("udp").is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    {
+        let evs = live.lock().unwrap().clone();
+        assert_eq!(evs.len(), 4, "{evs:#?}");
+        let tcp = closes("tcp");
+        assert_eq!(tcp.len(), 1, "{evs:#?}");
+        assert_eq!(tcp[0]["host"], echo_addr.ip().to_string());
+        assert_eq!(tcp[0]["port"], echo_addr.port());
+        assert_eq!(tcp[0]["out"], "direct");
+        assert_eq!(tcp[0]["up"], b"hello-rust-anytls!".len());
+        assert_eq!(tcp[0]["down"], b"hello-rust-anytls!".len());
+        let udp = closes("udp");
+        assert_eq!(udp.len(), 1, "{evs:#?}");
+        assert_eq!(udp[0]["host"], udp_addr_seen.ip().to_string());
+        assert_eq!(udp[0]["port"], udp_addr_seen.port());
+        assert_eq!(udp[0]["up"], b"hello-uot-v2!".len());
+        let open_ids: Vec<_> = evs.iter().filter(|e| e["k"] == "open").map(|e| e["id"].clone()).collect();
+        assert!(open_ids.contains(&tcp[0]["id"]) && open_ids.contains(&udp[0]["id"]));
+    }
+    r2bx_common::livelog::stop("e2e-live");
 
     // 6. Test unauthenticated probe -> transparently forwarded to fallback site
     {

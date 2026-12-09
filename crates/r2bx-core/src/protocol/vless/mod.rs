@@ -323,6 +323,7 @@ async fn handle_reality_vless(
         // Kicked (removed / UUID reset) between lookup and registration.
         return Err(io::Error::new(io::ErrorKind::PermissionDenied, "credential revoked"));
     }
+    let user = user.track_live(&cfg.tag);
 
     let is_vision = req.is_vision();
 
@@ -418,8 +419,10 @@ async fn handle_reality_vless(
     };
     let client_ip_str = client_ip.to_string();
 
+    let mut proto = "";
     if !cfg.disable_sniffing && !initial_plain.is_empty() {
         if let Some(sniff) = sniff_tcp(&initial_plain) {
+            proto = sniff.protocol;
             if sniff.protocol == "bittorrent" && !cfg.limiter.allow_bt() {
                 cfg.limiter
                     .ban_bittorrent(user.uid, &client_ip_str, &req.dest.to_string());
@@ -504,11 +507,12 @@ async fn handle_reality_vless(
     }
 
     // 4. Per-user egress / relay outbound resolution
-    let override_outbound = match cfg.limiter.resolve_user_egress(user.uid) {
-        Ok(Some(ob)) => Some(ob),
-        Ok(None) => cfg.limiter.match_relay_outbound(&target_host, orig_ip, req.dest.port),
-        Err(()) => return Ok(()),
+    let Ok((override_outbound, live_out)) =
+        crate::live::route(&cfg.limiter, user.uid, &target_host, orig_ip, req.dest.port)
+    else {
+        return Ok(());
     };
+    user.live_open("tcp", &req.dest, proto, live_out);
 
     // 5. Dial outbound TCP
     let tcp = tokio::select! {
@@ -744,10 +748,10 @@ async fn handle_reality_udp(
         cfg.limiter
             .check_ip_watch(user.uid, &client_ip_str, &target_host, &target_host);
     }
-    let override_outbound = match cfg.limiter.resolve_user_egress(user.uid) {
-        Ok(Some(ob)) => Some(ob),
-        Ok(None) => cfg.limiter.match_relay_outbound(&target_host, orig_ip, dest.port),
-        Err(()) => return Ok(()),
+    let Ok((override_outbound, live_out)) =
+        crate::live::route(&cfg.limiter, user.uid, &target_host, orig_ip, dest.port)
+    else {
+        return Ok(());
     };
     let Ok(transport) = OutUdpTransport::bind_for(override_outbound.as_ref(), &cfg.dial_cfg).await
     else {
@@ -832,6 +836,9 @@ async fn handle_reality_udp(
                 done.cancel();
                 crate::copy::join_or_abort(down_task, crate::copy::RELAY_TASK_GRACE).await;
                 return Ok(());
+            }
+            if user.live_pending() {
+                user.live_open("udp", &dest, crate::live::udp_proto(payload), live_out);
             }
             user.add_up(payload.len() as u64);
             if let Some(bh) = &bucket {
@@ -1078,6 +1085,13 @@ async fn handle_reality_xudp(
                     let norm_t = SocketAddr::new(normalize_ip(ip), target_dest.port);
                     peers.insert(norm_t, frame.session_id);
                 }
+                crate::live::open_udp(
+                    &user,
+                    &cfg.limiter,
+                    user_egress.is_some(),
+                    &target_dest,
+                    &payload,
+                );
                 user.add_up(payload.len() as u64);
                 if let Some(bh) = &bucket {
                     bh.wait(payload.len()).await;
@@ -1165,6 +1179,7 @@ where
         // Kicked (removed / UUID reset) between lookup and registration.
         return Err(io::Error::new(io::ErrorKind::PermissionDenied, "credential revoked"));
     }
+    let user = user.track_live(&cfg.tag);
 
     if req.command == CMD_UDP {
         return handle_generic_udp(stream, req.dest, client_ip, user, bucket, guard, cancel, cfg)
@@ -1195,8 +1210,10 @@ where
     };
     let client_ip_str = client_ip.to_string();
 
+    let mut proto = "";
     if !cfg.disable_sniffing && !initial.is_empty() {
         if let Some(sniff) = sniff_tcp(&initial) {
+            proto = sniff.protocol;
             if sniff.protocol == "bittorrent" && !cfg.limiter.allow_bt() {
                 cfg.limiter
                     .ban_bittorrent(user.uid, &client_ip_str, &req.dest.to_string());
@@ -1252,11 +1269,12 @@ where
         }
     }
 
-    let override_outbound = match cfg.limiter.resolve_user_egress(user.uid) {
-        Ok(Some(ob)) => Some(ob),
-        Ok(None) => cfg.limiter.match_relay_outbound(&target_host, orig_ip, req.dest.port),
-        Err(()) => return Ok(()),
+    let Ok((override_outbound, live_out)) =
+        crate::live::route(&cfg.limiter, user.uid, &target_host, orig_ip, req.dest.port)
+    else {
+        return Ok(());
     };
+    user.live_open("tcp", &req.dest, proto, live_out);
 
     let mut tcp = dial_tcp(&req.dest, &cfg.dial_cfg, override_outbound.as_ref())
         .await
@@ -1303,10 +1321,10 @@ where
         cfg.limiter
             .check_ip_watch(user.uid, &client_ip_str, &target_host, &target_host);
     }
-    let override_outbound = match cfg.limiter.resolve_user_egress(user.uid) {
-        Ok(Some(ob)) => Some(ob),
-        Ok(None) => cfg.limiter.match_relay_outbound(&target_host, orig_ip, dest.port),
-        Err(()) => return Ok(()),
+    let Ok((override_outbound, live_out)) =
+        crate::live::route(&cfg.limiter, user.uid, &target_host, orig_ip, dest.port)
+    else {
+        return Ok(());
     };
     let Ok(transport) = OutUdpTransport::bind_for(override_outbound.as_ref(), &cfg.dial_cfg).await
     else {
@@ -1391,6 +1409,9 @@ where
                 done.cancel();
                 crate::copy::join_or_abort(down_task, crate::copy::RELAY_TASK_GRACE).await;
                 return Ok(());
+            }
+            if user.live_pending() {
+                user.live_open("udp", &dest, crate::live::udp_proto(payload), live_out);
             }
             user.add_up(payload.len() as u64);
             if let Some(bh) = &bucket {
@@ -1593,6 +1614,13 @@ where
                     let norm_t = SocketAddr::new(normalize_ip(ip), target_dest.port);
                     peers.insert(norm_t, frame.session_id);
                 }
+                crate::live::open_udp(
+                    &user,
+                    &cfg.limiter,
+                    user_egress.is_some(),
+                    &target_dest,
+                    &payload,
+                );
                 user.add_up(payload.len() as u64);
                 if let Some(bh) = &bucket {
                     bh.wait(payload.len()).await;

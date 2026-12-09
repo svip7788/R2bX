@@ -234,6 +234,20 @@ async fn hysteria2_auth_tcp_probe_and_fragmented_udp_e2e() {
     // 4b. Valid auth -> 233 + Brutal CC activation
     assert_eq!(send_h3_auth(&conn, user_uuid, 12_500_000).await, "233");
 
+    // Admin live view watching uid 77 on this node's "panel" (tag prefix).
+    let live: Arc<std::sync::Mutex<Vec<serde_json::Value>>> = Arc::default();
+    let live_sink = live.clone();
+    r2bx_common::livelog::watch(
+        "e2e-live",
+        "test-",
+        77,
+        Duration::from_secs(60),
+        Arc::new(move |_: &str, data: serde_json::Value| {
+            let evs = data["events"].as_array().unwrap().clone();
+            live_sink.lock().unwrap().extend(evs);
+        }),
+    );
+
     // 4c. TCP stream echo
     {
         let (mut send, mut recv) = open_hy2_tcp(&conn, &echo_tcp_addr.to_string()).await;
@@ -317,6 +331,30 @@ async fn hysteria2_auth_tcp_probe_and_fragmented_udp_e2e() {
     }
     let closed = tokio::time::timeout(Duration::from_secs(2), conn.closed()).await;
     assert!(closed.is_ok(), "QUIC connection should be closed after user removal");
+
+    // Live view saw the proxied TCP stream and UDP session, opened and closed.
+    let has_close = |net: &str, port: u16| {
+        live.lock()
+            .unwrap()
+            .iter()
+            .any(|e| e["k"] == "close" && e["net"] == net && e["port"] == port && e["host"] == "127.0.0.1")
+    };
+    for _ in 0..50 {
+        if has_close("tcp", echo_tcp_addr.port()) && has_close("udp", echo_udp_addr.port()) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    {
+        let evs = live.lock().unwrap().clone();
+        assert!(has_close("tcp", echo_tcp_addr.port()), "{evs:#?}");
+        assert!(has_close("udp", echo_udp_addr.port()), "{evs:#?}");
+        for close in evs.iter().filter(|e| e["k"] == "close") {
+            assert!(evs.iter().any(|o| o["k"] == "open" && o["id"] == close["id"]), "{evs:#?}");
+            assert!(close["up"].as_u64().unwrap_or(0) > 0, "{close}");
+        }
+    }
+    r2bx_common::livelog::stop("e2e-live");
 
     engine.close_all().await;
 }

@@ -17,10 +17,12 @@ use tracing::{error, info, warn};
 use r2bx_common::config::{normalize_supported_node_type, MachineConfig};
 use r2bx_core::Engine;
 use r2bx_panel::machine::{MachineClient, MachineNode, V2bXStatus};
-use r2bx_panel::ws::{spawn_ws_client, WSEvent, WSHandle};
+use r2bx_common::livelog;
+use r2bx_panel::ws::{spawn_ws_client_with, DirectHandler, WSEvent, WSHandle};
 
 use crate::controller::NodeController;
 use crate::status_linux::StatusCollector;
+use crate::terminal::{Terminals, REASON_SHUTDOWN};
 
 const DEFAULT_PULL_SECS: u64 = 60;
 const WS_PULL_SECS: u64 = 300;
@@ -111,8 +113,20 @@ async fn run_machine_loop(
 ) {
     info!(machine_id = cfg.machine_id, panel = %cfg.api_host, "Machine mode started");
 
+    // Web terminal and live-view events are handled right in the socket's read
+    // loop (they must not wait behind node syncs), and replies go back on the
+    // socket the request came from.
+    let terms = Terminals::new();
+    let direct: DirectHandler = {
+        let terms = terms.clone();
+        let prefix = livelog::tag_prefix(&cfg.api_host);
+        Arc::new(move |ws: &WSHandle, evt: &WSEvent| {
+            terms.handle(ws, evt) || handle_live(ws, &prefix, evt)
+        })
+    };
+
     // 1. Attempt machine-level WS connection
-    let (mut ws_handle, mut ws_rx) = try_connect_ws(&cfg, &client).await;
+    let (mut ws_handle, mut ws_rx) = try_connect_ws(&cfg, &client, &direct).await;
 
     let mut running: HashMap<i64, RunningNode> = HashMap::new();
     let mut pull_secs = DEFAULT_PULL_SECS;
@@ -175,7 +189,7 @@ async fn run_machine_loop(
             }
             _ = pull_tick.tick() => {
                 if ws_handle.is_none() {
-                    let (h, rx) = try_connect_ws(&cfg, &client).await;
+                    let (h, rx) = try_connect_ws(&cfg, &client, &direct).await;
                     ws_handle = h;
                     ws_rx = rx;
                 }
@@ -218,6 +232,7 @@ async fn run_machine_loop(
         }
     }
 
+    terms.close_all(REASON_SHUTDOWN).await;
     if let Some(ws) = ws_handle {
         ws.close();
     }
@@ -235,14 +250,16 @@ async fn run_machine_loop(
 async fn try_connect_ws(
     cfg: &MachineConfig,
     client: &MachineClient,
+    direct: &DirectHandler,
 ) -> (Option<WSHandle>, Option<tokio::sync::mpsc::Receiver<WSEvent>>) {
     match client.handshake().await {
         Ok(hs) if hs.websocket.enabled && !hs.websocket.ws_url.is_empty() => {
-            let (h, rx) = spawn_ws_client(
+            let (h, rx) = spawn_ws_client_with(
                 hs.websocket.ws_url,
                 cfg.token.clone(),
                 cfg.machine_id,
                 0,
+                Some(direct.clone()),
             );
             (Some(h), Some(rx))
         }
@@ -281,16 +298,6 @@ async fn handle_machine_ws_event(
                 handle_command(cfg, version, ws, reload, running, cmd).await;
             }
         }
-        "machine.term.open" => {
-            // R2bX has no web terminal. Say so, so the panel closes the session with
-            // a reason instead of leaving the admin on a blank, hanging terminal.
-            if let (Some(w), Some(sid)) = (ws, evt.data.get("sid").and_then(|v| v.as_str())) {
-                w.send_event(
-                    "machine.term.exit",
-                    &serde_json::json!({ "sid": sid, "reason": "R2bX 暂不支持网页终端" }),
-                );
-            }
-        }
         _ => {
             // Route node-targeted events (supports both `node_id` and `caps=multi` `node_ids`).
             if let Some(ids) = evt.data.get("node_ids").and_then(|v| v.as_array()) {
@@ -312,6 +319,41 @@ async fn handle_machine_ws_event(
             }
         }
     }
+}
+
+/// Admin live view (V2bX-pro `machine/live.go`): `machine.live.watch` starts or
+/// renews a session for one user, `machine.live.stop` ends it. Only connections
+/// on this panel's nodes (tag prefix `[api_host]-`) are reported, on `ws`.
+fn handle_live(ws: &WSHandle, prefix: &str, evt: &WSEvent) -> bool {
+    if !matches!(evt.event.as_str(), "machine.live.watch" | "machine.live.stop") {
+        return false;
+    }
+    #[derive(Deserialize, Default)]
+    #[serde(default)]
+    struct LiveMsg {
+        sid: String,
+        uid: i64,
+        ttl: i64,
+    }
+    let Ok(msg) = serde_json::from_value::<LiveMsg>(evt.data.clone()) else {
+        return true;
+    };
+    if msg.sid.is_empty() {
+        return true;
+    }
+    if evt.event == "machine.live.stop" {
+        livelog::stop(&msg.sid);
+        return true;
+    }
+    let ws = ws.clone();
+    livelog::watch(
+        &msg.sid,
+        prefix,
+        msg.uid,
+        Duration::from_secs(msg.ttl.max(0) as u64),
+        Arc::new(move |name: &str, data: Value| ws.send_event(name, &data)),
+    );
+    true
 }
 
 fn read_installed_version(fallback: &str) -> String {
@@ -1185,4 +1227,58 @@ async fn sync_nodes(
     // on its short backoff instead of waiting a full poll interval (up to 5 min
     // with the WebSocket online).
     all_started
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn evt(name: &str, data: Value) -> WSEvent {
+        WSEvent {
+            event: name.to_string(),
+            data,
+            timestamp: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn live_watch_reports_on_the_asking_socket_until_stopped() {
+        let (ws, mut rx) = WSHandle::detached(64);
+        let prefix = livelog::tag_prefix("https://panel.example/");
+        let mine = "[https://panel.example]-vless:3";
+        let other_panel = "[https://other.example]-vless:3";
+        let uid = 900_001;
+
+        assert!(!handle_live(&ws, &prefix, &evt("machine.command", Value::Null)));
+        assert!(handle_live(
+            &ws,
+            &prefix,
+            &evt("machine.live.watch", serde_json::json!({"sid": "L1", "uid": uid, "ttl": 60})),
+        ));
+        assert!(livelog::track(other_panel, uid).is_none());
+        assert!(livelog::track(mine, uid + 1).is_none());
+        let c = livelog::track(mine, uid).expect("watched");
+        c.open("tcp", "example.com".into(), 443, "tls", "direct");
+        c.add_up(3);
+        drop(c);
+
+        let text = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("no batch within 5 s")
+            .unwrap();
+        let msg: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(msg["event"], "machine.live.event");
+        let data = &msg["data"];
+        assert_eq!(data["sid"], "L1");
+        assert_eq!(data["dropped"], 0);
+        let events = data["events"].as_array().unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0]["k"], "open");
+        assert_eq!(events[0]["node"], 3);
+        assert_eq!(events[1]["k"], "close");
+        assert_eq!(events[1]["up"], 3);
+
+        assert!(handle_live(&ws, &prefix, &evt("machine.live.stop", serde_json::json!({"sid": "L1"}))));
+        assert!(livelog::track(mine, uid).is_none());
+    }
 }

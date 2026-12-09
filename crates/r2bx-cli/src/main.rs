@@ -2,6 +2,7 @@ mod controller;
 mod legacy;
 mod machine;
 mod status_linux;
+mod terminal;
 
 use std::collections::HashMap;
 use std::fs;

@@ -126,17 +126,47 @@ impl WSHandle {
         self.overflow.load(Ordering::Relaxed)
     }
 
+    fn encode<T: Serialize>(event: &str, data: &T) -> Option<String> {
+        let msg = WSEvent {
+            event: event.to_string(),
+            data: serde_json::to_value(data).ok()?,
+            timestamp: None,
+        };
+        serde_json::to_string(&msg).ok()
+    }
+
+    /// Queue an event; dropped when the send queue is full.
     pub fn send_event<T: Serialize>(&self, event: &str, data: &T) {
-        if let Ok(val) = serde_json::to_value(data) {
-            let msg = WSEvent {
-                event: event.to_string(),
-                data: val,
-                timestamp: None,
-            };
-            if let Ok(text) = serde_json::to_string(&msg) {
-                let _ = self.out_tx.try_send(text);
-            }
+        if let Some(text) = Self::encode(event, data) {
+            let _ = self.out_tx.try_send(text);
         }
+    }
+
+    /// Queue an event, waiting (bounded) for room in the send queue instead of
+    /// dropping it: for streams that must stay intact and can be paused at the
+    /// source (terminal output). Dropped while the socket is down, like V2bX.
+    pub async fn send_event_wait<T: Serialize>(&self, event: &str, data: &T) {
+        if !self.is_connected() {
+            return;
+        }
+        if let Some(text) = Self::encode(event, data) {
+            let _ = tokio::time::timeout(WS_WRITE_TIMEOUT, self.out_tx.send(text)).await;
+        }
+    }
+
+    /// A handle not attached to any socket: whatever is sent on it arrives, as
+    /// JSON text, on the returned receiver. For tests of event producers.
+    pub fn detached(capacity: usize) -> (Self, mpsc::Receiver<String>) {
+        let (out_tx, out_rx) = mpsc::channel(capacity);
+        let handle = Self {
+            connected: Arc::new(AtomicBool::new(true)),
+            is_machine: true,
+            out_tx,
+            shutdown: Arc::new(r2bx_common::cancel::Cancel::new()),
+            overflow: Arc::new(AtomicU64::new(0)),
+            secure: true,
+        };
+        (handle, out_rx)
     }
 
     /// Report online devices using exact Xboard-pro `report.devices` schema.
@@ -157,6 +187,11 @@ impl WSHandle {
     }
 }
 
+/// Handles an event straight from the socket's read loop, before it is queued for
+/// the consumer; returns true when it consumed the event. It must not block. The
+/// handle is the socket the event arrived on, for replies.
+pub type DirectHandler = Arc<dyn Fn(&WSHandle, &WSEvent) -> bool + Send + Sync>;
+
 /// Connect to Xboard-pro WebSocket (either machine-level with `caps=multi` or node-level),
 /// automatically reconnecting with jittered exponential backoff on disconnects.
 pub fn spawn_ws_client(
@@ -164,6 +199,18 @@ pub fn spawn_ws_client(
     token: String,
     machine_id: i64,
     node_id: i64,
+) -> (WSHandle, mpsc::Receiver<WSEvent>) {
+    spawn_ws_client_with(ws_url, token, machine_id, node_id, None)
+}
+
+/// [`spawn_ws_client`] with a [`DirectHandler`] for latency-sensitive events
+/// (web terminal keystrokes) that must not wait behind the consumer's queue.
+pub fn spawn_ws_client_with(
+    ws_url: String,
+    token: String,
+    machine_id: i64,
+    node_id: i64,
+    direct: Option<DirectHandler>,
 ) -> (WSHandle, mpsc::Receiver<WSEvent>) {
     let connected = Arc::new(AtomicBool::new(false));
     let (out_tx, mut out_rx) = mpsc::channel::<String>(256);
@@ -187,6 +234,7 @@ pub fn spawn_ws_client(
             overflow.fetch_add(1, Ordering::Relaxed);
         }
     };
+    let direct = direct.map(|d| (d, handle.clone()));
 
     tokio::spawn(async move {
         let mut backoff = Duration::from_secs(2);
@@ -224,6 +272,13 @@ pub fn spawn_ws_client(
                         loop {
                             tokio::select! {
                                 _ = shutdown.cancelled() => {
+                                    // Flush what was queued before the close (e.g. the
+                                    // final `machine.term.exit` of each terminal).
+                                    while let Ok(text) = out_rx.try_recv() {
+                                        if !ws_send(&mut sink, Message::Text(text.into())).await {
+                                            break;
+                                        }
+                                    }
                                     let _ = tokio::time::timeout(WS_WRITE_TIMEOUT, sink.close()).await;
                                     connected.store(false, Ordering::Relaxed);
                                     return;
@@ -256,7 +311,14 @@ pub fn spawn_ws_client(
                                                     "error" => {
                                                         warn!(machine_id, node_id, data = %evt.data, "panel WS error event");
                                                     }
-                                                    _ => push_evt(evt),
+                                                    _ => {
+                                                        let consumed = direct
+                                                            .as_ref()
+                                                            .is_some_and(|(d, h)| d(h, &evt));
+                                                        if !consumed {
+                                                            push_evt(evt);
+                                                        }
+                                                    }
                                                 }
                                             }
                                         }

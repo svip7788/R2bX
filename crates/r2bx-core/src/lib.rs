@@ -3,6 +3,7 @@ pub mod copy;
 pub mod dns;
 pub mod dns_upstream;
 pub mod engine;
+pub(crate) mod live;
 pub mod outbound;
 pub mod protocol;
 pub mod proxy_proto;

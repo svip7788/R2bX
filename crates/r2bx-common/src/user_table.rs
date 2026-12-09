@@ -6,6 +6,8 @@ use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
 use sha2::{Digest, Sha256};
 
+use crate::addr::Destination;
+use crate::livelog::{self, LiveConn};
 use crate::types::{UserInfo, UserTraffic};
 
 /// Which protocol authentication index this node's `UserTable` maintains.
@@ -50,6 +52,9 @@ pub struct UserSlot {
     pub device_limit: usize,
     pub conn_limit: usize,
     pub traffic: Arc<TrafficCounter>,
+    /// Set only on a per-connection copy made by [`UserSlot::track_live`] while an
+    /// admin watches this user; never on the slots stored in the table.
+    pub live: Option<Arc<LiveConn>>,
 }
 
 impl UserSlot {
@@ -65,17 +70,61 @@ impl UserSlot {
             device_limit: info.device_limit,
             conn_limit: info.conn_limit,
             traffic,
+            live: None,
         }
     }
 
     #[inline]
     pub fn add_up(&self, n: u64) {
         self.traffic.up.fetch_add(n, Ordering::Relaxed);
+        if let Some(l) = &self.live {
+            l.add_up(n);
+        }
     }
 
     #[inline]
     pub fn add_down(&self, n: u64) {
         self.traffic.down.fetch_add(n, Ordering::Relaxed);
+        if let Some(l) = &self.live {
+            l.add_down(n);
+        }
+    }
+
+    /// Per-connection view of this user for the admin live view: when the user is
+    /// being watched on `tag`'s panel, a copy (same traffic counter) carrying a
+    /// [`LiveConn`]; otherwise `self` unchanged, for the cost of one atomic load.
+    /// Call once per proxied stream / UDP session, after authentication.
+    #[inline]
+    pub fn track_live(self: Arc<Self>, tag: &str) -> Arc<Self> {
+        match livelog::track(tag, self.uid) {
+            None => self,
+            Some(conn) => Arc::new(Self {
+                uid: self.uid,
+                uuid: self.uuid.clone(),
+                speed_limit: self.speed_limit,
+                device_limit: self.device_limit,
+                conn_limit: self.conn_limit,
+                traffic: self.traffic.clone(),
+                live: Some(conn),
+            }),
+        }
+    }
+
+    /// Whether this connection is watched and its `open` event not yet emitted.
+    #[inline]
+    pub fn live_pending(&self) -> bool {
+        self.live.as_ref().is_some_and(|l| !l.is_open())
+    }
+
+    /// Emit the live-view `open` event for this connection (no-op when unwatched
+    /// or already open). The `close` event follows when the connection ends.
+    #[inline]
+    pub fn live_open(&self, net: &'static str, dest: &Destination, proto: &'static str, out: &'static str) {
+        if let Some(l) = &self.live
+            && !l.is_open()
+        {
+            l.open(net, dest.host_str(), dest.port, proto, out);
+        }
     }
 
     #[inline]
