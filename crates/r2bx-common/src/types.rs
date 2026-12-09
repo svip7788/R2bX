@@ -93,7 +93,7 @@ pub struct DynamicSpeedLimit {
     pub global: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IPWatch {
     #[serde(default, deserialize_with = "de_null_default")]
     pub enable: bool,

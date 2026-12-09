@@ -92,6 +92,9 @@ pub struct WSDevicesData {
     pub users: HashMap<String, Vec<String>>,
     #[serde(default, deserialize_with = "de_null_default")]
     pub excess: HashMap<i64, Vec<String>>,
+    /// Device merge prefix; 0 when an older panel does not send it.
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub device_ipv4_prefix: u8,
 }
 
 #[derive(Clone)]

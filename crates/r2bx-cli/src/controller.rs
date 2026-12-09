@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -180,8 +180,13 @@ async fn run_node_loop(
     let mut pull_interval = normalize_interval(cur_info.pull_interval, 60);
     let mut push_tick = tokio::time::interval(push_interval);
     let mut pull_tick = tokio::time::interval(pull_interval);
+    // BT / SSH reports drive the panel's auto-ban; V2bX-pro flushes them every few
+    // seconds instead of waiting for the next traffic report.
+    let mut violation_tick = tokio::time::interval(VIOLATION_FLUSH);
+    violation_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     push_tick.tick().await;
     pull_tick.tick().await;
+    violation_tick.tick().await;
 
     // Applies a panel-changed interval; called after every path that can replace
     // `cur_info` (WS push and HTTP poll), not only the WS one.
@@ -226,6 +231,12 @@ async fn run_node_loop(
                 retime(&mut push_interval, &mut push_tick, normalize_interval(cur_info.push_interval, 60));
                 retime(&mut pull_interval, &mut pull_tick, normalize_interval(cur_info.pull_interval, 60));
             }
+            _ = violation_tick.tick() => {
+                if limiter.has_violations() {
+                    let deadline = tokio::time::Instant::now() + VIOLATION_FLUSH;
+                    flush_violations(&tag, &client, &limiter, deadline).await;
+                }
+            }
             _ = push_tick.tick() => {
                 // Bounded so a hung panel cannot hold a stop/restart past the service
                 // manager's stop timeout.
@@ -268,6 +279,11 @@ async fn run_node_loop(
                 // with it up the list is still polled, just rarely. Without this a
                 // lost `remove` let that user through until the next reconnect.
                 let due = user_sync.last_poll.is_none_or(|t| t.elapsed() >= WS_FALLBACK_POLL);
+                // alivelist is also the only source of `device_ipv4_prefix` (WS
+                // `sync.devices` does not carry it) and of the per-user counts used
+                // once the WS device list goes stale, so poll it on the same slow
+                // cadence while the WebSocket is up.
+                let alive_due = !ws_online || force || due;
                 if !ws_online || force || due {
                     let Some(users_res) = or_shutdown(&shutdown, client.get_user_list()).await else { break };
                     match users_res {
@@ -286,7 +302,7 @@ async fn run_node_loop(
                         }
                     }
                 }
-                if !ws_online || force {
+                if alive_due {
                     let Some(alive_res) = or_shutdown(&shutdown, client.get_user_alive()).await else { break };
                     if let Ok(alive) = alive_res {
                         limiter.update_alive_counts(
@@ -294,6 +310,7 @@ async fn run_node_loop(
                             alive.device_ipv4_prefix,
                             to_fx_map(alive.excess),
                         );
+                        log_excess_kicks(&tag, limiter.enforce_excess());
                     }
                 }
             }
@@ -331,11 +348,51 @@ async fn run_node_loop(
 }
 
 const WS_BATCH_MAX: usize = 512;
+/// How often queued violation reports are flushed to the panel.
+const VIOLATION_FLUSH: Duration = Duration::from_secs(5);
+/// The panel handles at most this many violation items per request.
+const VIOLATION_BATCH: usize = 200;
+
+fn log_excess_kicks(tag: &str, kicked: Vec<(i64, usize)>) {
+    for (uid, closed) in kicked {
+        info!(tag, uid, closed, "Kicked excess device connections");
+    }
+}
+
+/// Send queued violation reports in panel-sized batches; whatever could not be
+/// delivered goes back on the queue for the next flush.
+async fn flush_violations(
+    tag: &str,
+    client: &PanelClient,
+    limiter: &NodeLimiter,
+    deadline: tokio::time::Instant,
+) {
+    let mut pending = limiter.drain_violations();
+    while !pending.is_empty() {
+        let rest = pending.split_off(pending.len().min(VIOLATION_BATCH));
+        let res = if tokio::time::Instant::now() >= deadline {
+            Err(anyhow::anyhow!("report deadline passed"))
+        } else {
+            tokio::time::timeout_at(deadline, client.report_violations(&pending))
+                .await
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("panel report timed out")))
+        };
+        if let Err(e) = res {
+            warn!(tag, "Report violations failed, keeping them for the next cycle: {e}");
+            pending.extend(rest);
+            limiter.requeue_violations(pending);
+            return;
+        }
+        pending = rest;
+    }
+}
 /// How often the user list is polled while the WebSocket is up.
 const WS_FALLBACK_POLL: Duration = Duration::from_secs(300);
 /// Slack when comparing a WebSocket push with a polled snapshot's time (request
 /// round trip, push delay): within it the push is treated as the newer one.
 const WS_GRACE: Duration = Duration::from_secs(5);
+/// Report-tick jitter allowance for the local dynamic speed limit window.
+const DYN_SLACK: Duration = Duration::from_secs(5);
 /// Upper bound for one regular report cycle (all of its panel calls together).
 const REPORT_DEADLINE: Duration = Duration::from_secs(15);
 
@@ -398,6 +455,11 @@ async fn handle_ws_event(
                 if let Ok(bytes) = serde_json::to_vec(raw_cfg) {
                     if let Ok(new_info) = client.parse_ws_config(&bytes) {
                         apply_node_update(tag, cfg, cur_info, new_info, engine, limiter, resync).await;
+                        // The HTTP ETag / body hash still describe the last *polled*
+                        // config. If a later push that restores it is lost, the next
+                        // poll would answer "unchanged" and this pushed config would
+                        // stick; make the next poll apply whatever the panel has.
+                        client.reset_node_cache();
                     }
                 }
             } else {
@@ -441,15 +503,8 @@ async fn handle_ws_event(
                         users_map.insert(uid, v);
                     }
                 }
-                let excess_fx = to_fx_map(d.excess.clone());
-                limiter.update_ws_devices(users_map, excess_fx);
-                for (uid, keys) in d.excess {
-                    let set: HashSet<String> = keys.into_iter().collect();
-                    let closed = limiter.close_user_excess_conns(uid, &set);
-                    if closed > 0 {
-                        info!(tag, uid, closed, "Kicked excess device connections");
-                    }
-                }
+                limiter.update_ws_devices(users_map, d.device_ipv4_prefix, to_fx_map(d.excess));
+                log_excess_kicks(tag, limiter.enforce_excess());
             }
         }
         "speed.limit" => {
@@ -479,6 +534,15 @@ async fn apply_node_update(
     limiter: &Arc<NodeLimiter>,
     resync: &AtomicBool,
 ) {
+    let mut new_info = new_info;
+    // WS `sync.config` carries no `base_config`: keep the intervals from the last
+    // config that had them instead of resetting to the 60s default.
+    if new_info.push_interval.is_zero() {
+        new_info.push_interval = cur_info.push_interval;
+    }
+    if new_info.pull_interval.is_zero() {
+        new_info.pull_interval = cur_info.pull_interval;
+    }
     let need_rebuild = cur_info.core_hash != new_info.core_hash;
     apply_panel_cert_override(cfg, &new_info);
     apply_node_policies(limiter, &new_info, cfg);
@@ -603,8 +667,9 @@ async fn report_cycle(
     // back after a failed report comes round again in the next `take`; counting
     // it again every cycle of a panel outage throttled users for traffic they
     // never sent.
+    let ws_connected = ws.is_some_and(|w| w.is_connected());
     if state.restored.is_empty() {
-        limiter.record_local_traffic(&traffic);
+        limiter.record_local_traffic(&traffic, ws_connected, DYN_SLACK);
     } else {
         let fresh: Vec<UserTraffic> = traffic
             .iter()
@@ -617,7 +682,7 @@ async fn report_cycle(
                 }
             })
             .collect();
-        limiter.record_local_traffic(&fresh);
+        limiter.record_local_traffic(&fresh, ws_connected, DYN_SLACK);
     }
     let restored = &mut state.restored;
     // A failed traffic report is only sent again when it provably never reached
@@ -651,15 +716,8 @@ async fn report_cycle(
     };
     let online: HashMap<i64, Vec<String>> = limiter.take_online_users();
     let online_conns: HashMap<i64, usize> = limiter.snapshot_online_conns();
-    let violations = limiter.drain_violations();
-
-    if !violations.is_empty() {
-        if let Err(e) = bounded(deadline, client.report_violations(&violations)).await {
-            warn!(tag, "Report violations failed, keeping them for the next cycle: {e}");
-            for v in violations {
-                limiter.push_violation(v);
-            }
-        }
+    if limiter.has_violations() {
+        flush_violations(tag, client, limiter, deadline).await;
     }
 
     // The panel replaces this node's whole device list with each WS report, so

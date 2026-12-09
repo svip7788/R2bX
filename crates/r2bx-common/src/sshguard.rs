@@ -123,7 +123,7 @@ impl SshGuard {
                         return SshCheckResult {
                             reject: true,
                             report: true,
-                            reason: "SSH 多目标扫描（严重）",
+                            reason: "10 分钟内扫描过多不同 SSH 目标",
                         };
                     }
                 }
@@ -150,6 +150,10 @@ impl SshGuard {
             at: now,
             host: host.clone(),
         });
+        if st.hits.len() > MAX_ENTRIES {
+            let excess = st.hits.len() - MAX_ENTRIES;
+            st.hits.drain(..excess);
+        }
 
         let mut per_host_burst = 0usize;
         let mut per_host_total = 0usize;
@@ -171,29 +175,54 @@ impl SshGuard {
             }
         }
 
-        let multi_scan = window_hosts.len() > HOSTS_LIMIT
-            || (burst_total > SCAN_BURST_LIMIT && burst_hosts.len() >= SCAN_BURST_MIN_HOSTS);
+        let hosts = window_hosts.len();
+        let scan_reason = if hosts > HOSTS_LIMIT {
+            Some(("10 分钟内连接过多不同 SSH 目标", "24 小时内再次触发：10 分钟内连接过多不同 SSH 目标"))
+        } else if burst_total > SCAN_BURST_LIMIT && burst_hosts.len() >= SCAN_BURST_MIN_HOSTS {
+            Some(("1 分钟内多目标新建 SSH 连接过多", "24 小时内再次触发：1 分钟内多目标新建 SSH 连接过多"))
+        } else {
+            None
+        };
+        drop(burst_hosts);
+        drop(window_hosts);
 
-        if multi_scan {
+        if let Some((first_reason, repeat_reason)) = scan_reason {
             let is_repeat = st
                 .last_ban
-                .map(|lb| now.duration_since(lb) < REPEAT_WINDOW)
-                .unwrap_or(false);
+                .is_some_and(|lb| now.duration_since(lb) < REPEAT_WINDOW);
             let dur = if is_repeat { REPEAT_BAN } else { FIRST_BAN };
-            let report = window_hosts.len() > SEVERE_HOSTS
-                || (is_repeat && window_hosts.len() >= REPORT_MIN_HOSTS);
+            // As V2bX-pro: a first ban is only reported once the user goes on to
+            // more than SEVERE_HOSTS distinct targets in total, counting the
+            // targets that caused the ban (seeded below) — not SEVERE_HOSTS more.
+            let report = is_repeat && hosts >= REPORT_MIN_HOSTS;
             st.ban_until = Some(now + dur);
             st.last_ban = Some(now);
             st.reported = report;
             st.ban_hosts.clear();
+            if !report {
+                for h in &st.hits {
+                    st.ban_hosts.insert(h.host.clone(), h.at);
+                }
+                st.ban_hosts.insert(host, now);
+            }
+            st.hits.clear();
+            st.host_cooldowns.clear();
             return SshCheckResult {
                 reject: true,
                 report,
-                reason: "SSH 多目标扫描/爆破",
+                reason: if is_repeat { repeat_reason } else { first_reason },
             };
         }
 
         if per_host_burst > PER_HOST_BURST_LIMIT || per_host_total > PER_HOST_LIMIT {
+            // Keep one record of this target (it still counts toward the distinct
+            // host total) but drop its history, or the cooldown fires again the
+            // moment it ends.
+            st.hits.retain(|h| h.host != host);
+            st.hits.push(Hit {
+                at: now,
+                host: host.clone(),
+            });
             st.host_cooldowns.insert(host, now + HOST_COOLDOWN);
             return SshCheckResult {
                 reject: true,
@@ -266,5 +295,35 @@ mod tests {
         }
         let res = g.check(2, "1.2.3.16");
         assert!(res.reject);
+        assert!(!res.report, "a first ban is not reported by itself");
+    }
+
+    #[test]
+    fn first_ban_reports_once_total_distinct_hosts_exceed_severe() {
+        let g = SshGuard::new();
+        // 16 distinct hosts trigger the ban; they seed the severe counter.
+        for i in 1..=16 {
+            g.check(1, &format!("1.2.3.{i}"));
+        }
+        let mut reported = 0;
+        for i in 17..=31 {
+            if g.check(1, &format!("1.2.3.{i}")).report {
+                reported += 1;
+            }
+        }
+        // Host 31 is the 31st distinct target (> 30): reported exactly once.
+        assert_eq!(reported, 1);
+        assert!(!g.check(1, "1.2.3.99").report);
+    }
+
+    #[test]
+    fn cooldown_drops_same_host_history() {
+        let g = SshGuard::new();
+        for _ in 0..=PER_HOST_BURST_LIMIT {
+            g.check(1, "8.8.8.8");
+        }
+        let st = g.users.lock();
+        let hits = &st.get(&1).unwrap().hits;
+        assert_eq!(hits.iter().filter(|h| h.host == "8.8.8.8").count(), 1);
     }
 }

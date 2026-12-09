@@ -695,9 +695,18 @@ pub fn parse_node_info(node_id: i64, node_type: &str, body: &[u8]) -> Result<Nod
         .get("conn_limit")
         .and_then(|x| x.as_u64())
         .map(|n| n as usize);
-    let user_egress = v
-        .get("user_egress")
-        .and_then(|x| serde_json::from_value::<UserEgress>(x.clone()).ok());
+    // Present but unreadable must not mean "no dedicated IPs": that would send
+    // every seat out of the node's own address. Refuse all seats instead.
+    let user_egress = v.get("user_egress").filter(|x| !x.is_null()).map(|x| {
+        serde_json::from_value::<UserEgress>(x.clone()).unwrap_or_else(|e| {
+            tracing::warn!("user_egress is malformed, refusing all dedicated-IP seats: {e}");
+            UserEgress {
+                outbounds: Vec::new(),
+                users: Default::default(),
+                strict: true,
+            }
+        })
+    });
 
     let core_hash = compute_canonical_core_hash(
         node_type,

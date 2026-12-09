@@ -23,6 +23,11 @@ use crate::types::{
 
 const ALIVE_IPS_MAX_AGE: Duration = Duration::from_secs(600);
 const DEFAULT_BT_BAN_SECS: u64 = 120;
+/// Same user + same kind is reported at most once per window (V2bX-pro
+/// `violation.Report`); the panel merges a user's reports of one kind over the
+/// same 10 minutes anyway, and a retrying client must not flood the queue.
+const VIOLATION_DEDUPE_SECS: i64 = 600;
+const VIOLATION_QUEUE_MAX: usize = 1024;
 
 /// Handle held by an active connection; dropping it unregisters the connection.
 pub struct ConnGuard {
@@ -241,6 +246,10 @@ struct AliveState {
     alive_ips_at: Option<Instant>,
     ipv4_prefix: u8,
     excess: FxHashMap<i64, HashSet<String>>,
+    /// When `excess` was received. The panel only re-judges a node after that
+    /// node reports devices, so an idle node would otherwise keep a stale verdict
+    /// (and keep refusing the device) forever.
+    excess_at: Option<Instant>,
 }
 
 impl Default for AliveState {
@@ -251,6 +260,30 @@ impl Default for AliveState {
             alive_ips_at: None,
             ipv4_prefix: 0,
             excess: FxHashMap::default(),
+            excess_at: None,
+        }
+    }
+}
+
+impl AliveState {
+    fn fresh_excess(&self) -> Option<&FxHashMap<i64, HashSet<String>>> {
+        self.excess_at
+            .filter(|t| t.elapsed() < ALIVE_IPS_MAX_AGE)
+            .map(|_| &self.excess)
+    }
+}
+
+/// Traffic accumulated for the node-local dynamic speed limit since `since`.
+struct DynTraffic {
+    since: Instant,
+    bytes: FxHashMap<i64, u64>,
+}
+
+impl Default for DynTraffic {
+    fn default() -> Self {
+        Self {
+            since: Instant::now(),
+            bytes: FxHashMap::default(),
         }
     }
 }
@@ -274,9 +307,12 @@ pub struct NodeLimiter {
     rules: ArcSwap<RulesSnapshot>,
     egress: ArcSwap<Option<EgressTable>>,
     ip_watch: ArcSwap<Option<IpWatchMonitor>>,
+    ip_watch_cfg: Mutex<Option<IPWatch>>,
     dynamic_cfg: RwLock<Option<DynamicSpeedLimit>>,
-    local_dyn_traffic: Mutex<FxHashMap<i64, (i64, u64)>>, // uid -> (window_start_unix, bytes)
+    local_dyn_traffic: Mutex<DynTraffic>,
     violations: Mutex<Vec<ViolationItem>>,
+    /// (uid, kind) -> unix time of the last queued report, for dedupe.
+    violation_seen: Mutex<FxHashMap<(i64, String), i64>>,
     ssh_guard: SshGuard,
     /// Set once the node is being removed: no new connection may register.
     stopped: AtomicBool,
@@ -313,9 +349,11 @@ impl NodeLimiter {
             rules: ArcSwap::from_pointee(RulesSnapshot::default()),
             egress: ArcSwap::from_pointee(None),
             ip_watch: ArcSwap::from_pointee(None),
+            ip_watch_cfg: Mutex::new(None),
             dynamic_cfg: RwLock::new(None),
-            local_dyn_traffic: Mutex::new(FxHashMap::default()),
+            local_dyn_traffic: Mutex::new(DynTraffic::default()),
             violations: Mutex::new(Vec::new()),
+            violation_seen: Mutex::new(FxHashMap::default()),
             ssh_guard: SshGuard::new(),
             stopped: AtomicBool::new(false),
         })
@@ -358,6 +396,15 @@ impl NodeLimiter {
     }
 
     pub fn update_ip_watch(&self, cfg: Option<&IPWatch>) {
+        // Every config apply (each WS `sync.config`, every reconnect) used to throw
+        // away the per-user hit counters, so users hitting a target just under the
+        // threshold per reconnect were never reported. Keep them unless the
+        // targets or threshold actually changed.
+        let mut cur = self.ip_watch_cfg.lock();
+        if cur.as_ref() == cfg {
+            return;
+        }
+        *cur = cfg.cloned();
         let monitor = cfg.and_then(IpWatchMonitor::from_config);
         self.ip_watch.store(Arc::new(monitor));
     }
@@ -408,22 +455,36 @@ impl NodeLimiter {
             .iter()
             .map(|p| p.to_ascii_lowercase())
             .collect();
+        for p in &rules.regexp {
+            if RegexBuilder::new(p).case_insensitive(true).build().is_err() {
+                tracing::warn!(rule = %p, "Skip invalid block rule (not a valid regex)");
+            }
+        }
         let mut relay_rules = Vec::new();
         for r in &rules.relay {
-            if let Ok(outbound) = parse_outbound(&r.outbound) {
-                let matchers = r
-                    .matches
-                    .iter()
-                    .filter_map(|m| DomainMatcher::compile(m))
-                    .collect::<Vec<_>>();
-                if !matchers.is_empty() {
-                    relay_rules.push(CompiledRelayRule {
-                        id: r.id,
-                        matchers,
-                        outbound,
-                    });
+            let outbound = match parse_outbound(&r.outbound) {
+                Ok(o) => o,
+                Err(e) => {
+                    tracing::warn!(route = r.id, "Skip relay rule with unusable outbound: {e:#}");
+                    continue;
+                }
+            };
+            let mut matchers = Vec::with_capacity(r.matches.len());
+            for m in &r.matches {
+                match DomainMatcher::compile(m) {
+                    Some(c) => matchers.push(c),
+                    None => tracing::warn!(route = r.id, line = %m, "Skip invalid relay match line"),
                 }
             }
+            if matchers.is_empty() {
+                tracing::warn!(route = r.id, "Skip relay rule without a usable match line");
+                continue;
+            }
+            relay_rules.push(CompiledRelayRule {
+                id: r.id,
+                matchers,
+                outbound,
+            });
         }
         self.rules.store(Arc::new(RulesSnapshot {
             domain_rules,
@@ -433,27 +494,41 @@ impl NodeLimiter {
     }
 
     pub fn update_egress(&self, egress: Option<&UserEgress>) {
-        let Some(e) = egress else {
-            self.egress.store(Arc::new(None));
-            return;
-        };
-        let mut outbounds = FxHashMap::default();
-        for o in &e.outbounds {
-            if let Ok(parsed) = parse_outbound(&o.outbound) {
-                outbounds.insert(o.id, parsed);
+        let table = egress.map(|e| {
+            let mut outbounds = FxHashMap::default();
+            for o in &e.outbounds {
+                match parse_outbound(&o.outbound) {
+                    Ok(parsed) => {
+                        outbounds.insert(o.id, parsed);
+                    }
+                    // Users mapped to it are refused (see `resolve_user_egress`).
+                    Err(err) => tracing::warn!(exit = o.id, "Unusable dedicated-IP exit: {err:#}"),
+                }
+            }
+            let mut user_map = FxHashMap::default();
+            for (uid_str, out_id) in &e.users {
+                if let Ok(uid) = uid_str.parse::<i64>() {
+                    user_map.insert(uid, *out_id);
+                }
+            }
+            EgressTable {
+                strict: e.strict,
+                outbounds,
+                user_map,
+            }
+        });
+        let old = self.egress.swap(Arc::new(table));
+        // Exits are looked up per connection, so a seat moved to another exit (or
+        // an exit whose address changed and may now belong to someone else) kept
+        // its open connections on the old IP until they closed. Kick every live
+        // user whose exit resolves differently now.
+        let new = self.egress.load();
+        let live: Vec<i64> = self.conns.lock().keys().copied().collect();
+        for uid in live {
+            if egress_for(old.as_ref().as_ref(), uid) != egress_for(new.as_ref().as_ref(), uid) {
+                self.close_user_conns(uid);
             }
         }
-        let mut user_map = FxHashMap::default();
-        for (uid_str, out_id) in &e.users {
-            if let Ok(uid) = uid_str.parse::<i64>() {
-                user_map.insert(uid, *out_id);
-            }
-        }
-        self.egress.store(Arc::new(Some(EgressTable {
-            strict: e.strict,
-            outbounds,
-            user_map,
-        })));
     }
 
     /// Full user-list sync: apply changed policies and drop users not in `users`.
@@ -586,55 +661,81 @@ impl NodeLimiter {
         self.apply_buckets(uid, base_mbps, ov_mbps, ov_exp);
     }
 
-    /// Evaluate single-node (non-global) dynamic speed limit against per-cycle traffic deltas.
-    /// When `dynamic_cfg.global == true`, evaluation is performed by Xboard-pro and pushed via WS.
-    pub fn record_local_traffic(&self, traffic: &[UserTraffic]) {
-        if traffic.is_empty() {
-            return;
-        }
-        let cfg = match self.dynamic_cfg.read().clone() {
-            Some(c) if c.enable && !c.global && c.trigger_time > 0 && c.trigger_speed > 0 && c.limit_speed > 0 && c.limit_time > 0 => c,
-            _ => return,
+    /// Node-local dynamic speed limit (V2bX-pro `checkDynamicSpeed`): the average
+    /// rate since the last check is compared with the trigger once `trigger_time`
+    /// has passed. With `global` the panel judges across nodes and pushes
+    /// `speed.limit` over the WebSocket, so the node only judges itself while the
+    /// WebSocket is down. `slack` absorbs report-tick jitter.
+    pub fn record_local_traffic(&self, traffic: &[UserTraffic], ws_connected: bool, slack: Duration) {
+        let cfg = self.dynamic_cfg.read().clone();
+        let mut acc = self.local_dyn_traffic.lock();
+        let cfg = match cfg {
+            Some(c)
+                if c.enable
+                    && !(c.global && ws_connected)
+                    && in_time_ranges(&c.periods, now_unix()) =>
+            {
+                c
+            }
+            _ => {
+                *acc = DynTraffic::default();
+                return;
+            }
         };
-        let threshold_bytes = (cfg.trigger_speed.saturating_mul(1_000_000) / 8)
-            .saturating_mul(cfg.trigger_time);
-        if threshold_bytes == 0 {
+        for t in traffic {
+            let delta = t.upload.saturating_add(t.download);
+            if delta > 0 {
+                let b = acc.bytes.entry(t.uid).or_insert(0);
+                *b = b.saturating_add(delta);
+            }
+        }
+        let trigger_time = if cfg.trigger_time > 0 { cfg.trigger_time } else { 60 };
+        let since = acc.since.elapsed();
+        if since + slack < Duration::from_secs(trigger_time) {
             return;
         }
+        let elapsed = since.as_secs().max(1);
+        let trigger_speed = if cfg.trigger_speed > 0 { cfg.trigger_speed } else { 100 };
+        let limit_speed = if cfg.limit_speed > 0 { cfg.limit_speed } else { 30 };
+        let limit_time = if cfg.limit_time > 0 { cfg.limit_time } else { 600 };
+        let trigger_bps = trigger_speed.saturating_mul(1_000_000) / 8;
         let whitelist: HashSet<i64> = cfg
             .white_user_ids
             .split(',')
             .filter_map(|s| s.trim().parse::<i64>().ok())
             .collect();
+        let totals = std::mem::take(&mut *acc).bytes;
+        drop(acc);
         let now = now_unix();
-        let window_secs = cfg.trigger_time as i64;
-        let mut to_limit = Vec::new();
-        {
-            let mut acc = self.local_dyn_traffic.lock();
-            acc.retain(|_, (start, _)| now - *start <= window_secs * 2);
-            for t in traffic {
-                if whitelist.contains(&t.uid) {
-                    continue;
-                }
-                let delta = t.upload.saturating_add(t.download);
-                if delta == 0 {
-                    continue;
-                }
-                let entry = acc.entry(t.uid).or_insert((now, 0));
-                if now - entry.0 >= window_secs {
-                    *entry = (now, delta);
-                } else {
-                    entry.1 = entry.1.saturating_add(delta);
-                }
-                if entry.1 >= threshold_bytes {
-                    to_limit.push(t.uid);
-                    entry.0 = now;
-                    entry.1 = 0;
-                }
+        for (uid, total) in totals {
+            if whitelist.contains(&uid) {
+                continue;
             }
-        }
-        for uid in to_limit {
-            self.apply_dynamic_speed_limit(uid, cfg.limit_speed, cfg.limit_time as i64);
+            let avg = total / elapsed;
+            if avg < trigger_bps {
+                continue;
+            }
+            let limited = self
+                .policies
+                .read()
+                .get(&uid)
+                .is_some_and(|p| p.dynamic_speed_limit > 0 && p.dynamic_expire > now);
+            if limited {
+                continue;
+            }
+            self.apply_dynamic_speed_limit(uid, limit_speed, limit_time as i64);
+            let avg_mbps = avg * 8 / 1_000_000;
+            self.push_violation(ViolationItem {
+                uid,
+                kind: "speed".to_string(),
+                ip: String::new(),
+                target: format!("{avg_mbps}Mbps"),
+                detail: format!(
+                    "{elapsed} 秒均速 {avg_mbps}Mbps，限速 {limit_speed}Mbps {} 分钟",
+                    limit_time.div_ceil(60)
+                ),
+                at: now,
+            });
         }
     }
 
@@ -664,20 +765,61 @@ impl NodeLimiter {
             .into_iter()
             .map(|(k, v)| (k, v.into_iter().collect()))
             .collect();
+        alive.excess_at = Some(Instant::now());
     }
 
     pub fn update_ws_devices(
         &self,
         users: FxHashMap<i64, Vec<String>>,
+        ipv4_prefix: u8,
         excess: FxHashMap<i64, Vec<String>>,
     ) {
         let mut alive = self.alive.write();
+        if ipv4_prefix > 0 {
+            alive.ipv4_prefix = ipv4_prefix;
+        }
         alive.alive_ips = Some(users);
         alive.alive_ips_at = Some(Instant::now());
         alive.excess = excess
             .into_iter()
             .map(|(k, v)| (k, v.into_iter().collect()))
             .collect();
+        alive.excess_at = Some(Instant::now());
+    }
+
+    /// Apply the panel's current excess verdict: close the excess devices' live
+    /// connections and forget them locally, so a kicked device is neither kept
+    /// reported nor silently re-admitted later without passing the limit check.
+    /// Returns `(uid, closed)` for every user that had connections closed.
+    pub fn enforce_excess(&self) -> Vec<(i64, usize)> {
+        let excess: Vec<(i64, HashSet<String>)> = {
+            let alive = self.alive.read();
+            match alive.fresh_excess() {
+                Some(ex) => ex
+                    .iter()
+                    .filter(|(_, keys)| !keys.is_empty())
+                    .map(|(uid, keys)| (*uid, keys.clone()))
+                    .collect(),
+                None => return Vec::new(),
+            }
+        };
+        let mut kicked = Vec::new();
+        {
+            let mut devs = self.devices.lock();
+            for (uid, keys) in &excess {
+                if let Some(st) = devs.get_mut(uid) {
+                    st.current.retain(|k, raw| !keys.contains(k) && !keys.contains(raw));
+                    st.reported.retain(|k, raw| !keys.contains(k) && !keys.contains(raw));
+                }
+            }
+        }
+        for (uid, keys) in excess {
+            let n = self.close_user_excess_conns(uid, &keys);
+            if n > 0 {
+                kicked.push((uid, n));
+            }
+        }
+        kicked
     }
 
     /// Check BT ban, device limit, excess list, and connection count limit, and register the connection.
@@ -717,7 +859,7 @@ impl NodeLimiter {
         if counted {
             let alive = self.alive.read();
             let dev_key = device_key(ip, alive.ipv4_prefix);
-            if let Some(ex) = alive.excess.get(&uid) {
+            if let Some(ex) = alive.fresh_excess().and_then(|e| e.get(&uid)) {
                 if ex.contains(&dev_key) || ex.contains(&ip_str) {
                     return LimitCheck::Rejected("excess_device");
                 }
@@ -796,7 +938,7 @@ impl NodeLimiter {
                     uid,
                     kind: "conn".to_string(),
                     ip: ip_str,
-                    target: String::new(),
+                    target: format!("上限 {eff_conn_limit}"),
                     detail: format!("并发连接数达到上限 {eff_conn_limit}"),
                     at: now,
                 });
@@ -1087,10 +1229,43 @@ impl NodeLimiter {
     }
 
     pub fn push_violation(&self, item: ViolationItem) {
+        if item.uid <= 0 {
+            return;
+        }
+        let now = now_unix();
+        {
+            let mut seen = self.violation_seen.lock();
+            if seen.len() >= 4096 {
+                seen.retain(|_, t| now - *t < VIOLATION_DEDUPE_SECS);
+            }
+            let key = (item.uid, item.kind.clone());
+            if seen
+                .get(&key)
+                .is_some_and(|t| now - *t < VIOLATION_DEDUPE_SECS)
+            {
+                return;
+            }
+            seen.insert(key, now);
+        }
         let mut v = self.violations.lock();
-        if v.len() < 1024 {
+        if v.len() < VIOLATION_QUEUE_MAX {
             v.push(item);
         }
+    }
+
+    /// Put back reports that could not be delivered (they already passed dedupe).
+    pub fn requeue_violations(&self, items: Vec<ViolationItem>) {
+        let mut v = self.violations.lock();
+        for it in items {
+            if v.len() >= VIOLATION_QUEUE_MAX {
+                break;
+            }
+            v.push(it);
+        }
+    }
+
+    pub fn has_violations(&self) -> bool {
+        !self.violations.lock().is_empty()
     }
 
     pub fn drain_violations(&self) -> Vec<ViolationItem> {
@@ -1116,11 +1291,51 @@ pub fn device_key(ip: IpAddr, ipv4_prefix: u8) -> String {
             }
         }
         IpAddr::V6(v6) => {
-            // Standard /64 subnet aggregation for IPv6 devices
-            let segs = v6.segments();
-            format!("{:x}:{:x}:{:x}:{:x}::/64", segs[0], segs[1], segs[2], segs[3])
+            // /64 aggregation, written in canonical (zero-compressed) form like the
+            // panel's `inet_ntop` and Go's `netip.Prefix`: "2001:db8:1::/64", not
+            // "2001:db8:1:0::/64", or excess keys never match.
+            let s = v6.segments();
+            let net = std::net::Ipv6Addr::new(s[0], s[1], s[2], s[3], 0, 0, 0, 0);
+            format!("{net}/64")
         }
     }
+}
+
+/// Resolved dedicated exit for `uid` under `table` (same rules as
+/// `resolve_user_egress`), for detecting which users changed exit.
+fn egress_for(table: Option<&EgressTable>, uid: i64) -> Result<Option<&ParsedOutbound>, ()> {
+    let Some(t) = table else {
+        return Ok(None);
+    };
+    match t.user_map.get(&uid) {
+        Some(id) => t.outbounds.get(id).map(Some).ok_or(()),
+        None if t.strict => Err(()),
+        None => Ok(None),
+    }
+}
+
+/// "HH:MM-HH:MM,..." in UTC+8; an end before the start wraps past midnight.
+/// Empty (or nothing parseable) means all day, like V2bX-pro `inTimeRanges`.
+fn in_time_ranges(periods: &str, now_unix: i64) -> bool {
+    fn hhmm(s: &str) -> Option<i64> {
+        let (h, m) = s.trim().split_once(':')?;
+        let (h, m): (i64, i64) = (h.trim().parse().ok()?, m.trim().parse().ok()?);
+        ((0..=24).contains(&h) && (0..60).contains(&m) && h * 60 + m <= 1440).then_some(h * 60 + m)
+    }
+    let ranges: Vec<(i64, i64)> = periods
+        .split(',')
+        .filter_map(|p| {
+            let (a, b) = p.split_once('-')?;
+            Some((hhmm(a)?, hhmm(b)?))
+        })
+        .collect();
+    if ranges.is_empty() {
+        return true;
+    }
+    let cur = (now_unix + 8 * 3600).rem_euclid(86_400) / 60;
+    ranges
+        .iter()
+        .any(|&(s, e)| if s <= e { cur >= s && cur < e } else { cur >= s || cur < e })
 }
 
 #[cfg(test)]
@@ -1299,8 +1514,9 @@ mod tests {
             targets: vec!["8.138.80.41".into(), "ip.sb".into(), "203.0.113.0/24".into()],
             threshold: 1,
         }));
-        l.check_ip_watch(99, "1.2.3.4", "8.138.80.41", "");
-        l.check_ip_watch(99, "1.2.3.4", "203.0.113.55", "");
+        // One report per user and kind per 10 minutes, so use three users.
+        l.check_ip_watch(97, "1.2.3.4", "8.138.80.41", "");
+        l.check_ip_watch(98, "1.2.3.4", "203.0.113.55", "");
         l.check_ip_watch(99, "1.2.3.4", "1.1.1.1", "api.ip.sb");
         let v = l.drain_violations();
         assert_eq!(v.len(), 3);
@@ -1335,5 +1551,120 @@ mod tests {
         l.take_online_users();
         l.take_online_users();
         let _g = allowed(b);
+    }
+
+    #[test]
+    fn violations_dedupe_per_user_and_kind() {
+        let l = NodeLimiter::new(&LimitConfig::default());
+        let item = |uid, kind: &str| ViolationItem {
+            uid,
+            kind: kind.to_string(),
+            ip: String::new(),
+            target: String::new(),
+            detail: String::new(),
+            at: 0,
+        };
+        for _ in 0..50 {
+            l.push_violation(item(1, "conn"));
+        }
+        l.push_violation(item(1, "bt"));
+        l.push_violation(item(2, "conn"));
+        l.push_violation(item(0, "bt")); // no user: dropped
+        let v = l.drain_violations();
+        assert_eq!(v.len(), 3);
+        // Undelivered reports go back without being deduped away.
+        l.requeue_violations(v);
+        assert_eq!(l.drain_violations().len(), 3);
+    }
+
+    #[test]
+    fn ipv6_device_key_is_canonical() {
+        let ip: IpAddr = "2001:db8:1:0:abcd::1".parse().unwrap();
+        assert_eq!(device_key(ip, 24), "2001:db8:1::/64");
+        let ip: IpAddr = "2001:db8:1:2:abcd::1".parse().unwrap();
+        assert_eq!(device_key(ip, 24), "2001:db8:1:2::/64");
+        let ip: IpAddr = "1.2.3.4".parse().unwrap();
+        assert_eq!(device_key(ip, 24), "1.2.3.0/24");
+    }
+
+    #[test]
+    fn time_ranges_in_utc8() {
+        // 2026-01-01 12:30 UTC == 20:30 UTC+8
+        let t = 1_767_270_600;
+        assert!(in_time_ranges("", t));
+        assert!(in_time_ranges("20:00-24:00", t));
+        assert!(!in_time_ranges("21:00-23:00", t));
+        assert!(in_time_ranges("20:00-02:00", t)); // wraps past midnight
+        assert!(in_time_ranges("08:00-09:00,20:00-21:00", t));
+        assert!(in_time_ranges("garbage", t)); // nothing parseable = all day
+    }
+
+    #[test]
+    fn excess_verdict_kicks_and_forgets_devices() {
+        let l = NodeLimiter::new(&LimitConfig::default());
+        l.sync_users(&[u(1, 0, 2, 0)]);
+        let a: IpAddr = "1.1.1.1".parse().unwrap();
+        let g = match l.check_and_register(1, a, true) {
+            LimitCheck::Allowed { guard, cancel, .. } => (guard, cancel),
+            LimitCheck::Rejected(r) => panic!("{r}"),
+        };
+        let mut excess = FxHashMap::default();
+        excess.insert(1, vec!["1.1.1.1".to_string()]);
+        l.update_alive_counts(FxHashMap::default(), 0, excess);
+        assert_eq!(l.enforce_excess(), vec![(1, 1)]);
+        assert!(g.1.is_cancelled());
+        assert!(l.devices.lock().get(&1).is_none_or(|st| st.current.is_empty()));
+        assert!(matches!(l.check_and_register(1, a, true), LimitCheck::Rejected("excess_device")));
+        // A stale verdict no longer refuses the device.
+        l.alive.write().excess_at = Some(Instant::now() - ALIVE_IPS_MAX_AGE);
+        assert!(matches!(l.check_and_register(1, a, true), LimitCheck::Allowed { .. }));
+    }
+
+    #[test]
+    fn changing_a_seat_exit_kicks_its_connections() {
+        use crate::types::EgressOutbound;
+        let l = NodeLimiter::new(&LimitConfig::default());
+        let table = |out: &str| UserEgress {
+            outbounds: vec![EgressOutbound { id: 7, outbound: out.to_string() }],
+            users: [("5".to_string(), 7)].into_iter().collect(),
+            strict: true,
+        };
+        l.update_egress(Some(&table("bind:1.2.3.4")));
+        let reg = |uid| match l.check_and_register(uid, "9.9.9.9".parse().unwrap(), false) {
+            LimitCheck::Allowed { guard, cancel, .. } => (guard, cancel),
+            LimitCheck::Rejected(r) => panic!("{r}"),
+        };
+        let seat = reg(5);
+        let other = reg(6);
+        l.update_egress(Some(&table("bind:1.2.3.4"))); // unchanged
+        assert!(!seat.1.is_cancelled());
+        l.update_egress(Some(&table("bind:5.6.7.8")));
+        assert!(seat.1.is_cancelled());
+        // User 6 is refused under strict both times: nothing changed for it.
+        assert!(!other.1.is_cancelled());
+    }
+
+    #[test]
+    fn local_dynamic_limit_only_without_ws_when_global() {
+        let l = NodeLimiter::new(&LimitConfig::default());
+        l.update_dynamic_config(Some(DynamicSpeedLimit {
+            enable: true,
+            periods: String::new(),
+            trigger_time: 1,
+            trigger_speed: 1,
+            limit_speed: 5,
+            limit_time: 60,
+            white_user_ids: String::new(),
+            global: true,
+        }));
+        let heavy = [UserTraffic { uid: 3, upload: 10_000_000, download: 0 }];
+        let slack = Duration::from_secs(5);
+        l.record_local_traffic(&heavy, true, slack);
+        assert!(l.policies.read().get(&3).is_none());
+        l.record_local_traffic(&heavy, false, slack);
+        assert_eq!(l.policies.read().get(&3).map(|p| p.dynamic_speed_limit), Some(5));
+        let v = l.drain_violations();
+        assert_eq!(v.len(), 1);
+        assert_eq!(v[0].kind, "speed");
     }
 }
