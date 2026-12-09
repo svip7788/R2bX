@@ -464,6 +464,18 @@ pub struct Socks5UdpRelay {
     block_private: bool,
 }
 
+/// Address to send SOCKS5 UDP datagrams to. RFC 1928 servers often answer
+/// 0.0.0.0 / :: ("same host as the control connection"), and servers behind
+/// NAT (most datacenter / dedicated-IP proxies) answer their private address,
+/// which the node cannot reach: use the address we actually connected to.
+fn socks5_relay_ip(relay_ip: IpAddr, peer_ip: IpAddr) -> IpAddr {
+    if relay_ip.is_unspecified() || (is_internal_ip(relay_ip) && !is_internal_ip(peer_ip)) {
+        peer_ip
+    } else {
+        relay_ip
+    }
+}
+
 impl Socks5UdpRelay {
     pub async fn connect(
         server: &str,
@@ -563,12 +575,7 @@ impl Socks5UdpRelay {
         if relay_port == 0 {
             bail!("socks5 udp associate returned port 0");
         }
-        // RFC 1928: many SOCKS5 servers return 0.0.0.0 / :: meaning "use proxy server's own IP".
-        let effective_ip = if relay_ip.is_unspecified() {
-            normalize_ip(peer_ip)
-        } else {
-            normalize_ip(relay_ip)
-        };
+        let effective_ip = socks5_relay_ip(normalize_ip(relay_ip), normalize_ip(peer_ip));
         let relay_addr = SocketAddr::new(effective_ip, relay_port);
         let udp = bind_udp(cfg.send_ip, relay_addr.is_ipv6()).await?;
         Ok(Self {
@@ -784,10 +791,17 @@ impl OutUdpTransport {
 ///   socket) and forward replies back via `relay_tx`; matched non-UDP proxies (`http://`) and
 ///   unusable outbounds (`Invalid`) drop the packet so QUIC cleanly falls back to TCP over the
 ///   proxy instead of leaking direct UDP.
+/// How long a session drops UDP for a relay whose setup failed before retrying.
+const RELAY_UDP_RETRY: Duration = Duration::from_secs(30);
+
 pub struct SessionUdpRouter {
     primary: Arc<OutUdpTransport>,
     user_egress_pinned: bool,
     relay_cache: HashMap<String, Arc<OutUdpTransport>>,
+    /// Relays that could not be set up (proxy down, no UDP support): packets
+    /// for them are dropped until the retry time instead of re-dialling the
+    /// proxy for every datagram.
+    relay_failed: HashMap<String, std::time::Instant>,
     relay_tasks: Vec<JoinHandle<()>>,
     relay_tx: mpsc::Sender<(Destination, Vec<u8>)>,
     idle_timeout: Duration,
@@ -805,6 +819,7 @@ impl SessionUdpRouter {
                 primary,
                 user_egress_pinned,
                 relay_cache: HashMap::new(),
+                relay_failed: HashMap::new(),
                 relay_tasks: Vec::new(),
                 relay_tx,
                 idle_timeout,
@@ -838,7 +853,16 @@ impl SessionUdpRouter {
             return;
         };
         let key = match &ob {
-            ParsedOutbound::Socks5 { server, port, .. } => format!("s5:{server}:{port}"),
+            ParsedOutbound::Socks5 {
+                server,
+                port,
+                username,
+                password,
+            } => format!(
+                "s5:{}:{}@{server}:{port}",
+                username.as_deref().unwrap_or(""),
+                password.as_deref().unwrap_or("")
+            ),
             ParsedOutbound::BindIp(ip) => format!("bind:{ip}"),
             ParsedOutbound::Shadowsocks {
                 server,
@@ -854,10 +878,21 @@ impl SessionUdpRouter {
         let transport = if let Some(existing) = self.relay_cache.get(&key) {
             existing.clone()
         } else {
-            let Ok(tr) = OutUdpTransport::bind_for(Some(&ob), dial_cfg).await else {
-                // Failed to set up the relay transport: drop rather than leaking direct IP.
+            let now = std::time::Instant::now();
+            if self.relay_failed.get(&key).is_some_and(|until| *until > now) {
                 return;
+            }
+            let tr = match OutUdpTransport::bind_for(Some(&ob), dial_cfg).await {
+                Ok(tr) => tr,
+                Err(e) => {
+                    // Drop rather than leaking the node IP; QUIC falls back to TCP,
+                    // which the same rule sends through the proxy.
+                    tracing::debug!("relay UDP unavailable, dropping for {RELAY_UDP_RETRY:?}: {e:#}");
+                    self.relay_failed.insert(key, now + RELAY_UDP_RETRY);
+                    return;
+                }
             };
+            self.relay_failed.remove(&key);
             let tr = Arc::new(tr);
             let r_tr = tr.clone();
             let r_tx = self.relay_tx.clone();
@@ -1154,5 +1189,62 @@ mod tests {
         assert_eq!(src.host.to_string(), "chat.abacus.ai");
         assert_eq!(src.port, 443);
         assert_eq!(&rbuf[..n], b"hello-quic-udp");
+    }
+
+    #[test]
+    fn socks5_relay_ip_uses_peer_for_unspecified_or_natted_answers() {
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        assert_eq!(socks5_relay_ip(ip("0.0.0.0"), ip("203.0.113.5")), ip("203.0.113.5"));
+        assert_eq!(socks5_relay_ip(ip("10.0.0.7"), ip("203.0.113.5")), ip("203.0.113.5"));
+        assert_eq!(socks5_relay_ip(ip("198.51.100.9"), ip("203.0.113.5")), ip("198.51.100.9"));
+        // Proxy on a private network: its private answer is reachable.
+        assert_eq!(socks5_relay_ip(ip("10.0.0.7"), ip("10.0.0.2")), ip("10.0.0.7"));
+    }
+
+    #[tokio::test]
+    async fn failed_relay_udp_is_not_redialled_per_packet() {
+        use r2bx_common::config::LimitConfig;
+        use r2bx_common::types::{NodeRules, RelayRule};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // SOCKS5 server without UDP support: answers UDP ASSOCIATE with 0x07.
+        let srv = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = srv.local_addr().unwrap().port();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let a2 = accepts.clone();
+        tokio::spawn(async move {
+            loop {
+                let (mut s, _) = srv.accept().await.unwrap();
+                a2.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut m = [0u8; 3];
+                    s.read_exact(&mut m).await.unwrap();
+                    s.write_all(&[0x05, 0x00]).await.unwrap();
+                    let mut req = [0u8; 10];
+                    s.read_exact(&mut req).await.unwrap();
+                    s.write_all(&[0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await.unwrap();
+                });
+            }
+        });
+        let limiter = NodeLimiter::new(&LimitConfig::default());
+        limiter.update_rules(&NodeRules {
+            relay: vec![RelayRule {
+                id: 1,
+                matches: vec!["port:443".into()],
+                outbound: format!("socks5://127.0.0.1:{port}"),
+            }],
+            ..NodeRules::default()
+        });
+        let cfg = DialConfig::default();
+        let primary = Arc::new(OutUdpTransport::bind_for(None, &cfg).await.unwrap());
+        let (mut router, _rx) = SessionUdpRouter::new(primary, false, Duration::from_secs(5));
+        let dest = Destination::udp(Host::Ip("1.1.1.1".parse().unwrap()), 443);
+        let (done, cancel, act) = (Arc::new(Cancel::new()), Arc::new(Cancel::new()), Activity::new());
+        for _ in 0..5 {
+            router.send(&dest, b"x", &limiter, &cfg, &done, &cancel, &act).await;
+        }
+        assert_eq!(accepts.load(Ordering::SeqCst), 1);
+        assert!(router.relay_cache.is_empty());
+        router.shutdown().await;
     }
 }
