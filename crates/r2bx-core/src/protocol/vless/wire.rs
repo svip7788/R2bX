@@ -29,6 +29,34 @@ impl VlessRequest {
             || self.flow == "xtls-rprx-vision"
             || self.flow == "xtls-rprx-vision-udp443"
     }
+
+    /// Enforce the node's configured flow the way xray-core's VLESS inbound does.
+    ///
+    /// - `node_vision`: the node (panel) requires `xtls-rprx-vision`.
+    /// - `vision_supported`: this transport implements Vision (only REALITY here;
+    ///   TLS/plain would forward the client's padding bytes as payload).
+    pub fn check_flow(&self, node_vision: bool, vision_supported: bool) -> Result<(), &'static str> {
+        if !self.is_valid_flow() {
+            return Err("unknown vless flow");
+        }
+        if self.is_vision() {
+            if !vision_supported {
+                return Err("xtls-rprx-vision is only supported with REALITY security");
+            }
+            if !node_vision {
+                return Err("client flow xtls-rprx-vision is not enabled on this node");
+            }
+            if self.command == CMD_UDP {
+                // xray clients carry UDP over XUDP (CMD_MUX) with Vision; raw UDP is rejected.
+                return Err("xtls-rprx-vision does not support the UDP command");
+            }
+        } else if node_vision && vision_supported && self.command == CMD_TCP {
+            // Only where Vision actually works: on TLS/plain nodes configured with
+            // Vision, plain-flow clients are the only ones that can connect.
+            return Err("client flow is empty but node requires xtls-rprx-vision");
+        }
+        Ok(())
+    }
 }
 
 /// Xray Mux / XUDP session status codes (`third_party/xray-core/common/mux/frame.go`).
@@ -290,8 +318,11 @@ fn parse_vless_addons(data: &[u8]) -> (String, Vec<u8>) {
                     break;
                 };
                 pos += n2;
-                let len = len as usize;
-                if pos + len > data.len() {
+                // Attacker-controlled u64: never add it to `pos` (would wrap in release).
+                let Ok(len) = usize::try_from(len) else {
+                    break;
+                };
+                if len > data.len() - pos {
                     break;
                 }
                 let val = &data[pos..pos + len];
@@ -358,5 +389,50 @@ mod tests {
         assert!(req.is_vision());
         assert_eq!(req.dest.port, 443);
         assert_eq!(req.dest.host, Host::Domain("example.com".to_string()));
+    }
+
+    fn req(flow: &str, command: u8) -> VlessRequest {
+        VlessRequest {
+            uuid: [0; 16],
+            flow: flow.to_string(),
+            seed: Vec::new(),
+            command,
+            dest: Destination::tcp(Host::Domain("example.com".to_string()), 443),
+        }
+    }
+
+    #[test]
+    fn flow_enforcement_matches_xray() {
+        const V: &str = "xtls-rprx-vision";
+        // REALITY node with Vision
+        assert!(req(V, CMD_TCP).check_flow(true, true).is_ok());
+        assert!(req(V, CMD_MUX).check_flow(true, true).is_ok());
+        assert!(req(V, CMD_UDP).check_flow(true, true).is_err());
+        assert!(req("", CMD_TCP).check_flow(true, true).is_err());
+        assert!(req("", CMD_MUX).check_flow(true, true).is_ok());
+        // Node without Vision
+        assert!(req(V, CMD_TCP).check_flow(false, true).is_err());
+        assert!(req("", CMD_TCP).check_flow(false, true).is_ok());
+        assert!(req("", CMD_UDP).check_flow(false, false).is_ok());
+        // TLS / plain transport: Vision not implemented, plain flow still served
+        assert!(req(V, CMD_TCP).check_flow(true, false).is_err());
+        assert!(req("", CMD_TCP).check_flow(true, false).is_ok());
+        assert!(req("bogus", CMD_TCP).check_flow(false, true).is_err());
+    }
+
+    #[test]
+    fn addons_huge_length_does_not_panic() {
+        // field 1, wire type 2, length = u64::MAX (10-byte varint)
+        let mut addons = vec![0x0a];
+        addons.extend_from_slice(&[0xff; 9]);
+        addons.push(0x01);
+        addons.extend_from_slice(b"xx");
+        let (flow, seed) = parse_vless_addons(&addons);
+        assert!(flow.is_empty());
+        assert!(seed.is_empty());
+
+        // length one past the end
+        let (flow, _) = parse_vless_addons(&[0x0a, 0x03, b'a', b'b']);
+        assert!(flow.is_empty());
     }
 }

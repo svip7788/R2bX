@@ -2,12 +2,13 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Result};
 use serde::Deserialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use r2bx_common::cancel::Cancel;
 use tokio::io::AsyncWriteExt;
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
@@ -57,7 +58,7 @@ struct RunningNode {
 }
 
 pub struct MachineManager {
-    shutdown: Arc<Notify>,
+    shutdown: Arc<Cancel>,
     reload: Arc<Notify>,
     task: JoinHandle<()>,
 }
@@ -73,7 +74,7 @@ struct MachineCommand {
 impl MachineManager {
     pub fn start(cfg: MachineConfig, engine: Arc<Engine>, version: String) -> Result<Self> {
         let client = Arc::new(MachineClient::new(&cfg)?);
-        let shutdown = Arc::new(Notify::new());
+        let shutdown = Arc::new(Cancel::new());
         let reload = Arc::new(Notify::new());
         let sd = shutdown.clone();
         let rl = reload.clone();
@@ -95,7 +96,7 @@ impl MachineManager {
     }
 
     pub async fn close(self) {
-        self.shutdown.notify_one();
+        self.shutdown.cancel();
         let _ = self.task.await;
     }
 }
@@ -105,7 +106,7 @@ async fn run_machine_loop(
     client: Arc<MachineClient>,
     engine: Arc<Engine>,
     version: String,
-    shutdown: Arc<Notify>,
+    shutdown: Arc<Cancel>,
     reload: Arc<Notify>,
 ) {
     info!(machine_id = cfg.machine_id, panel = %cfg.api_host, "Machine mode started");
@@ -151,7 +152,7 @@ async fn run_machine_loop(
 
     loop {
         tokio::select! {
-            _ = shutdown.notified() => break,
+            _ = shutdown.cancelled() => break,
             _ = reload.notified() => {
                 info!(machine_id = cfg.machine_id, "Machine hot-reload requested, syncing nodes and configs");
                 if sync_nodes(&cfg, &client, &engine, ws_handle.as_ref(), None, &mut running, &mut pull_secs).await {
@@ -219,8 +220,14 @@ async fn run_machine_loop(
     if let Some(ws) = ws_handle {
         ws.close();
     }
-    for (_, rn) in running.drain() {
-        rn.ctrl.close().await;
+    // Close (and final-flush) all nodes concurrently so shutdown time doesn't grow
+    // with the node count and stays under systemd's stop timeout.
+    let closing: Vec<_> = running
+        .drain()
+        .map(|(_, rn)| tokio::spawn(rn.ctrl.close()))
+        .collect();
+    for h in closing {
+        let _ = h.await;
     }
 }
 
@@ -714,11 +721,15 @@ where
     Ok(())
 }
 
-/// Sync `/usr/bin/R2bX` management script after upgrading binary (best-effort, validated with `bash -n`).
+/// Sync `/usr/bin/R2bX` management script after upgrading the binary (best-effort,
+/// validated with `bash -n`). The script runs as root, so it is taken from the
+/// SHA256-verified release zip when bundled; older releases without it fall back
+/// to raw.githubusercontent.com only (never an unverifiable third-party mirror).
 async fn refresh_management_script<F>(
     http: &reqwest::Client,
     repo: &str,
     version: &str,
+    bundled: &Path,
     progress: &F,
 ) where
     F: Fn(String),
@@ -727,24 +738,21 @@ async fn refresh_management_script<F>(
     if !script_path.exists() {
         return;
     }
-    let raw = format!("https://raw.githubusercontent.com/{repo}/{version}/install/R2bX.sh");
-    let raw_head = format!("https://raw.githubusercontent.com/{repo}/HEAD/install/R2bX.sh");
-    let candidates = [
-        raw.clone(),
-        format!("https://ghfast.top/{raw}"),
-        raw_head.clone(),
-        format!("https://ghfast.top/{raw_head}"),
-    ];
     let tmp = PathBuf::from(format!("{SCRIPT_PATH}.new"));
-    for url in &candidates {
-        let Ok(Ok(resp)) = tokio::time::timeout(Duration::from_secs(20), http.get(url).send()).await else {
-            continue;
-        };
-        if !resp.status().is_success() {
-            continue;
+    let mut sources: Vec<Vec<u8>> = Vec::new();
+    if let Ok(b) = tokio::fs::read(bundled).await {
+        sources.push(b);
+    } else {
+        let url = format!("https://raw.githubusercontent.com/{repo}/{version}/install/R2bX.sh");
+        if let Ok(Ok(resp)) = tokio::time::timeout(Duration::from_secs(20), http.get(&url).send()).await
+            && resp.status().is_success()
+            && let Ok(bytes) = resp.bytes().await
+        {
+            sources.push(bytes.to_vec());
         }
-        let Ok(bytes) = resp.bytes().await else { continue };
-        if bytes.is_empty() || tokio::fs::write(&tmp, &bytes).await.is_err() {
+    }
+    for bytes in &sources {
+        if bytes.is_empty() || tokio::fs::write(&tmp, bytes).await.is_err() {
             continue;
         }
         let syntax_ok = tokio::process::Command::new("bash")
@@ -846,9 +854,13 @@ async fn run_upgrade(
     if expected_sha.is_none() {
         expected_sha = fetch_github_sha256(&http, repo, version, &asset).await;
     }
-    if expected_sha.is_none() {
-        progress("未能从 GitHub 获取 SHA256，仅校验压缩包完整性".to_string());
-    }
+    // Fail closed: mirrors (and plain-http) are untrusted, and the new binary is
+    // executed as root. The checksum must come from the panel or from github.com.
+    let Some(expected_sha) = expected_sha else {
+        bail!(
+            "未能获取 {asset} 的 SHA256（面板未下发且无法访问 github.com），为安全起见拒绝升级"
+        );
+    };
 
     let mirror = p.mirror.trim();
     let panel_url = if mirror.starts_with("https://") || mirror.starts_with("http://") {
@@ -871,12 +883,15 @@ async fn run_upgrade(
         candidate_urls.push(format!("{m}{gh_path}"));
     }
 
-    let ts = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis();
-    let stage = std::env::temp_dir().join(format!("r2bx-upgrade-{ts}"));
-    tokio::fs::create_dir_all(&stage).await?;
+    // Unpredictable name, created exclusively with 0700 so no other local user can
+    // pre-create or swap files in it (the extracted binary is executed as root).
+    let stage = std::env::temp_dir().join(format!("r2bx-upgrade-{:016x}", rand::random::<u64>()));
+    {
+        let mut b = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
+        b.create(&stage)?;
+    }
     let _stage_guard = TempDirGuard(stage.clone());
     let zip_file = stage.join("R2bX.zip");
     let extract_dir = stage.join("files");
@@ -893,7 +908,7 @@ async fn run_upgrade(
             &zip_file,
             Duration::from_secs(600),
             100 << 10, // 100 KB/s min speed
-            expected_sha.as_deref(),
+            Some(expected_sha.as_str()),
             &progress,
         )
         .await
@@ -923,7 +938,7 @@ async fn run_upgrade(
                 &zip_file,
                 Duration::from_secs(1800),
                 20 << 10, // 20 KB/s min speed
-                expected_sha.as_deref(),
+                Some(expected_sha.as_str()),
                 &progress,
             )
             .await
@@ -984,16 +999,17 @@ async fn run_upgrade(
     let _ = tokio::fs::write(exe_dir.join(".version"), format!("{version}\n")).await;
     let _ = tokio::fs::write(Path::new("/etc/R2bX/.panel_version"), format!("{version}\n")).await;
 
-    // Install sysctl baseline if missing and bundled
+    // Managed file: always refresh, so older installs drop the fixed 32 MiB buffer
+    // values that overrode bbr.sh's RAM-sized settings.
     let sysctl_src = extract_dir.join("99-r2bx-performance.conf");
     let sysctl_dst = Path::new("/etc/sysctl.d/99-r2bx-performance.conf");
-    if sysctl_src.exists() && !sysctl_dst.exists() {
+    if sysctl_src.exists() {
         let _ = tokio::fs::create_dir_all("/etc/sysctl.d").await;
         let _ = tokio::fs::copy(&sysctl_src, sysctl_dst).await;
     }
 
     progress(format!("已替换 {}（旧版本备份为 R2bX.bak，可用 r2bx rollback 回滚）", exe.display()));
-    refresh_management_script(&http, repo, version, &progress).await;
+    refresh_management_script(&http, repo, version, &extract_dir.join("R2bX.sh"), &progress).await;
     Ok((true, format!(">>> 升级到 {version} 完成，即将重启")))
 }
 

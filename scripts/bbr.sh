@@ -37,12 +37,16 @@ elif [ "$MEM_MB" -le 16384 ]; then TIER="≤16G";   BUF=67108864; DEF=262144; CO
 else                               TIER=">16G";   BUF=67108864; DEF=262144; CONN=65535; TW=1000000; CT=1048576
 fi
 
-# tcp_mem / udp_mem 单位是页：小内存机器给 R2bX 本身留出余量
-PAGES=$((MEM_KB / 4))
+# tcp_mem / udp_mem 单位是页（按实际页大小计算，arm64 可能是 16K/64K 页）。
+# 内核默认上限约为内存的 9%；之前设到 1/2，socket 缓冲能吃掉半台机器，
+# 最终触发 OOM 杀掉 R2bX。这里给到 ~19%（小内存）/ 25%（大内存）就足够跑满带宽。
+PAGE_KB=$(( $(getconf PAGESIZE 2>/dev/null || echo 4096) / 1024 ))
+[ "$PAGE_KB" -gt 0 ] || PAGE_KB=4
+PAGES=$((MEM_KB / PAGE_KB))
 if [ "$MEM_MB" -le 1536 ]; then
-    MEM_LOW=$((PAGES / 8)); MEM_PRESS=$((PAGES / 4)); MEM_HIGH=$((PAGES * 3 / 8))
+    MEM_LOW=$((PAGES / 16)); MEM_PRESS=$((PAGES / 8)); MEM_HIGH=$((PAGES * 3 / 16))
 else
-    MEM_LOW=$((PAGES / 4)); MEM_PRESS=$((PAGES / 3)); MEM_HIGH=$((PAGES / 2))
+    MEM_LOW=$((PAGES / 12)); MEM_PRESS=$((PAGES / 8)); MEM_HIGH=$((PAGES / 4))
 fi
 
 # 收包队列按核数放大
@@ -86,7 +90,7 @@ net.ipv4.tcp_no_metrics_save = 1
 net.ipv4.tcp_mtu_probing = 1
 net.ipv4.tcp_window_scaling = 1
 net.ipv4.tcp_sack = 1
-net.ipv4.tcp_notsent_lowat = 131072
+net.ipv4.tcp_notsent_lowat = 16384
 
 net.ipv4.tcp_fin_timeout = 15
 net.ipv4.tcp_keepalive_time = 300
@@ -152,9 +156,9 @@ while IFS= read -r line; do
 done < "$TMP"
 rm -f "$TMP"
 
-if ! grep -qs "nofile 1048576" /etc/security/limits.conf; then
-    $SUDO sed -i '/^[^#].*\(nofile\|nproc\)/d' /etc/security/limits.conf 2>/dev/null || true
-    printf '* soft nofile 1048576\n* hard nofile 1048576\n* soft nproc 1048576\n* hard nproc 1048576\nroot soft nofile 1048576\nroot hard nofile 1048576\nroot soft nproc 1048576\nroot hard nproc 1048576\n' | $SUDO tee -a /etc/security/limits.conf >/dev/null 2>&1 || true
+# 写入独立文件，不再删除用户在 limits.conf 里自己配置的 nofile/nproc 行
+if [ -d /etc/security/limits.d ]; then
+    printf '* soft nofile 1048576\n* hard nofile 1048576\n* soft nproc 1048576\n* hard nproc 1048576\nroot soft nofile 1048576\nroot hard nofile 1048576\nroot soft nproc 1048576\nroot hard nproc 1048576\n' | $SUDO tee /etc/security/limits.d/99-r2bx.conf >/dev/null 2>&1 || true
 fi
 
 # ---------- 结果 ----------
@@ -162,7 +166,7 @@ mb() { echo "$(( $1 / 1048576 ))MB"; }
 echo ">>> 机器: ${MEM_MB}MB 内存（档位 ${TIER}）/ ${CPUS} 核 / 内核 ${KVER} / 虚拟化 ${VIRT}"
 echo ">>> 拥塞控制: $(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null)  队列: $(sysctl -n net.core.default_qdisc 2>/dev/null)  TFO: $(sysctl -n net.ipv4.tcp_fastopen 2>/dev/null)"
 [ -n "$BBR_NOTE" ] && echo ">>> BBR 未开启: ${BBR_NOTE}"
-echo ">>> 单连接缓冲上限 $(mb "$BUF")，TCP/UDP 总内存上限 $((MEM_HIGH * 4 / 1024))MB，连接队列 ${CONN}，收包队列 ${BACKLOG}"
+echo ">>> 单连接缓冲上限 $(mb "$BUF")，TCP/UDP 总内存上限 $((MEM_HIGH * PAGE_KB / 1024))MB，连接队列 ${CONN}，收包队列 ${BACKLOG}"
 echo ">>> 连接跟踪: ${CT_LINE:-未加载 nf_conntrack，跳过}"
 echo ">>> 已应用 ${OK_COUNT} 项$([ -n "$FAILED" ] && echo "，以下 $(echo $FAILED | wc -w) 项当前环境不允许修改（容器/内核限制，可忽略）:")"
 [ -n "$FAILED" ] && echo "   $FAILED"

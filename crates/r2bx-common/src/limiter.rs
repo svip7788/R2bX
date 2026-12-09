@@ -8,7 +8,7 @@ use arc_swap::ArcSwap;
 use parking_lot::{Mutex, RwLock};
 use regex::Regex;
 use rustc_hash::{FxHashMap, FxHashSet};
-use tokio::sync::Notify;
+use crate::cancel::Cancel;
 
 use crate::addr::normalize_ip;
 use crate::config::LimitConfig;
@@ -38,7 +38,7 @@ impl Drop for ConnGuard {
 struct ActiveConn {
     ip: String,
     counted: bool,
-    cancel: Arc<Notify>,
+    cancel: Arc<Cancel>,
 }
 
 struct UserConnTable {
@@ -118,7 +118,9 @@ pub struct CompiledRelayRule {
 #[derive(Clone)]
 pub enum DomainMatcher {
     Exact(String),
-    Suffix(String),
+    /// `(domain, ".domain")`: the dotted form is precomputed so matching a
+    /// connection never allocates.
+    Suffix(String, String),
     Keyword(String),
     Regex(Regex),
 }
@@ -133,7 +135,7 @@ impl DomainMatcher {
             return Some(Self::Exact(v.to_ascii_lowercase()));
         }
         if let Some(v) = s.strip_prefix("domain:") {
-            return Some(Self::Suffix(v.to_ascii_lowercase()));
+            return Some(Self::suffix(v));
         }
         if let Some(v) = s.strip_prefix("regexp:") {
             return Regex::new(v).ok().map(Self::Regex);
@@ -142,18 +144,29 @@ impl DomainMatcher {
             return Some(Self::Keyword(v.to_ascii_lowercase()));
         }
         if let Some(v) = s.strip_prefix("*.") {
-            return Some(Self::Suffix(v.to_ascii_lowercase()));
+            return Some(Self::suffix(v));
         }
-        Some(Self::Suffix(s.to_ascii_lowercase()))
+        Some(Self::suffix(s))
+    }
+
+    fn suffix(v: &str) -> Self {
+        let d = v.to_ascii_lowercase();
+        let dotted = format!(".{d}");
+        Self::Suffix(d, dotted)
     }
 
     pub fn matches(&self, target: &str) -> bool {
-        let lower = target.to_ascii_lowercase();
+        self.matches_lower(&target.to_ascii_lowercase())
+    }
+
+    /// `target` must already be ASCII-lowercased (lowercase once, match many).
+    #[inline]
+    pub fn matches_lower(&self, lower: &str) -> bool {
         match self {
-            Self::Exact(e) => lower == *e,
-            Self::Suffix(s) => lower == *s || lower.ends_with(&format!(".{s}")),
-            Self::Keyword(k) => lower.contains(k),
-            Self::Regex(re) => re.is_match(&lower),
+            Self::Exact(e) => lower == e,
+            Self::Suffix(d, dotted) => lower == d || lower.ends_with(dotted.as_str()),
+            Self::Keyword(k) => lower.contains(k.as_str()),
+            Self::Regex(re) => re.is_match(lower),
         }
     }
 }
@@ -167,7 +180,9 @@ pub struct EgressTable {
 
 #[derive(Default)]
 struct RulesSnapshot {
-    domain_rules: Vec<Regex>,
+    /// All block-list regexes compiled into one automaton: one scan per
+    /// connection instead of one per rule.
+    domain_rules: Option<regex::RegexSet>,
     protocol_rules: Vec<String>,
     relay_rules: Vec<CompiledRelayRule>,
 }
@@ -220,7 +235,7 @@ pub enum LimitCheck {
     Allowed {
         bucket: Option<Arc<BucketHolder>>,
         guard: ConnGuard,
-        cancel: Arc<Notify>,
+        cancel: Arc<Cancel>,
     },
     Rejected(&'static str),
 }
@@ -271,11 +286,17 @@ impl NodeLimiter {
 
     pub fn update_rules(&self, rules: &NodeRules) {
         self.set_allow_bt(rules.allow_bt);
-        let domain_rules = rules
+        // Keep only patterns that compile on their own (same tolerance as before).
+        let valid: Vec<&String> = rules
             .regexp
             .iter()
-            .filter_map(|p| Regex::new(p).ok())
+            .filter(|p| Regex::new(p).is_ok())
             .collect();
+        let domain_rules = if valid.is_empty() {
+            None
+        } else {
+            regex::RegexSet::new(valid).ok()
+        };
         let protocol_rules = rules
             .protocol
             .iter()
@@ -329,58 +350,87 @@ impl NodeLimiter {
         })));
     }
 
-    /// Synchronize user policies and update active rate-limit buckets.
-    /// Sparse storage: users with no limits (0/0/0) and no active override consume 0 bytes,
-    /// and rate-limit buckets are created lazily on connection rather than upfront for offline users.
+    /// Full user-list sync: apply changed policies and drop users not in `users`.
     pub fn sync_users(&self, users: &[UserInfo]) {
+        self.apply_user_policies(users, true);
+    }
+
+    /// Delta sync (`sync.user.delta` add/update): only touches the given users.
+    pub fn upsert_user_policies(&self, users: &[UserInfo]) {
+        self.apply_user_policies(users, false);
+    }
+
+    /// Sparse + incremental:
+    /// - users with no limits (0/0/0) and no active override have no policy entry;
+    /// - buckets are created lazily on first connection, so only already-active
+    ///   holders are updated here;
+    /// - users whose limits did not change are skipped entirely (bucket state kept,
+    ///   no burst refill), so a sync costs O(changed) instead of O(all users).
+    fn apply_user_policies(&self, users: &[UserInfo], full: bool) {
         let now = now_unix();
-        let mut policies = self.policies.write();
-        let mut buckets = self.buckets.write();
-
-        let mut alive_uids: FxHashSet<i64> =
-            FxHashSet::with_capacity_and_hasher(users.len(), Default::default());
-        for u in users {
-            alive_uids.insert(u.id);
-            let has_base_limits = u.speed_limit > 0 || u.device_limit > 0 || u.conn_limit > 0;
-            let policy_opt = if let Some(existing) = policies.get_mut(&u.id) {
-                existing.speed_limit = u.speed_limit;
-                existing.device_limit = u.device_limit;
-                existing.conn_limit = u.conn_limit;
-                let has_override = (existing.dynamic_speed_limit > 0 && existing.dynamic_expire > now)
-                    || (existing.share_divisor > 1 && existing.share_expire > now);
-                if has_base_limits || has_override {
-                    Some(existing.clone())
-                } else {
-                    policies.remove(&u.id);
-                    None
-                }
-            } else if has_base_limits {
-                let p = UserPolicy {
-                    speed_limit: u.speed_limit,
-                    device_limit: u.device_limit,
-                    conn_limit: u.conn_limit,
-                    ..UserPolicy::default()
+        let mut changed: Vec<(i64, u64, u64, i64)> = Vec::new();
+        {
+            let mut policies = self.policies.write();
+            for u in users {
+                let has_base = u.speed_limit > 0 || u.device_limit > 0 || u.conn_limit > 0;
+                let spec = match policies.get_mut(&u.id) {
+                    Some(p) => {
+                        let has_override = (p.dynamic_speed_limit > 0 && p.dynamic_expire > now)
+                            || (p.share_divisor > 1 && p.share_expire > now);
+                        let same = p.speed_limit == u.speed_limit
+                            && p.device_limit == u.device_limit
+                            && p.conn_limit == u.conn_limit;
+                        if !has_base && !has_override {
+                            // Back to 0/0/0: drop the entry (no limits == absent).
+                            policies.remove(&u.id);
+                            if same {
+                                continue;
+                            }
+                            (self.node_speed_limit, 0, 0)
+                        } else if same {
+                            continue;
+                        } else {
+                            p.speed_limit = u.speed_limit;
+                            p.device_limit = u.device_limit;
+                            p.conn_limit = u.conn_limit;
+                            p.speed_buckets_spec(self.node_speed_limit, now)
+                        }
+                    }
+                    None if !has_base => continue,
+                    None => {
+                        let p = UserPolicy {
+                            speed_limit: u.speed_limit,
+                            device_limit: u.device_limit,
+                            conn_limit: u.conn_limit,
+                            ..UserPolicy::default()
+                        };
+                        let spec = p.speed_buckets_spec(self.node_speed_limit, now);
+                        policies.insert(u.id, p);
+                        spec
+                    }
                 };
-                policies.insert(u.id, p.clone());
-                Some(p)
-            } else {
-                None
-            };
-
-            // Only update already-active BucketHolders in-place; offline users create theirs lazily on connect.
-            if let Some(holder) = buckets.get(&u.id) {
-                let (base_mbps, ov_mbps, ov_exp) = match policy_opt {
-                    Some(p) => p.speed_buckets_spec(self.node_speed_limit, now),
-                    None => (self.node_speed_limit, 0, 0),
-                };
-                let base_b = TokenBucket::from_mbps(base_mbps, 0);
-                let ov_b = TokenBucket::from_mbps(ov_mbps, ov_exp);
-                holder.update(base_b, ov_b);
+                changed.push((u.id, spec.0, spec.1, spec.2));
+            }
+            if full {
+                let alive: FxHashSet<i64> = users.iter().map(|u| u.id).collect();
+                policies.retain(|uid, _| alive.contains(uid));
+                drop(policies);
+                self.buckets.write().retain(|uid, _| alive.contains(uid));
             }
         }
-
-        policies.retain(|uid, _| alive_uids.contains(uid));
-        buckets.retain(|uid, _| alive_uids.contains(uid));
+        if changed.is_empty() {
+            return;
+        }
+        // Only already-active holders; offline users create theirs lazily on connect.
+        let buckets = self.buckets.read();
+        for (uid, base_mbps, ov_mbps, ov_exp) in changed {
+            if let Some(holder) = buckets.get(&uid) {
+                holder.update(
+                    TokenBucket::from_mbps(base_mbps, 0),
+                    TokenBucket::from_mbps(ov_mbps, ov_exp),
+                );
+            }
+        }
     }
 
     /// Immediately remove policies & buckets for deleted UIDs (used by WS `sync.user.delta` remove).
@@ -396,9 +446,9 @@ impl NodeLimiter {
     pub fn update_speed_share(&self, uid: i64, divisor: u64, ttl_secs: i64) -> bool {
         let now = now_unix();
         let mut policies = self.policies.write();
-        let Some(p) = policies.get_mut(&uid) else {
-            return false;
-        };
+        // Sparse storage: a user with 0/0/0 limits has no entry but can still be
+        // subject to the node-wide limit, so the share must apply to them too.
+        let p = policies.entry(uid).or_default();
         let old_eff = p.effective_speed_limit(self.node_speed_limit, now).0;
         if divisor <= 1 || ttl_secs <= 0 {
             p.share_divisor = 0;
@@ -556,6 +606,8 @@ impl NodeLimiter {
         };
 
         // 3. Device limit & panel excess check
+        // A device newly admitted here; released again if the conn limit rejects below.
+        let mut new_dev: Option<String> = None;
         if counted {
             let alive = self.alive.read();
             let dev_key = device_key(ip, alive.ipv4_prefix);
@@ -596,6 +648,7 @@ impl NodeLimiter {
                 if !allowed_by_global && device_limit > 0 && known >= device_limit {
                     return LimitCheck::Rejected("device_limit");
                 }
+                new_dev = Some(dev_key.clone());
                 st.current.insert(dev_key, ip_str.clone());
             }
         }
@@ -608,13 +661,20 @@ impl NodeLimiter {
         };
 
         let conn_id = self.next_conn_id.fetch_add(1, Ordering::Relaxed);
-        let cancel = Arc::new(Notify::new());
+        let cancel = Arc::new(Cancel::new());
         {
             let mut conns = self.conns.lock();
             let table = conns.entry(uid).or_insert_with(|| UserConnTable {
                 conns: FxHashMap::default(),
             });
             if eff_conn_limit > 0 && table.conns.len() >= eff_conn_limit {
+                drop(conns);
+                if let Some(k) = new_dev {
+                    // Don't let a rejected connection occupy a device slot.
+                    if let Some(st) = self.devices.lock().get_mut(&uid) {
+                        st.current.remove(&k);
+                    }
+                }
                 self.push_violation(ViolationItem {
                     uid,
                     kind: "conn_limit".to_string(),
@@ -691,7 +751,7 @@ impl NodeLimiter {
 
     /// Force-close all live connections for `uid`.
     pub fn close_user_conns(&self, uid: i64) -> usize {
-        let cancels: Vec<Arc<Notify>> = {
+        let cancels: Vec<Arc<Cancel>> = {
             let mut conns = self.conns.lock();
             match conns.remove(&uid) {
                 Some(table) => table.conns.into_values().map(|c| c.cancel).collect(),
@@ -700,7 +760,7 @@ impl NodeLimiter {
         };
         let n = cancels.len();
         for c in cancels {
-            c.notify_waiters();
+            c.cancel();
         }
         n
     }
@@ -708,7 +768,7 @@ impl NodeLimiter {
     /// Force-close live connections for `uid` whose device key or raw IP is in `keys`.
     pub fn close_user_excess_conns(&self, uid: i64, keys: &HashSet<String>) -> usize {
         let prefix = self.alive.read().ipv4_prefix;
-        let cancels: Vec<Arc<Notify>> = {
+        let cancels: Vec<Arc<Cancel>> = {
             let mut conns = self.conns.lock();
             let Some(table) = conns.get_mut(&uid) else {
                 return 0;
@@ -731,7 +791,7 @@ impl NodeLimiter {
         };
         let n = cancels.len();
         for c in cancels {
-            c.notify_waiters();
+            c.cancel();
         }
         n
     }
@@ -754,7 +814,10 @@ impl NodeLimiter {
 
     pub fn check_domain_rule(&self, target: &str) -> bool {
         let rules = self.rules.load();
-        rules.domain_rules.iter().any(|re| re.is_match(target))
+        rules
+            .domain_rules
+            .as_ref()
+            .is_some_and(|set| set.is_match(target))
     }
 
     pub fn check_protocol_rule(&self, proto: &str) -> bool {
@@ -770,8 +833,12 @@ impl NodeLimiter {
 
     pub fn match_relay_outbound(&self, target: &str) -> Option<ParsedOutbound> {
         let rules = self.rules.load();
+        if rules.relay_rules.is_empty() {
+            return None;
+        }
+        let lower = target.to_ascii_lowercase();
         for r in &rules.relay_rules {
-            if r.matchers.iter().any(|m| m.matches(target)) {
+            if r.matchers.iter().any(|m| m.matches_lower(&lower)) {
                 return Some(r.outbound.clone());
             }
         }
@@ -877,5 +944,89 @@ pub fn device_key(ip: IpAddr, ipv4_prefix: u8) -> String {
             let segs = v6.segments();
             format!("{:x}:{:x}:{:x}:{:x}::/64", segs[0], segs[1], segs[2], segs[3])
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn u(id: i64, speed: u64, dev: usize, conn: usize) -> UserInfo {
+        UserInfo {
+            id,
+            uuid: format!("00000000-0000-0000-0000-{id:012}"),
+            speed_limit: speed,
+            device_limit: dev,
+            conn_limit: conn,
+        }
+    }
+
+    fn active_bucket(l: &NodeLimiter, uid: i64) -> Option<Arc<TokenBucket>> {
+        l.buckets.read().get(&uid).and_then(|h| h.active())
+    }
+
+    #[test]
+    fn sync_keeps_unchanged_buckets_and_rebuilds_changed() {
+        let l = NodeLimiter::new(&LimitConfig::default());
+        l.sync_users(&[u(1, 100, 0, 0), u(2, 50, 0, 0), u(3, 0, 0, 0)]);
+        // Buckets are lazy: nothing exists until a user connects.
+        assert!(l.buckets.read().is_empty());
+        assert!(!l.policies.read().contains_key(&3), "0/0/0 users are not stored");
+        let ip: IpAddr = "1.1.1.1".parse().unwrap();
+        let _guards: Vec<_> = (1..=3).map(|uid| l.check_and_register(uid, ip, false)).collect();
+        let b1 = active_bucket(&l, 1).unwrap();
+        let b2 = active_bucket(&l, 2).unwrap();
+
+        // Full sync with user 1 unchanged, user 2 changed, user 3 new.
+        l.sync_users(&[u(1, 100, 0, 0), u(2, 20, 0, 0), u(3, 10, 0, 0)]);
+        assert!(Arc::ptr_eq(&b1, &active_bucket(&l, 1).unwrap()), "unchanged user keeps bucket state");
+        assert!(!Arc::ptr_eq(&b2, &active_bucket(&l, 2).unwrap()));
+        assert!(active_bucket(&l, 3).is_some());
+
+        // Delta touches only the listed user and removes nobody.
+        l.upsert_user_policies(&[u(3, 5, 0, 0)]);
+        assert!(Arc::ptr_eq(&b1, &active_bucket(&l, 1).unwrap()));
+        assert!(l.policies.read().contains_key(&2));
+
+        // Full sync drops missing users.
+        l.sync_users(&[u(1, 100, 0, 0)]);
+        assert!(!l.policies.read().contains_key(&2));
+        assert!(!l.buckets.read().contains_key(&3));
+    }
+
+    #[test]
+    fn conn_limit_rejection_releases_device_slot() {
+        let l = NodeLimiter::new(&LimitConfig::default());
+        l.sync_users(&[u(1, 0, 2, 1)]); // 2 devices, 1 connection
+        let a: IpAddr = "1.1.1.1".parse().unwrap();
+        let b: IpAddr = "2.2.2.2".parse().unwrap();
+        let c: IpAddr = "3.3.3.3".parse().unwrap();
+        let g = match l.check_and_register(1, a, true) {
+            LimitCheck::Allowed { guard, .. } => guard,
+            LimitCheck::Rejected(r) => panic!("{r}"),
+        };
+        // Device b rejected by the conn limit must not consume the second device slot.
+        assert!(matches!(l.check_and_register(1, b, true), LimitCheck::Rejected("conn_limit")));
+        drop(g);
+        assert!(matches!(l.check_and_register(1, c, true), LimitCheck::Allowed { .. }));
+    }
+
+    #[test]
+    fn matchers_and_regex_set() {
+        let s = DomainMatcher::compile("domain:Example.com").unwrap();
+        assert!(s.matches("example.com"));
+        assert!(s.matches("WWW.example.COM"));
+        assert!(!s.matches("badexample.com"));
+        assert!(DomainMatcher::compile("full:a.b").unwrap().matches("A.B"));
+        assert!(DomainMatcher::compile("keyword:tube").unwrap().matches("youtube.com"));
+
+        let l = NodeLimiter::new(&LimitConfig::default());
+        l.update_rules(&NodeRules {
+            regexp: vec!["(bad".into(), r"(^|\.)blocked\.com$".into(), "torrent".into()],
+            ..Default::default()
+        });
+        assert!(l.check_domain_rule("x.blocked.com"));
+        assert!(l.check_domain_rule("mytorrent.site"));
+        assert!(!l.check_domain_rule("example.com"));
     }
 }

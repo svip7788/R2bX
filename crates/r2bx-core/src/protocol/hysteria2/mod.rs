@@ -15,8 +15,9 @@ use parking_lot::Mutex;
 use quinn::crypto::rustls::QuicServerConfig;
 use quinn::{Connection, Endpoint, EndpointConfig, ServerConfig, TransportConfig, VarInt};
 use rustc_hash::FxHashMap;
-use tokio::io::AsyncWriteExt;
-use tokio::sync::{mpsc, Notify, RwLock};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::{mpsc, RwLock};
+use r2bx_common::cancel::Cancel;
 use tokio::task::JoinHandle;
 use tracing::{debug, warn};
 
@@ -32,7 +33,7 @@ use r2bx_common::types::Hysteria2Config;
 use r2bx_common::user_table::{UserSlot, UserTable};
 
 use crate::cert::build_tls_server_config;
-use crate::copy::DEFAULT_CONN_IDLE;
+use crate::copy::{Activity, DEFAULT_CONN_IDLE};
 use crate::outbound::{
     bind_quic_udp_socket, bind_udp, dial_tcp, resolve_dest, send_udp_to, DialConfig,
 };
@@ -55,6 +56,13 @@ const UDP_SESSION_IDLE: Duration = Duration::from_secs(60);
 const MAX_UDP_SESSIONS_PER_CONN: usize = 512;
 const MAX_H3_HEADER_FRAME: usize = 32 * 1024;
 const MAX_UNAUTH_STREAMS: u32 = 8;
+/// Unauthenticated connections are closed after this long (keep-alive would
+/// otherwise keep them open forever).
+const AUTH_TIMEOUT: Duration = Duration::from_secs(10);
+/// Concurrent bidi streams granted before auth (the /auth request plus a few
+/// pipelined TCP requests). Raised to `MAX_BIDI_STREAMS` once authenticated.
+const PRE_AUTH_BIDI_STREAMS: u32 = 8;
+const MAX_BIDI_STREAMS: u32 = 1024;
 const STATUS_AUTH_OK: u16 = 233;
 const H3_ERR_NO_ERROR: u32 = 0x100;
 
@@ -73,13 +81,18 @@ fn build_transport_config(target_bps: Arc<AtomicU64>) -> Arc<TransportConfig> {
     let mut tc = TransportConfig::default();
     tc.max_idle_timeout(Some(VarInt::from_u32(60_000).into()));
     tc.keep_alive_interval(Some(Duration::from_secs(20)));
-    tc.max_concurrent_bidi_streams(VarInt::from_u32(1024));
+    tc.max_concurrent_bidi_streams(VarInt::from_u32(PRE_AUTH_BIDI_STREAMS));
     tc.max_concurrent_uni_streams(VarInt::from_u32(16));
     tc.datagram_receive_buffer_size(Some(2 * 1024 * 1024));
     tc.datagram_send_buffer_size(2 * 1024 * 1024);
-    // 8 MiB stream / 20 MiB connection receive windows for high-BDP links
-    tc.stream_receive_window(VarInt::from_u32(8 * 1024 * 1024));
-    tc.receive_window(VarInt::from_u32(20 * 1024 * 1024));
+    // Receive windows only bound *client upload* (client→server) data we may
+    // have to buffer. A rate-limited user, or a target that reads slowly, leaves
+    // up to the full window queued in server memory per connection: at 20 MiB
+    // that was ~2 GiB for 100 such users. 10 MiB / 4 MiB still allows ~400 /
+    // ~160 Mbit/s upload per connection / stream at 200 ms RTT. Download speed
+    // is governed by the client's windows and Brutal, unaffected by these.
+    tc.stream_receive_window(VarInt::from_u32(4 * 1024 * 1024));
+    tc.receive_window(VarInt::from_u32(10 * 1024 * 1024));
     tc.congestion_controller_factory(Arc::new(BrutalFactory::new(target_bps)));
     Arc::new(tc)
 }
@@ -93,7 +106,7 @@ pub async fn spawn_server(
     dial_cfg: DialConfig,
     users: Arc<UserTable>,
     limiter: Arc<NodeLimiter>,
-    shutdown: Arc<Notify>,
+    shutdown: Arc<Cancel>,
 ) -> Result<JoinHandle<()>> {
     let tls_cfg = build_tls_server_config(&options.cert_config, vec![b"h3".to_vec()])
         .with_context(|| format!("build Hysteria2 TLS config for {tag}"))?;
@@ -151,7 +164,7 @@ pub async fn spawn_server(
     let task = tokio::spawn(async move {
         loop {
             tokio::select! {
-                _ = shutdown.notified() => {
+                _ = shutdown.cancelled() => {
                     endpoint.close(VarInt::from_u32(H3_ERR_NO_ERROR), b"shutdown");
                     break;
                 }
@@ -231,6 +244,23 @@ async fn handle_quic_conn(
     }));
     let unauth_attempts = Arc::new(AtomicU32::new(0));
 
+    // Auth deadline: without it a peer that never authenticates (but ACKs our
+    // keep-alives) holds the connection and its stream buffers indefinitely.
+    {
+        let conn = conn.clone();
+        let auth_state = auth_state.clone();
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = conn.closed() => {}
+                _ = tokio::time::sleep(AUTH_TIMEOUT) => {
+                    if auth_state.read().await.user.is_none() {
+                        conn.close(VarInt::from_u32(H3_ERR_NO_ERROR), b"auth timeout");
+                    }
+                }
+            }
+        });
+    }
+
     // 3. Accept bidirectional streams (HTTP/3 /auth requests AND Hysteria2 0x401 TCP streams).
     while let Ok((mut send, mut recv)) = conn.accept_bi().await {
         let conn_c = conn.clone();
@@ -248,8 +278,12 @@ async fn handle_quic_conn(
 
             match first {
                 H3_FRAME_HEADERS => {
-                    handle_h3_request(send, recv, conn_c, peer, auth_c, bps_c, unauth_c, cfg_c)
-                        .await;
+                    // Whole request (length, header block, response) is bounded.
+                    let _ = tokio::time::timeout(
+                        HANDSHAKE_TIMEOUT,
+                        handle_h3_request(send, recv, conn_c, peer, auth_c, bps_c, unauth_c, cfg_c),
+                    )
+                    .await;
                 }
                 FRAME_TYPE_TCP_REQUEST => {
                     let user = auth_c.read().await.user.clone();
@@ -294,9 +328,15 @@ async fn handle_h3_request(
     if frame_len == 0 || frame_len > MAX_H3_HEADER_FRAME {
         return;
     }
-    let mut header_block = vec![0u8; frame_len];
-    if recv.read_exact(&mut header_block).await.is_err() {
-        return;
+    // Don't trust the declared length for allocation: grow only as bytes arrive.
+    let mut header_block = Vec::with_capacity(frame_len.min(1024));
+    match (&mut recv)
+        .take(frame_len as u64)
+        .read_to_end(&mut header_block)
+        .await
+    {
+        Ok(n) if n == frame_len => {}
+        _ => return,
     }
     let Ok(headers) = decode_qpack_headers(&header_block) else {
         return;
@@ -340,6 +380,7 @@ async fn handle_h3_request(
                 }
 
                 st.user = Some(user.clone());
+                conn.set_max_concurrent_bi_streams(VarInt::from_u32(MAX_BIDI_STREAMS));
                 if !st.udp_started {
                     st.udp_started = true;
                     let udp_conn = conn.clone();
@@ -426,6 +467,12 @@ async fn handle_tcp_stream(
             return;
         }
     };
+    if !cfg.users.is_current(&user) {
+        // Removed or password reset after this QUIC connection authenticated.
+        drop(guard);
+        conn.close(VarInt::from_u32(H3_ERR_NO_ERROR), b"credential revoked");
+        return;
+    }
 
     // 3. Immediately respond TCPResponse OK so the client starts sending application data
     //    (needed for SNI/HTTP/BT sniffing & HTTP latency probes).
@@ -438,7 +485,7 @@ async fn handle_tcp_stream(
     if !cfg.disable_sniffing || dest.port == PROBE_PORT {
         let mut pbuf = PooledBuf::acquire();
         let peek = tokio::select! {
-            _ = cancel.notified() => return,
+            _ = cancel.cancelled() => return,
             res = tokio::time::timeout(SNIFF_TIMEOUT, recv.read(&mut pbuf)) => res,
         };
         match peek {
@@ -506,7 +553,7 @@ async fn handle_tcp_stream(
                         break;
                     }
                     let next = tokio::select! {
-                        _ = cancel.notified() => break,
+                        _ = cancel.cancelled() => break,
                         r = tokio::time::timeout(Duration::from_secs(30), recv.read_chunk(4096, true)) => r,
                     };
                     match next {
@@ -533,7 +580,7 @@ async fn handle_tcp_stream(
 
     // 5. Dial outbound TCP
     let tcp = tokio::select! {
-        _ = cancel.notified() => return,
+        _ = cancel.cancelled() => return,
         res = dial_tcp(&dest, &cfg.dial_cfg, override_outbound.as_ref()) => match res {
             Ok(s) => s,
             Err(e) => {
@@ -560,25 +607,29 @@ async fn handle_tcp_stream(
     //    - Uplink uses `recv.read_chunk()` (zero-copy from Quinn, 0 bytes held when idle!)
     //    - Downlink uses `pump_tcp_readable()` (buffer-on-read, 0 bytes held when idle, no mutex!)
     let _guard: ConnGuard = guard;
-    let done = Arc::new(Notify::new());
+    let done = Arc::new(Cancel::new());
     let up_done = done.clone();
     let up_cancel = cancel.clone();
     let up_user = user.clone();
     let up_bucket = bucket.clone();
+    // Connection-level idle (both directions), enforced by the downlink loop.
+    let act = Activity::new();
+    let up_act = act.clone();
 
     let up_task = tokio::spawn(async move {
         loop {
             let res = tokio::select! {
-                _ = up_cancel.notified() => break,
-                _ = up_done.notified() => break,
-                r = tokio::time::timeout(DEFAULT_CONN_IDLE, recv.read_chunk(16 * 1024, true)) => r,
+                _ = up_cancel.cancelled() => break,
+                _ = up_done.cancelled() => break,
+                r = recv.read_chunk(16 * 1024, true) => r,
             };
             match res {
-                Ok(Ok(Some(chunk))) => {
+                Ok(Some(chunk)) => {
                     let n = chunk.bytes.len();
                     if n == 0 {
                         continue;
                     }
+                    up_act.touch();
                     up_user.add_up(n as u64);
                     if let Some(bh) = &up_bucket {
                         bh.wait(n).await;
@@ -587,22 +638,25 @@ async fn handle_tcp_stream(
                         break;
                     }
                 }
-                Ok(Ok(None)) => {
+                Ok(None) => {
                     let _ = tcp_wr.shutdown().await;
                     break;
                 }
-                _ => break,
+                Err(_) => break,
             }
         }
     });
 
     // Downlink: buffer-on-read + zero-Vec-copy directly into Quinn SendStream
+    let idle = act.idle(DEFAULT_CONN_IDLE);
+    tokio::pin!(idle);
     loop {
         tokio::select! {
             biased;
-            _ = cancel.notified() => break,
-            r = tokio::time::timeout(DEFAULT_CONN_IDLE, tcp_rd.readable()) => {
-                if !matches!(r, Ok(Ok(()))) {
+            _ = cancel.cancelled() => break,
+            _ = &mut idle => break,
+            r = tcp_rd.readable() => {
+                if r.is_err() {
                     break;
                 }
             }
@@ -614,6 +668,7 @@ async fn handle_tcp_stream(
             Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => continue,
             Err(_) => break,
         };
+        act.touch();
         user.add_down(n as u64);
         if let Some(bh) = &bucket {
             bh.wait(n).await;
@@ -623,8 +678,8 @@ async fn handle_tcp_stream(
         }
     }
 
-    done.notify_waiters();
-    let _ = up_task.await;
+    done.cancel();
+    crate::copy::join_or_abort(up_task, crate::copy::RELAY_TASK_GRACE).await;
     let _ = send.finish();
 }
 
@@ -632,7 +687,7 @@ struct UdpSession {
     tx: mpsc::Sender<(Destination, Vec<u8>)>,
     defragger: Defragger,
     last_active: Instant,
-    cancel: Arc<Notify>,
+    cancel: Arc<Cancel>,
 }
 
 async fn run_udp_datagram_loop(
@@ -658,7 +713,7 @@ async fn run_udp_datagram_loop(
             let mut map = clean_sessions.lock();
             map.retain(|_, s| {
                 if now.duration_since(s.last_active) > UDP_SESSION_IDLE || s.tx.is_closed() {
-                    s.cancel.notify_waiters();
+                    s.cancel.cancel();
                     false
                 } else {
                     true
@@ -705,6 +760,11 @@ async fn run_udp_datagram_loop(
                             continue;
                         }
                     };
+                if !cfg.users.is_current(&user) {
+                    drop(guard);
+                    conn.close(VarInt::from_u32(H3_ERR_NO_ERROR), b"credential revoked");
+                    break;
+                }
 
                 let (tx, rx) = mpsc::channel::<(Destination, Vec<u8>)>(128);
                 map.insert(
@@ -751,7 +811,7 @@ async fn run_udp_datagram_loop(
     cleaner.abort();
     let mut map = sessions.lock();
     for (_, s) in map.drain() {
-        s.cancel.notify_waiters();
+        s.cancel.cancel();
     }
 }
 
@@ -763,7 +823,7 @@ async fn run_udp_session_worker(
     user: Arc<UserSlot>,
     bucket: Option<Arc<BucketHolder>>,
     _guard: ConnGuard,
-    cancel: Arc<Notify>,
+    cancel: Arc<Cancel>,
     cfg: Arc<SharedCfg>,
     mut rx: mpsc::Receiver<(Destination, Vec<u8>)>,
 ) {
@@ -785,15 +845,15 @@ async fn run_udp_session_worker(
     let down_user = user.clone();
     let down_bucket = bucket.clone();
     let down_cancel = cancel.clone();
-    let done = Arc::new(Notify::new());
+    let done = Arc::new(Cancel::new());
     let down_done = done.clone();
 
     let down_task = tokio::spawn(async move {
         let mut next_pkt_id: u16 = 1;
         loop {
             let ready = tokio::select! {
-                _ = down_cancel.notified() => break,
-                _ = down_done.notified() => break,
+                _ = down_cancel.cancelled() => break,
+                _ = down_done.cancelled() => break,
                 r = tokio::time::timeout(UDP_SESSION_IDLE, down_sock.readable()) => r,
             };
             match ready {
@@ -848,7 +908,7 @@ async fn run_udp_session_worker(
     // Uplink UDP packets
     loop {
         let next = tokio::select! {
-            _ = cancel.notified() => break,
+            _ = cancel.cancelled() => break,
             r = tokio::time::timeout(UDP_SESSION_IDLE, rx.recv()) => r,
         };
         let Ok(Some((dest, payload))) = next else {
@@ -876,8 +936,8 @@ async fn run_udp_session_worker(
         }
     }
 
-    done.notify_waiters();
-    let _ = down_task.await;
+    done.cancel();
+    crate::copy::join_or_abort(down_task, crate::copy::RELAY_TASK_GRACE).await;
 }
 
 fn parse_host_port(addr: &str) -> Option<Destination> {

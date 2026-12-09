@@ -297,12 +297,18 @@ impl RunningRuntime {
         Ok(())
     }
 
+    /// Close everything in parallel: each node does a bounded final traffic flush,
+    /// and doing them one after another could exceed systemd's stop timeout.
     async fn close_all(mut self) {
+        let mut closing = Vec::new();
         for (_, (_, mgr)) in self.machines.drain() {
-            mgr.close().await;
+            closing.push(tokio::spawn(mgr.close()));
         }
         for (_, (_, ctrl)) in self.nodes.drain() {
-            ctrl.close().await;
+            closing.push(tokio::spawn(ctrl.close()));
+        }
+        for h in closing {
+            let _ = h.await;
         }
     }
 }

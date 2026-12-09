@@ -6,7 +6,7 @@ use anyhow::{anyhow, bail, Result};
 use base64::Engine as _;
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{lookup_host, TcpSocket, TcpStream, UdpSocket};
+use tokio::net::{TcpSocket, TcpStream, UdpSocket};
 
 use r2bx_common::addr::{Destination, Host};
 use r2bx_common::outbound::ParsedOutbound;
@@ -52,13 +52,11 @@ pub async fn resolve_dest(dest: &Destination, strategy: DnsStrategy) -> Result<S
     match &dest.host {
         Host::Ip(ip) => Ok(SocketAddr::new(*ip, dest.port)),
         Host::Domain(domain) => {
-            let mut addrs: Vec<SocketAddr> = lookup_host((domain.as_str(), dest.port))
+            let ips = crate::dns::resolve(domain)
                 .await
-                .map_err(|e| anyhow!("resolve {domain}: {e}"))?
-                .collect();
-            if addrs.is_empty() {
-                bail!("no DNS records for {domain}");
-            }
+                .map_err(|e| anyhow!("{e}"))?;
+            let mut addrs: Vec<SocketAddr> =
+                ips.iter().map(|ip| SocketAddr::new(*ip, dest.port)).collect();
             match strategy {
                 DnsStrategy::ForceIPv4 => addrs
                     .into_iter()

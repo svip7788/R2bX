@@ -49,6 +49,37 @@ fn build_vless_req(uuid: &[u8; 16], flow: &str, cmd: u8, dest: SocketAddr) -> Ve
     out
 }
 
+/// VLESS request with Vision flow whose first payload is padded and immediately
+/// ends padding (what an xray client sends for non-TLS inner traffic).
+fn build_vision_req(uuid: &[u8; 16], dest: SocketAddr, payload: &[u8]) -> Vec<u8> {
+    let mut req = build_vless_req(uuid, "xtls-rprx-vision", CMD_TCP, dest);
+    let f = VisionTlsFilter {
+        packets_remaining: 0,
+        ..Default::default()
+    };
+    let mut padder = VisionPadder::new(*uuid);
+    req.extend_from_slice(&padder.pad(payload, &f));
+    req
+}
+
+/// Read exactly `n` unpadded bytes from a Vision downlink.
+async fn read_vision_exact(
+    rd: &mut r2bx_core::protocol::vless::reality::RealityReadHalf,
+    unpadder: &mut VisionUnpadder,
+    n: usize,
+) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut tmp = [0u8; 4096];
+    while out.len() < n {
+        let k = rd.read_chunk(&mut tmp).await.unwrap();
+        assert!(k > 0, "unexpected EOF");
+        let (u, _) = unpadder.unpad(&tmp[..k]);
+        out.extend_from_slice(&u);
+    }
+    assert_eq!(out.len(), n);
+    out
+}
+
 #[tokio::test]
 async fn vless_reality_x25519_mlkem768_vision_udp_and_fallback_e2e() {
     // 1. Upstream TCP echo server
@@ -184,16 +215,15 @@ async fn vless_reality_x25519_mlkem768_vision_udp_and_fallback_e2e() {
                 .await
                 .unwrap();
 
-        let mut req = build_vless_req(&user_uuid, "", CMD_TCP, echo_tcp_addr);
-        req.extend_from_slice(b"hello-reality-x25519!");
+        let req = build_vision_req(&user_uuid, echo_tcp_addr, b"hello-reality-x25519!");
         wr.write_all_data(&req).await.unwrap();
 
         let mut resp_hdr = [0u8; 2];
         rd.read_exact_bytes(&mut resp_hdr).await.unwrap();
         assert_eq!(resp_hdr, [0x00, 0x00]);
 
-        let mut echo = [0u8; 21];
-        rd.read_exact_bytes(&mut echo).await.unwrap();
+        let mut unpadder = VisionUnpadder::new(user_uuid);
+        let echo = read_vision_exact(&mut rd, &mut unpadder, 21).await;
         assert_eq!(&echo, b"hello-reality-x25519!");
     }
 
@@ -205,16 +235,15 @@ async fn vless_reality_x25519_mlkem768_vision_udp_and_fallback_e2e() {
                 .await
                 .unwrap();
 
-        let mut req = build_vless_req(&user_uuid, "", CMD_TCP, echo_tcp_addr);
-        req.extend_from_slice(b"hello-reality-mlkem768!");
+        let req = build_vision_req(&user_uuid, echo_tcp_addr, b"hello-reality-mlkem768!");
         wr.write_all_data(&req).await.unwrap();
 
         let mut resp_hdr = [0u8; 2];
         rd.read_exact_bytes(&mut resp_hdr).await.unwrap();
         assert_eq!(resp_hdr, [0x00, 0x00]);
 
-        let mut echo = [0u8; 23];
-        rd.read_exact_bytes(&mut echo).await.unwrap();
+        let mut unpadder = VisionUnpadder::new(user_uuid);
+        let echo = read_vision_exact(&mut rd, &mut unpadder, 23).await;
         assert_eq!(&echo, b"hello-reality-mlkem768!");
     }
 
@@ -414,22 +443,20 @@ async fn vless_reality_x25519_mlkem768_vision_udp_and_fallback_e2e() {
                 .await
                 .unwrap();
 
-        let mut req = build_vless_req(&user_uuid, "", CMD_TCP, echo_tcp_addr);
-        req.extend_from_slice(b"before-ku");
+        let req = build_vision_req(&user_uuid, echo_tcp_addr, b"before-ku");
         wr.write_all_data(&req).await.unwrap();
 
         let mut resp_hdr = [0u8; 2];
         rd.read_exact_bytes(&mut resp_hdr).await.unwrap();
         assert_eq!(resp_hdr, [0x00, 0x00]);
-        let mut b1 = [0u8; 9];
-        rd.read_exact_bytes(&mut b1).await.unwrap();
+        let mut unpadder = VisionUnpadder::new(user_uuid);
+        let b1 = read_vision_exact(&mut rd, &mut unpadder, 9).await;
         assert_eq!(&b1, b"before-ku");
 
         // Rotate client write key via RFC 8446 KeyUpdate and keep sending!
         wr.send_key_update().await.unwrap();
         wr.write_all_data(b"after-key-update!").await.unwrap();
-        let mut b2 = [0u8; 17];
-        rd.read_exact_bytes(&mut b2).await.unwrap();
+        let b2 = read_vision_exact(&mut rd, &mut unpadder, 17).await;
         assert_eq!(&b2, b"after-key-update!");
     }
 

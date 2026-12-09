@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use parking_lot::Mutex;
-use tokio::sync::Notify;
+use r2bx_common::cancel::Cancel;
 use tokio::task::JoinHandle;
 use tracing::info;
 
@@ -27,14 +27,14 @@ pub struct NodeHandle {
     pub listen_addr: SocketAddr,
     pub users: Arc<UserTable>,
     pub limiter: Arc<NodeLimiter>,
-    shutdown: Arc<Notify>,
+    shutdown: Arc<Cancel>,
     task: JoinHandle<()>,
 }
 
 impl NodeHandle {
     /// Gracefully signal the listener loop to exit and wait for its bound socket to drop.
     pub async fn stop(mut self) {
-        self.shutdown.notify_one();
+        self.shutdown.cancel();
         if tokio::time::timeout(STOP_WAIT_TIMEOUT, &mut self.task)
             .await
             .is_err()
@@ -48,6 +48,10 @@ impl NodeHandle {
 /// Core multi-node proxy engine (single process, zero GC).
 pub struct Engine {
     nodes: Mutex<HashMap<String, NodeHandle>>,
+    /// User tables of stopped nodes, kept so a node restarted under the same tag
+    /// (controller restart, failed rebuild retry) inherits unreported traffic and
+    /// the counters still referenced by draining connections.
+    retired_tables: Mutex<HashMap<String, Arc<UserTable>>>,
 }
 
 impl Engine {
@@ -55,6 +59,7 @@ impl Engine {
         crate::cert::init_crypto_provider();
         Arc::new(Self {
             nodes: Mutex::new(HashMap::new()),
+            retired_tables: Mutex::new(HashMap::new()),
         })
     }
 
@@ -140,6 +145,11 @@ impl Engine {
             Self::prevalidate_config(&tag, info, options)?;
             let old = self.nodes.lock().remove(&tag);
             if let Some(old) = old {
+                // If the restart below fails, the table (unreported traffic) must
+                // survive for the retry.
+                self.retired_tables
+                    .lock()
+                    .insert(tag.clone(), old.users.clone());
                 old.stop().await;
             }
         }
@@ -149,8 +159,14 @@ impl Engine {
             ProtocolConfig::Hysteria2(_) => AuthIndexKind::Password,
             ProtocolConfig::Vless(_) => AuthIndexKind::Uuid16,
         };
-        let users = existing_users.unwrap_or_else(|| Arc::new(UserTable::new_for(auth_kind)));
-        let shutdown = Arc::new(Notify::new());
+        // Reuse the live node's table, else the one parked by `del_node` / a failed
+        // rebuild. A table built for another protocol's auth index cannot
+        // authenticate this protocol's clients, so it is only reused when it matches.
+        let users = existing_users
+            .or_else(|| self.retired_tables.lock().get(&tag).cloned())
+            .filter(|t| matches!(t.kind(), AuthIndexKind::All) || t.kind() == auth_kind)
+            .unwrap_or_else(|| Arc::new(UserTable::new_for(auth_kind)));
+        let shutdown = Arc::new(Cancel::new());
 
         let task = match &info.protocol {
             ProtocolConfig::AnyTls(cfg) => {
@@ -210,6 +226,7 @@ impl Engine {
             shutdown,
             task,
         };
+        self.retired_tables.lock().remove(&tag);
         let replaced = self.nodes.lock().insert(tag, handle);
         // If we migrated to a different listen address, stop the old listener AFTER the new one is live.
         if let Some(old) = replaced {
@@ -224,6 +241,11 @@ impl Engine {
     pub async fn del_node(&self, tag: &str) {
         let handle = self.nodes.lock().remove(tag);
         if let Some(handle) = handle {
+            // Park the table: a node restarted under the same tag inherits unreported
+            // traffic and the counters still referenced by draining connections.
+            self.retired_tables
+                .lock()
+                .insert(tag.to_string(), handle.users.clone());
             handle.stop().await;
             info!(tag = %tag, "rust core: node stopped");
         }
@@ -249,21 +271,14 @@ impl Engine {
         let Some(h) = guard.get(tag) else {
             bail!("node not found: {tag}");
         };
-        let added = h.users.upsert_users(users);
-        // Sync full user list into limiter policies
-        let snap = h.users.load();
-        let all: Vec<UserInfo> = snap
-            .by_uid
-            .values()
-            .map(|s| UserInfo {
-                id: s.uid,
-                uuid: s.uuid.to_string(),
-                speed_limit: s.speed_limit,
-                device_limit: s.device_limit,
-                conn_limit: s.conn_limit,
-            })
-            .collect();
-        h.limiter.sync_users(&all);
+        let (added, rekeyed) = h.users.upsert_users(users);
+        // Delta only: O(len(users)), never a rebuild of every user's policy/bucket.
+        h.limiter.upsert_user_policies(users);
+        let limiter = h.limiter.clone();
+        drop(guard);
+        for uid in rekeyed {
+            limiter.close_user_conns(uid);
+        }
         Ok(added)
     }
 

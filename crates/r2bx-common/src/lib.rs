@@ -1,5 +1,6 @@
 pub mod addr;
 pub mod buf_pool;
+pub mod cancel;
 pub mod config;
 pub mod limiter;
 pub mod outbound;

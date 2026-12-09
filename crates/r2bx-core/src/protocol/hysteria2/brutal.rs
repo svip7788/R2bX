@@ -9,7 +9,15 @@ use quinn_proto::RttEstimator;
 const PKT_INFO_SLOTS: usize = 5;
 const MIN_SAMPLE_COUNT: u64 = 50;
 const MIN_ACK_RATE: f64 = 0.8;
-const CWND_MULTIPLIER: f64 = 2.0;
+/// Reference Hysteria (quic-go) enforces the rate with its own pacer at
+/// `bps / ack_rate` and uses `2 × BDP` only as headroom. Quinn has no pluggable
+/// pacer: it paces at `1.25 × cwnd / srtt` and caps in-flight at `cwnd`, so the
+/// window *is* the rate limit. With 2.0 we sent ≈ 2 × target / ack_rate (up to
+/// 2.5× the configured bandwidth), which on a link near capacity causes loss,
+/// which Brutal answers with an even larger window: a retransmission spiral that
+/// burns bandwidth and CPU. 1.0 makes `cwnd / srtt = bps / ack_rate`, matching
+/// the reference sending rate.
+const CWND_MULTIPLIER: f64 = 1.0;
 
 #[derive(Clone, Copy, Default)]
 struct PktSlot {
@@ -210,12 +218,12 @@ mod tests {
             ack_rate: 1.0,
             last_rtt: Duration::from_millis(100),
         };
-        // 10 MB/s * 0.1s * 2 / 1.0 = 2_000_000
-        assert_eq!(ctrl.window(), 2_000_000);
-        // 20% loss -> ack_rate = 0.8 -> cwnd = 2_500_000
+        // 10 MB/s * 0.1s / 1.0 = 1_000_000: window / rtt == target rate
+        assert_eq!(ctrl.window(), 1_000_000);
+        // 20% loss -> ack_rate = 0.8 -> cwnd = 1_250_000 (rate = bps / ack_rate)
         ctrl.record_slot(now, 80, 20);
         assert!((ctrl.ack_rate - 0.8).abs() < 1e-6);
-        assert_eq!(ctrl.window(), 2_500_000);
+        assert_eq!(ctrl.window(), 1_250_000);
         // 50% loss -> clamped to 0.8
         ctrl.record_slot(now + Duration::from_secs(1), 50, 50);
         assert!((ctrl.ack_rate - 0.8).abs() < 1e-6);

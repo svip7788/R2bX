@@ -304,11 +304,11 @@ install_R2bX() {
     local zip_path="${stage_dir}/${asset}"
     local extract_dir="${stage_dir}/files"
     local downloaded=false
+    local expected_panel=""
 
     # 优先尝试面板缓存（自带强 SHA256 校验）
     if [[ -n "$panel_url" ]]; then
         local panel_zip="${panel_url%/}/downloads/r2bx/${last_version}/${asset}"
-        local expected_panel=""
         expected_panel=$(curl -fsSL --connect-timeout 8 --max-time 15 "${panel_zip}.sha256" 2>/dev/null | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')
         if [[ "$expected_panel" =~ ^[0-9a-f]{64}$ ]] \
             && curl -fsSL --connect-timeout 10 --max-time 180 -o "$zip_path" "$panel_zip" \
@@ -324,6 +324,17 @@ install_R2bX() {
         expected_sha=$(fetch_official_sha256 "$last_version" "$asset") || true
         if [[ -n "$expected_sha" ]]; then
             echo -e "${gray}已获取官方 SHA256: ${expected_sha:0:16}...${plain}"
+        elif [[ "$expected_panel" =~ ^[0-9a-f]{64}$ ]]; then
+            # GitHub 不可达，但面板给出了校验值：用它校验镜像下载
+            expected_sha="$expected_panel"
+            echo -e "${gray}使用面板提供的 SHA256: ${expected_sha:0:16}...${plain}"
+        elif [[ "${R2BX_INSECURE_SKIP_VERIFY:-}" == "1" ]]; then
+            echo -e "${yellow}警告：无法获取 SHA256，已按 R2BX_INSECURE_SKIP_VERIFY=1 跳过校验${plain}"
+        else
+            # 镜像不可信，且二进制以 root 运行：没有校验值就拒绝安装
+            echo -e "${red}无法从 github.com 获取 ${asset} 的 SHA256，拒绝安装未校验的二进制（现有服务未受影响）${plain}"
+            echo -e "${red}可使用 --panel 从面板缓存安装，或确认风险后设置 R2BX_INSECURE_SKIP_VERIFY=1 重试${plain}"
+            exit 1
         fi
         for mirror in "" \
             "https://edgeone.gh-proxy.com/" \
@@ -370,7 +381,7 @@ install_R2bX() {
     fi
     install -m 755 "${extract_dir}/R2bX" /usr/local/R2bX/R2bX.new
     mv -f /usr/local/R2bX/R2bX.new /usr/local/R2bX/R2bX
-    for extra in README.md LICENSE config.json 99-r2bx-performance.conf; do
+    for extra in README.md LICENSE config.json 99-r2bx-performance.conf R2bX.sh bbr.sh; do
         [[ -f "${extract_dir}/${extra}" ]] && cp -f "${extract_dir}/${extra}" "/usr/local/R2bX/${extra}"
     done
     echo "${last_version}" > /usr/local/R2bX/.version
@@ -380,9 +391,9 @@ install_R2bX() {
     install_service_unit
     echo -e "${green}R2bX ${last_version}${plain} 安装完成，已设置开机自启"
 
-    # 5. 内核性能参数（安全幂等）
+    # 5. 内核性能参数（托管文件，每次刷新：旧版本写死的 32MiB 缓冲会覆盖 bbr.sh 按内存算出的值）
     mkdir -p /etc/sysctl.d
-    if [[ ! -f /etc/sysctl.d/99-r2bx-performance.conf && -f /usr/local/R2bX/99-r2bx-performance.conf ]]; then
+    if [[ -f /usr/local/R2bX/99-r2bx-performance.conf ]]; then
         cp /usr/local/R2bX/99-r2bx-performance.conf /etc/sysctl.d/99-r2bx-performance.conf
     fi
     sysctl --system >/dev/null 2>&1 || true
@@ -401,23 +412,25 @@ install_R2bX() {
         start_or_restart_and_check start
     fi
 
+    # 以 root 运行的辅助脚本：优先用已通过 SHA256 校验的发布包内副本；
+    # 旧发布包没有时，只从 github.com 按版本号拉取（不走第三方镜像）。
+    local raw_base="https://raw.githubusercontent.com/${repo}/${last_version}"
+
     # 7. 机器模式自动优化 BBR
     if [[ $machine_mode == true ]]; then
-        local bbr_url="https://raw.githubusercontent.com/${repo}/HEAD/scripts/bbr.sh"
-        if curl -fsSL --connect-timeout 10 -o "${stage_dir}/bbr.sh" "$bbr_url" \
-            || curl -fsSL --connect-timeout 15 -o "${stage_dir}/bbr.sh" "https://ghfast.top/${bbr_url}"; then
-            sh "${stage_dir}/bbr.sh" || true
+        if [[ -f "${extract_dir}/bbr.sh" ]] \
+            || curl -fsSL --connect-timeout 10 -o "${extract_dir}/bbr.sh" "${raw_base}/scripts/bbr.sh"; then
+            sh "${extract_dir}/bbr.sh" || true
         else
             echo -e "${yellow}下载 BBR 脚本失败，可稍后运行 r2bx bbr 或在面板执行${plain}"
         fi
     fi
 
     # 8. 安装/更新管理脚本（语法校验通过后原子覆盖）
-    local script_url="https://raw.githubusercontent.com/${repo}/HEAD/install/R2bX.sh"
-    if (curl -fsSL --connect-timeout 10 -o "${stage_dir}/R2bX.sh" "$script_url" \
-        || curl -fsSL --connect-timeout 15 -o "${stage_dir}/R2bX.sh" "https://ghfast.top/${script_url}") \
-        && bash -n "${stage_dir}/R2bX.sh"; then
-        install -m 755 "${stage_dir}/R2bX.sh" /usr/bin/R2bX
+    if { [[ -f "${extract_dir}/R2bX.sh" ]] \
+        || curl -fsSL --connect-timeout 10 -o "${extract_dir}/R2bX.sh" "${raw_base}/install/R2bX.sh"; } \
+        && bash -n "${extract_dir}/R2bX.sh"; then
+        install -m 755 "${extract_dir}/R2bX.sh" /usr/bin/R2bX
         ln -sf /usr/bin/R2bX /usr/bin/r2bx
     fi
 

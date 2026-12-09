@@ -1,5 +1,6 @@
 pub mod cert;
 pub mod copy;
+pub mod dns;
 pub mod engine;
 pub mod outbound;
 pub mod protocol;

@@ -67,7 +67,7 @@ jobs:
         run: |
           mkdir -p build_assets
           cp target/${{ matrix.target }}/release/R2bX build_assets/R2bX
-          cp README.md LICENSE example/config.json install/99-r2bx-performance.conf build_assets/
+          cp README.md LICENSE example/config.json install/99-r2bx-performance.conf install/R2bX.sh scripts/bbr.sh build_assets/
           pushd build_assets
           zip -9vr ../R2bX-${{ matrix.asset }}.zip .
           popd

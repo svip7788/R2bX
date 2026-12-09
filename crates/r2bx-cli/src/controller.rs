@@ -3,7 +3,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use tokio::sync::{mpsc, Notify};
+use tokio::sync::mpsc;
+use r2bx_common::cancel::Cancel;
 use tokio::task::JoinHandle;
 use tracing::{error, info, warn};
 
@@ -20,7 +21,7 @@ use r2bx_panel::ws::{
 pub struct NodeController {
     pub tag: String,
     engine: Arc<Engine>,
-    shutdown: Arc<Notify>,
+    shutdown: Arc<Cancel>,
     ws_evt_tx: mpsc::Sender<WSEvent>,
     task: JoinHandle<()>,
 }
@@ -77,7 +78,7 @@ impl NodeController {
             "Node controller started"
         );
 
-        let shutdown = Arc::new(Notify::new());
+        let shutdown = Arc::new(Cancel::new());
         let (ws_evt_tx, ws_evt_rx) = mpsc::channel::<WSEvent>(128);
 
         // Standalone mode: optionally establish per-node WebSocket
@@ -138,7 +139,7 @@ impl NodeController {
     }
 
     pub async fn close(self) {
-        self.shutdown.notify_one();
+        self.shutdown.cancel();
         let _ = self.task.await;
         self.engine.del_node(&self.tag).await;
     }
@@ -155,7 +156,7 @@ async fn run_node_loop(
     ws_handle: Option<WSHandle>,
     own_ws: Option<WSHandle>,
     mut ws_evt_rx: mpsc::Receiver<WSEvent>,
-    shutdown: Arc<Notify>,
+    shutdown: Arc<Cancel>,
 ) {
     let mut push_interval = normalize_interval(cur_info.push_interval, 60);
     let mut pull_interval = normalize_interval(cur_info.pull_interval, 60);
@@ -169,33 +170,29 @@ async fn run_node_loop(
 
     loop {
         tokio::select! {
-            _ = shutdown.notified() => {
-                // Flush pending traffic & violations before exit (bounded so shutdown stays fast).
-                let _ = tokio::time::timeout(
-                    Duration::from_secs(5),
-                    report_cycle(
+            _ = shutdown.cancelled() => break,
+            Some(evt) = ws_evt_rx.recv() => {
+                // Drain whatever else is queued and merge runs of user deltas, so a
+                // burst (bulk expiry, mass edit) costs one user-table rebuild per
+                // run instead of one per event, and the queue doesn't overflow.
+                let mut batch = vec![evt];
+                while batch.len() < WS_BATCH_MAX {
+                    match ws_evt_rx.try_recv() {
+                        Ok(e) => batch.push(e),
+                        Err(_) => break,
+                    }
+                }
+                for evt in coalesce_user_deltas(batch) {
+                    handle_ws_event(
                         &tag,
-                        &client,
+                        &mut cfg,
+                        &mut client,
+                        &mut cur_info,
                         &engine,
                         &limiter,
-                        ws_handle.as_ref(),
-                        0,
-                        &mut v2_report_supported,
-                    ),
-                )
-                .await;
-                break;
-            }
-            Some(evt) = ws_evt_rx.recv() => {
-                handle_ws_event(
-                    &tag,
-                    &mut cfg,
-                    &mut client,
-                    &mut cur_info,
-                    &engine,
-                    &limiter,
-                    evt,
-                ).await;
+                        evt,
+                    ).await;
+                }
                 let new_push = normalize_interval(cur_info.push_interval, 60);
                 let new_pull = normalize_interval(cur_info.pull_interval, 60);
                 if new_push != push_interval {
@@ -218,6 +215,7 @@ async fn run_node_loop(
                     ws_handle.as_ref(),
                     min_report_bytes,
                     &mut v2_report_supported,
+                    None,
                 ).await;
             }
             _ = pull_tick.tick() => {
@@ -242,9 +240,60 @@ async fn run_node_loop(
         }
     }
 
+    // Final flush on shutdown/restart/node removal so the last push interval of
+    // traffic is not lost. Each panel call is bounded so a dead panel can't stall
+    // process exit; on timeout the traffic is restored (kept in the user table,
+    // which the engine hands to the next node with the same tag).
+    report_cycle(
+        &tag,
+        &client,
+        &engine,
+        &limiter,
+        ws_handle.as_ref(),
+        0,
+        &mut v2_report_supported,
+        Some(tokio::time::Instant::now() + std::time::Duration::from_secs(8)),
+    )
+    .await;
+
     if let Some(ws) = own_ws {
         ws.close();
     }
+}
+
+const WS_BATCH_MAX: usize = 512;
+
+/// Merge consecutive `sync.user.delta` events with the same effective action
+/// (add/update → upsert, remove/delete → remove). Order between different
+/// actions and other events is preserved, so the result is equivalent.
+fn coalesce_user_deltas(batch: Vec<WSEvent>) -> Vec<WSEvent> {
+    fn kind(e: &WSEvent) -> Option<&'static str> {
+        if e.event != "sync.user.delta" || !e.data.get("users").is_some_and(|u| u.is_array()) {
+            return None;
+        }
+        match e.data.get("action").and_then(|a| a.as_str()) {
+            Some("add" | "update") => Some("update"),
+            Some("remove" | "delete") => Some("remove"),
+            _ => None,
+        }
+    }
+    let mut out: Vec<WSEvent> = Vec::with_capacity(batch.len());
+    for mut e in batch {
+        let k = kind(&e);
+        if let (Some(k), Some(prev)) = (k, out.last_mut())
+            && kind(prev) == Some(k)
+            && let (Some(dst), Some(src)) = (
+                prev.data.get_mut("users").and_then(|u| u.as_array_mut()),
+                e.data.get_mut("users").and_then(|u| u.as_array_mut()),
+            )
+        {
+            dst.append(src);
+            prev.data["action"] = serde_json::Value::from(k);
+            continue;
+        }
+        out.push(e);
+    }
+    out
 }
 
 async fn handle_ws_event(
@@ -386,6 +435,7 @@ fn apply_panel_cert_override(cfg: &mut NodeConfig, info: &NodeInfo) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn report_cycle(
     tag: &str,
     client: &PanelClient,
@@ -394,14 +444,28 @@ async fn report_cycle(
     ws: Option<&WSHandle>,
     min_report_bytes: u64,
     v2_supported: &mut bool,
+    deadline: Option<tokio::time::Instant>,
 ) {
+    // A timed-out call is treated like a failed one (traffic restored), never dropped.
+    async fn bounded<T>(
+        deadline: Option<tokio::time::Instant>,
+        f: impl std::future::Future<Output = anyhow::Result<T>>,
+    ) -> anyhow::Result<T> {
+        match deadline {
+            Some(d) => tokio::time::timeout_at(d, f)
+                .await
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("panel report timed out"))),
+            None => f.await,
+        }
+    }
+
     let traffic = engine.take_traffic(tag, min_report_bytes);
     limiter.record_local_traffic(&traffic);
     let online: HashMap<i64, Vec<String>> = limiter.take_online_users();
     let violations = limiter.drain_violations();
 
     if !violations.is_empty() {
-        if let Err(e) = client.report_violations(&violations).await {
+        if let Err(e) = bounded(deadline, client.report_violations(&violations)).await {
             warn!(tag, "Report violations failed: {e}");
         }
     }
@@ -417,7 +481,7 @@ async fn report_cycle(
     }
 
     if *v2_supported {
-        match client.report_v2(&traffic, &online).await {
+        match bounded(deadline, client.report_v2(&traffic, &online)).await {
             Ok(()) => return,
             Err(e) if e.is::<r2bx_panel::client::UnsupportedReportError>() => {
                 *v2_supported = false;
@@ -431,13 +495,13 @@ async fn report_cycle(
     }
 
     if !traffic.is_empty() {
-        if let Err(e) = client.report_user_traffic_v1(&traffic).await {
+        if let Err(e) = bounded(deadline, client.report_user_traffic_v1(&traffic)).await {
             warn!(tag, "V1 traffic report failed, restoring traffic: {e}");
             engine.restore_traffic(tag, &traffic);
         }
     }
     if !online.is_empty() {
-        if let Err(e) = client.report_online_users_v1(&online).await {
+        if let Err(e) = bounded(deadline, client.report_online_users_v1(&online)).await {
             warn!(tag, "V1 online users report failed: {e}");
         }
     }
@@ -479,5 +543,49 @@ fn normalize_interval(d: Duration, fallback_secs: u64) -> Duration {
         Duration::from_secs(fallback_secs)
     } else {
         d.max(Duration::from_secs(10))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn ev(event: &str, data: serde_json::Value) -> WSEvent {
+        WSEvent {
+            event: event.to_string(),
+            data,
+            timestamp: None,
+        }
+    }
+
+    #[test]
+    fn coalesces_runs_and_keeps_order() {
+        let out = coalesce_user_deltas(vec![
+            ev("sync.user.delta", json!({"action": "add", "users": [{"id": 1}]})),
+            ev("sync.user.delta", json!({"action": "update", "users": [{"id": 2}]})),
+            ev("sync.user.delta", json!({"action": "remove", "users": [{"id": 1}]})),
+            ev("sync.devices", json!({})),
+            ev("sync.user.delta", json!({"action": "delete", "users": [{"id": 3}]})),
+            ev("sync.user.delta", json!({"action": "remove", "users": [{"id": 4}]})),
+        ]);
+        let shape: Vec<(String, usize)> = out
+            .iter()
+            .map(|e| {
+                let n = e.data.get("users").and_then(|u| u.as_array()).map_or(0, |a| a.len());
+                (e.event.clone(), n)
+            })
+            .collect();
+        assert_eq!(
+            shape,
+            vec![
+                ("sync.user.delta".into(), 2),
+                ("sync.user.delta".into(), 1),
+                ("sync.devices".into(), 0),
+                ("sync.user.delta".into(), 2),
+            ]
+        );
+        assert_eq!(out[0].data["action"], "update");
+        assert_eq!(out[1].data["action"], "remove");
     }
 }

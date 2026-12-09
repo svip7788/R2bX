@@ -1,10 +1,14 @@
 use std::io;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use tokio::time::Instant;
+
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::tcp::OwnedReadHalf;
 use tokio::net::TcpStream;
-use tokio::sync::Notify;
+use r2bx_common::cancel::Cancel;
 
 use r2bx_common::buf_pool::PooledBuf;
 use r2bx_common::ratelimit::BucketHolder;
@@ -12,80 +16,131 @@ use r2bx_common::user_table::UserSlot;
 
 pub const DEFAULT_CONN_IDLE: Duration = Duration::from_secs(300);
 
-/// Bidirectional copy for raw TCP-to-TCP fallback (zero idle buffer held on read side).
+/// Connection-level idle tracker shared by both relay directions.
+///
+/// Replaces `tokio::time::timeout(idle, read)` around every read, which (a)
+/// inserted and removed a timer-wheel entry per read and (b) timed each
+/// direction separately, killing one-way transfers (a long download where the
+/// client sends nothing for `idle`). Here each read is one `Instant::now()` plus
+/// a relaxed atomic store, and a single sleep per connection re-arms only when
+/// its deadline passes.
+pub struct Activity {
+    start: Instant,
+    last_ms: AtomicU64,
+}
+
+impl Activity {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            start: Instant::now(),
+            last_ms: AtomicU64::new(0),
+        })
+    }
+
+    /// Record traffic in either direction.
+    #[inline]
+    pub fn touch(&self) {
+        self.last_ms
+            .store(self.start.elapsed().as_millis() as u64, Ordering::Relaxed);
+    }
+
+    /// Resolves once no `touch()` happened for `idle`. Create it once per
+    /// connection and poll it (pinned) from a `select!`; don't recreate per read.
+    pub async fn idle(&self, idle: Duration) {
+        loop {
+            let last = Duration::from_millis(self.last_ms.load(Ordering::Relaxed));
+            let deadline = self.start + last + idle;
+            if Instant::now() >= deadline {
+                return;
+            }
+            tokio::time::sleep_until(deadline).await;
+        }
+    }
+}
+
+/// Copy `rd` → `wr` until EOF, borrowing a pooled buffer only while data is in
+/// hand (idle connections hold no I/O buffer), then half-close `wr`.
+async fn pump_tcp_half<W: AsyncWrite + Unpin>(
+    rd: &OwnedReadHalf,
+    wr: &mut W,
+    act: &Activity,
+    mut count: impl FnMut(u64),
+    bucket: Option<&BucketHolder>,
+) -> io::Result<()> {
+    loop {
+        rd.readable().await?;
+        let mut buf = PooledBuf::acquire();
+        let n = match rd.try_read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+            Err(e) => return Err(e),
+        };
+        act.touch();
+        count(n as u64);
+        if let Some(bh) = bucket {
+            bh.wait(n).await;
+        }
+        wr.write_all(&buf[..n]).await?;
+    }
+    let _ = wr.shutdown().await;
+    Ok(())
+}
+
+/// Bidirectional copy for raw TCP-to-TCP fallback (no I/O buffer held while idle).
 pub async fn relay_tcp_fallback(
     client: TcpStream,
     target: TcpStream,
     idle: Duration,
 ) -> io::Result<()> {
-    let (mut cr, mut cw) = client.into_split();
-    let (mut tr, mut tw) = target.into_split();
+    let (cr, mut cw) = client.into_split();
+    let (tr, mut tw) = target.into_split();
+    let act = Activity::new();
 
-    let c2t = async {
-        let mut buf = PooledBuf::acquire();
-        loop {
-            match tokio::time::timeout(idle, cr.read(&mut buf)).await {
-                Ok(Ok(0)) => break,
-                Ok(Ok(n)) => tw.write_all(&buf[..n]).await?,
-                Ok(Err(e)) => return Err(e),
-                Err(_) => return Ok(()),
-            }
-        }
-        let _ = tw.shutdown().await;
-        Ok(())
-    };
+    let c2t = pump_tcp_half(&cr, &mut tw, &act, |_| {}, None);
+    let t2c = pump_tcp_half(&tr, &mut cw, &act, |_| {}, None);
 
-    let t2c = async {
-        let mut buf = PooledBuf::acquire();
-        loop {
-            match tokio::time::timeout(idle, tr.read(&mut buf)).await {
-                Ok(Ok(0)) => break,
-                Ok(Ok(n)) => cw.write_all(&buf[..n]).await?,
-                Ok(Err(e)) => return Err(e),
-                Err(_) => return Ok(()),
-            }
-        }
-        let _ = cw.shutdown().await;
-        Ok(())
-    };
-
-    let _ = tokio::try_join!(c2t, t2c);
+    tokio::select! {
+        _ = act.idle(idle) => {}
+        _ = async { tokio::try_join!(c2t, t2c) } => {}
+    }
     Ok(())
 }
 
-/// Generic bidirectional relay with:
+/// Bidirectional relay between a client stream (TLS/plain) and a target TCP socket with:
 /// - Inline atomic traffic accounting (`UserSlot`)
 /// - Inline lock-free rate limiting (`BucketHolder`)
-/// - Immediate cancellation (`Notify`)
-/// - Idle timeout
-pub async fn relay_counted<A, B>(
+/// - Immediate, sticky cancellation (`Cancel`)
+/// - Connection-level (both directions) idle timeout
+///
+/// The target→client direction holds no buffer while idle. The client side is a
+/// generic `AsyncRead` (e.g. rustls, which may hold decrypted plaintext), so it
+/// keeps one pooled buffer for the connection's lifetime.
+pub async fn relay_counted<A>(
     a: A,
-    b: B,
+    b: TcpStream,
     user: Arc<UserSlot>,
     bucket: Option<Arc<BucketHolder>>,
-    cancel: Arc<Notify>,
+    cancel: Arc<Cancel>,
     idle: Duration,
 ) -> io::Result<()>
 where
     A: AsyncRead + AsyncWrite + Unpin,
-    B: AsyncRead + AsyncWrite + Unpin,
 {
     let (mut ar, mut aw) = tokio::io::split(a);
-    let (mut br, mut bw) = tokio::io::split(b);
+    let (br, mut bw) = b.into_split();
+    let act = Activity::new();
 
-    let up_user = user.clone();
-    let up_bucket = bucket.clone();
     let up = async {
         let mut buf = PooledBuf::acquire();
         loop {
-            let n = match tokio::time::timeout(idle, ar.read(&mut buf)).await {
-                Ok(Ok(0)) => break,
-                Ok(Ok(n)) => n,
-                Ok(Err(e)) => return Err(e),
-                Err(_) => break,
-            };
-            up_user.add_up(n as u64);
-            if let Some(bh) = &up_bucket {
+            let n = ar.read(&mut buf).await?;
+            if n == 0 {
+                break;
+            }
+            act.touch();
+            user.add_up(n as u64);
+            if let Some(bh) = &bucket {
                 bh.wait(n).await;
             }
             bw.write_all(&buf[..n]).await?;
@@ -93,58 +148,46 @@ where
         let _ = bw.shutdown().await;
         Ok::<(), io::Error>(())
     };
-
-    let down = async {
-        let mut buf = PooledBuf::acquire();
-        loop {
-            let n = match tokio::time::timeout(idle, br.read(&mut buf)).await {
-                Ok(Ok(0)) => break,
-                Ok(Ok(n)) => n,
-                Ok(Err(e)) => return Err(e),
-                Err(_) => break,
-            };
-            user.add_down(n as u64);
-            if let Some(bh) = &bucket {
-                bh.wait(n).await;
-            }
-            aw.write_all(&buf[..n]).await?;
-        }
-        let _ = aw.shutdown().await;
-        Ok::<(), io::Error>(())
-    };
+    let down = pump_tcp_half(&br, &mut aw, &act, |n| user.add_down(n), bucket.as_deref());
 
     tokio::select! {
-        _ = cancel.notified() => Ok(()),
+        _ = cancel.cancelled() => Ok(()),
+        _ = act.idle(idle) => Ok(()),
         res = async { tokio::try_join!(up, down) } => res.map(|_| ()),
     }
 }
 
 /// Buffer-on-read downlink pump from a `TcpStream` into a channel/writer callback.
-/// Crucially drops its `PooledBuf` whenever waiting for socket readability,
-/// so thousands of idle streams hold 0 bytes of I/O buffer memory!
-pub async fn pump_tcp_readable<F, Fut>(
+/// Drops its `PooledBuf` while waiting for socket readability, so idle streams
+/// hold no I/O buffer. `act` is the connection's shared activity tracker: the
+/// caller's uplink must `touch()` it too, and the pump returns once both
+/// directions were idle for `idle`.
+/// `stop` resolves when the stream must end (kick, session close, ...); it is
+/// polled in place, so no forwarding task is needed to combine several signals.
+#[allow(clippy::too_many_arguments)]
+pub async fn pump_tcp_readable<F, Fut, S>(
     reader: tokio::net::tcp::OwnedReadHalf,
     user: Arc<UserSlot>,
     bucket: Option<Arc<BucketHolder>>,
-    cancel: Arc<Notify>,
+    stop: S,
     idle: Duration,
+    act: Arc<Activity>,
     mut on_chunk: F,
 ) -> io::Result<()>
 where
     F: FnMut(Vec<u8>) -> Fut,
     Fut: std::future::Future<Output = io::Result<()>>,
+    S: std::future::Future<Output = ()>,
 {
+    let idle_fut = act.idle(idle);
+    tokio::pin!(idle_fut);
+    tokio::pin!(stop);
     loop {
         tokio::select! {
             biased;
-            _ = cancel.notified() => return Ok(()),
-            ready = tokio::time::timeout(idle, reader.readable()) => {
-                match ready {
-                    Ok(Ok(())) => {}
-                    Ok(Err(e)) => return Err(e),
-                    Err(_) => return Ok(()),
-                }
-            }
+            _ = &mut stop => return Ok(()),
+            _ = &mut idle_fut => return Ok(()),
+            ready = reader.readable() => ready?,
         }
 
         // Borrow buffer ONLY while actually reading from the kernel.
@@ -158,11 +201,70 @@ where
             }
         };
 
+        act.touch();
         let n = chunk.len();
         user.add_down(n as u64);
         if let Some(bh) = &bucket {
             bh.wait(n).await;
         }
         on_chunk(chunk).await?;
+    }
+}
+
+/// How long a relay half may keep running after its peer half finished and the
+/// shared `done` signal fired. Covers tasks parked in `write_all` / rate-limit
+/// waits (not cancellable mid-await), e.g. a target that stopped reading.
+pub const RELAY_TASK_GRACE: Duration = Duration::from_secs(5);
+
+/// Await `task`, aborting it if it hasn't finished within `grace`, so a stuck
+/// half can't pin the connection's socket, task and limiter slot forever.
+pub async fn join_or_abort<T>(mut task: tokio::task::JoinHandle<T>, grace: Duration) {
+    if tokio::time::timeout(grace, &mut task).await.is_err() {
+        task.abort();
+        let _ = task.await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn activity_idle_is_shared_and_rearms() {
+        let act = Activity::new();
+        let idle = Duration::from_secs(10);
+        let fut = act.idle(idle);
+        tokio::pin!(fut);
+        // Touch at t=6s: deadline moves to 16s.
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        act.touch();
+        assert!(tokio::time::timeout(Duration::from_secs(9), &mut fut).await.is_err());
+        // t=15s → fires by t=16s.
+        assert!(tokio::time::timeout(Duration::from_secs(2), &mut fut).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn fallback_relay_copies_both_ways() {
+        use tokio::net::TcpListener;
+        let echo = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let echo_addr = echo.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut s, _) = echo.accept().await.unwrap();
+            let mut b = [0u8; 64];
+            let n = s.read(&mut b).await.unwrap();
+            s.write_all(&b[..n]).await.unwrap();
+        });
+        let front = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let front_addr = front.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (c, _) = front.accept().await.unwrap();
+            let t = TcpStream::connect(echo_addr).await.unwrap();
+            let _ = relay_tcp_fallback(c, t, Duration::from_secs(5)).await;
+        });
+        let mut c = TcpStream::connect(front_addr).await.unwrap();
+        c.write_all(b"ping").await.unwrap();
+        let mut b = [0u8; 4];
+        c.read_exact(&mut b).await.unwrap();
+        assert_eq!(&b, b"ping");
     }
 }

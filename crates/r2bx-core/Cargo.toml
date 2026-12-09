@@ -31,5 +31,6 @@ r2bx-common = { path = "../r2bx-common" }
 
 [dev-dependencies]
 sha2.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 uuid.workspace = true
 r2bx-core = { path = ".", features = ["test-utils"] }

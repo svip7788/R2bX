@@ -8,7 +8,8 @@ use md5::{Digest as Md5Digest, Md5};
 use rustc_hash::FxHashMap;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, BufWriter};
 use tokio::net::TcpStream;
-use tokio::sync::{mpsc, Notify};
+use tokio::sync::mpsc;
+use r2bx_common::cancel::Cancel;
 use tokio::task::JoinHandle;
 use tokio_rustls::TlsAcceptor;
 use tracing::{debug, warn};
@@ -26,7 +27,7 @@ use r2bx_common::types::AnyTlsConfig;
 use r2bx_common::user_table::{UserSlot, UserTable};
 
 use crate::cert::build_tls_server_config;
-use crate::copy::{pump_tcp_readable, DEFAULT_CONN_IDLE};
+use crate::copy::{pump_tcp_readable, Activity, DEFAULT_CONN_IDLE};
 use crate::outbound::{bind_tcp_listener, bind_udp, dial_tcp, resolve_dest, send_udp_to, DialConfig};
 use crate::proxy_proto::read_proxy_protocol;
 
@@ -43,6 +44,13 @@ const CMD_HEART_RESPONSE: u8 = 9;
 const CMD_SERVER_SETTINGS: u8 = 10;
 
 const MAX_FRAME_PAYLOAD: usize = 0xffff;
+/// Per-stream uplink queue depth (frames). Bounds buffered upload per stream to
+/// 8 × ≤64 KiB (typically 8 × 16 KiB) instead of 64 × 64 KiB = 4 MiB, which with
+/// 1024 streams/session allowed ~4 GiB per session.
+const STREAM_QUEUE_FRAMES: usize = 8;
+/// A stream whose queue stays full this long (target not reading) is reset so it
+/// can't freeze the shared session reader for every other stream.
+const STREAM_SEND_STALL: Duration = Duration::from_secs(30);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(4);
 const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(30);
 const SNIFF_TIMEOUT: Duration = Duration::from_millis(200);
@@ -76,7 +84,7 @@ pub async fn spawn_server(
     dial_cfg: DialConfig,
     users: Arc<UserTable>,
     limiter: Arc<NodeLimiter>,
-    shutdown: Arc<Notify>,
+    shutdown: Arc<Cancel>,
 ) -> Result<JoinHandle<()>> {
     let alpn = if cfg.has_fallback() {
         vec![b"http/1.1".to_vec()]
@@ -118,7 +126,7 @@ pub async fn spawn_server(
     let task = tokio::spawn(async move {
         loop {
             tokio::select! {
-                _ = shutdown.notified() => break,
+                _ = shutdown.cancelled() => break,
                 res = listener.accept() => {
                     match res {
                         Ok((mut tcp, mut peer)) => {
@@ -166,7 +174,7 @@ pub async fn spawn_server(
 
 struct StreamEntry {
     tx: mpsc::Sender<Vec<u8>>,
-    cancel: Arc<Notify>,
+    cancel: Arc<Cancel>,
 }
 
 async fn handle_session<S>(stream: S, peer: SocketAddr, cfg: Arc<SharedCfg>) -> io::Result<()>
@@ -215,7 +223,7 @@ where
 
     // 2. Spawn single writer task so all streams push frames lock-free with coalesced flushes.
     let (frame_tx, mut frame_rx) = mpsc::channel::<OutFrame>(256);
-    let session_closed = Arc::new(Notify::new());
+    let session_closed = Arc::new(Cancel::new());
     let writer_closed = session_closed.clone();
     let writer_task = tokio::spawn(async move {
         let mut bw = BufWriter::with_capacity(16 * 1024, wr);
@@ -226,7 +234,7 @@ where
             }
             while let Ok(next) = frame_rx.try_recv() {
                 if write_single_frame(&mut bw, &mut hdr, &next).await.is_err() {
-                    writer_closed.notify_waiters();
+                    writer_closed.cancel();
                     return;
                 }
             }
@@ -235,7 +243,7 @@ where
             }
         }
         let _ = bw.shutdown().await;
-        writer_closed.notify_waiters();
+        writer_closed.cancel();
     });
 
     // 3. Session read loop: NEVER dials, NEVER sniffs, NEVER sleeps on rate-limit.
@@ -260,7 +268,7 @@ where
         };
 
         let read_hdr = tokio::select! {
-            _ = session_closed.notified() => break Ok(()),
+            _ = session_closed.cancelled() => break Ok(()),
             res = tokio::time::timeout(wait_dur, reader.read_exact(&mut fhdr)) => res,
         };
 
@@ -402,8 +410,8 @@ where
                     continue;
                 }
                 if !streams.contains_key(&sid) {
-                    let (st_tx, st_rx) = mpsc::channel::<Vec<u8>>(64);
-                    let st_cancel = Arc::new(Notify::new());
+                    let (st_tx, st_rx) = mpsc::channel::<Vec<u8>>(STREAM_QUEUE_FRAMES);
+                    let st_cancel = Arc::new(Cancel::new());
                     streams.insert(
                         sid,
                         StreamEntry {
@@ -434,7 +442,7 @@ where
             CMD_PSH => {
                 if len == 0 {
                     if let Some(e) = streams.remove(&sid) {
-                        e.cancel.notify_waiters();
+                        e.cancel.cancel();
                     }
                     break Err(io::Error::new(io::ErrorKind::InvalidData, "empty PSH frame"));
                 }
@@ -444,11 +452,16 @@ where
                 if let Some(entry) = streams.get(&sid) {
                     let tx = entry.tx.clone();
                     let sent = tokio::select! {
-                        _ = session_closed.notified() => break Ok(()),
-                        res = tx.send(payload) => res.is_ok(),
+                        _ = session_closed.cancelled() => break Ok(()),
+                        res = tokio::time::timeout(STREAM_SEND_STALL, tx.send(payload)) => {
+                            matches!(res, Ok(Ok(())))
+                        }
                     };
                     if !sent {
-                        streams.remove(&sid);
+                        // Closed, or stalled: abort just this stream.
+                        if let Some(e) = streams.remove(&sid) {
+                            e.cancel.cancel();
+                        }
                     }
                 }
             }
@@ -469,12 +482,12 @@ where
         }
     };
 
-    session_closed.notify_waiters();
+    session_closed.cancel();
     for (_, e) in streams.drain() {
-        e.cancel.notify_waiters();
+        e.cancel.cancel();
     }
     drop(frame_tx);
-    let _ = writer_task.await;
+    crate::copy::join_or_abort(writer_task, crate::copy::RELAY_TASK_GRACE).await;
     loop_res
 }
 
@@ -487,13 +500,13 @@ async fn run_stream_task(
     cfg: Arc<SharedCfg>,
     mut up_rx: mpsc::Receiver<Vec<u8>>,
     frame_tx: mpsc::Sender<OutFrame>,
-    st_cancel: Arc<Notify>,
-    session_closed: Arc<Notify>,
+    st_cancel: Arc<Cancel>,
+    session_closed: Arc<Cancel>,
 ) {
     // Wait for first CMD_PSH containing the SOCKS5 destination address.
     let first_psh = tokio::select! {
-        _ = session_closed.notified() => return,
-        _ = st_cancel.notified() => return,
+        _ = session_closed.cancelled() => return,
+        _ = st_cancel.cancelled() => return,
         res = tokio::time::timeout(HANDSHAKE_TIMEOUT, up_rx.recv()) => match res {
             Ok(Some(p)) => p,
             _ => return,
@@ -526,6 +539,14 @@ async fn run_stream_task(
                 return;
             }
         };
+    if !cfg.users.is_current(&user) {
+        // User removed or password reset since this session authenticated:
+        // the whole multiplexed session runs on a revoked credential.
+        drop(guard);
+        reject_stream(&frame_tx, peer_version, sid, "credential revoked").await;
+        session_closed.cancel();
+        return;
+    }
 
     // 2. UoT v2 UDP stream
     if let Host::Domain(ref d) = host {
@@ -564,9 +585,9 @@ async fn run_stream_task(
     let need_peek = initial.is_empty() && (!cfg.disable_sniffing || port == PROBE_PORT);
     if need_peek {
         let peeked = tokio::select! {
-            _ = session_closed.notified() => return,
-            _ = lim_cancel.notified() => return,
-            _ = st_cancel.notified() => return,
+            _ = session_closed.cancelled() => return,
+            _ = lim_cancel.cancelled() => return,
+            _ = st_cancel.cancelled() => return,
             res = tokio::time::timeout(SNIFF_TIMEOUT, up_rx.recv()) => res,
         };
         match peeked {
@@ -676,9 +697,9 @@ async fn run_stream_task(
 
     // 9. Dial outbound TCP (inside per-stream task -> zero HOL blocking!)
     let stream = tokio::select! {
-        _ = session_closed.notified() => return,
-        _ = lim_cancel.notified() => return,
-        _ = st_cancel.notified() => return,
+        _ = session_closed.cancelled() => return,
+        _ = lim_cancel.cancelled() => return,
+        _ = st_cancel.cancelled() => return,
         res = dial_tcp(&dest, &cfg.dial_cfg, override_outbound.as_ref()) => match res {
             Ok(s) => s,
             Err(e) => {
@@ -708,21 +729,26 @@ async fn run_stream_task(
     }
 
     // Shared cancellation across uplink & downlink
-    let done_cancel = Arc::new(Notify::new());
+    let done_cancel = Arc::new(Cancel::new());
     let up_done = done_cancel.clone();
     let up_lim = lim_cancel.clone();
     let up_sess = session_closed.clone();
+    let up_st = st_cancel.clone();
     let up_user = user.clone();
     let up_bucket = bucket.clone();
+    let act = Activity::new();
+    let up_act = act.clone();
 
     let up_task = tokio::spawn(async move {
         loop {
             tokio::select! {
-                _ = up_sess.notified() => break,
-                _ = up_lim.notified() => break,
-                _ = up_done.notified() => break,
+                _ = up_sess.cancelled() => break,
+                _ = up_lim.cancelled() => break,
+                _ = up_done.cancelled() => break,
+                _ = up_st.cancelled() => break,
                 chunk = up_rx.recv() => match chunk {
                     Some(data) => {
+                        up_act.touch();
                         up_user.add_up(data.len() as u64);
                         if let Some(bh) = &up_bucket {
                             bh.wait(data.len()).await;
@@ -740,38 +766,37 @@ async fn run_stream_task(
         }
     });
 
-    // Downlink buffer-on-read pump (holds 0 bytes of buffer while idle!)
+    // Downlink buffer-on-read pump (holds 0 bytes of buffer while idle!).
+    // Kick / session close are polled in place (no per-stream forwarding task).
     let _guard: ConnGuard = guard;
-    let down_cancel = Arc::new(Notify::new());
-    {
-        let dc = down_cancel.clone();
-        let lc = lim_cancel.clone();
-        let sc = session_closed.clone();
-        tokio::spawn(async move {
-            tokio::select! {
-                _ = lc.notified() => dc.notify_waiters(),
-                _ = sc.notified() => dc.notify_waiters(),
-            }
-        });
-    }
+    let stop = async {
+        tokio::select! {
+            _ = lim_cancel.cancelled() => {}
+            _ = session_closed.cancelled() => {}
+            _ = st_cancel.cancelled() => {}
+        }
+    };
 
     let _ = pump_tcp_readable(
         rd,
         user,
         bucket,
-        down_cancel,
+        stop,
         DEFAULT_CONN_IDLE,
-        |chunk| {
+        act,
+        |chunk: Vec<u8>| {
             let tx = frame_tx.clone();
             async move {
+                // Reads are at most one pooled buffer (16 KiB) < MAX_FRAME_PAYLOAD,
+                // so the chunk is moved into the frame without another copy.
+                let closed = |_| io::Error::new(io::ErrorKind::BrokenPipe, "session closed");
+                if chunk.len() <= MAX_FRAME_PAYLOAD {
+                    return tx.send(OutFrame { cmd: CMD_PSH, sid, data: chunk }).await.map_err(closed);
+                }
                 for part in chunk.chunks(MAX_FRAME_PAYLOAD) {
-                    tx.send(OutFrame {
-                        cmd: CMD_PSH,
-                        sid,
-                        data: part.to_vec(),
-                    })
-                    .await
-                    .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "session closed"))?;
+                    tx.send(OutFrame { cmd: CMD_PSH, sid, data: part.to_vec() })
+                        .await
+                        .map_err(closed)?;
                 }
                 Ok(())
             }
@@ -779,8 +804,8 @@ async fn run_stream_task(
     )
     .await;
 
-    done_cancel.notify_waiters();
-    let _ = up_task.await;
+    done_cancel.cancel();
+    crate::copy::join_or_abort(up_task, crate::copy::RELAY_TASK_GRACE).await;
     let _ = frame_tx
         .send(OutFrame {
             cmd: CMD_FIN,
@@ -798,8 +823,8 @@ async fn run_probe_keepalive(
     first_resp: Vec<u8>,
     up_rx: &mut mpsc::Receiver<Vec<u8>>,
     frame_tx: &mpsc::Sender<OutFrame>,
-    lim_cancel: &Arc<Notify>,
-    session_closed: &Arc<Notify>,
+    lim_cancel: &Arc<Cancel>,
+    session_closed: &Arc<Cancel>,
 ) {
     // Advance past the first complete HTTP header
     if let Some(end) = pending.windows(4).position(|w| w == b"\r\n\r\n") {
@@ -844,8 +869,8 @@ async fn run_probe_keepalive(
             break;
         }
         let next = tokio::select! {
-            _ = session_closed.notified() => break,
-            _ = lim_cancel.notified() => break,
+            _ = session_closed.cancelled() => break,
+            _ = lim_cancel.cancelled() => break,
             res = tokio::time::timeout(PROBE_IDLE_TIMEOUT, up_rx.recv()) => res,
         };
         match next {
@@ -873,9 +898,9 @@ async fn run_uot_v2_stream(
     cfg: Arc<SharedCfg>,
     mut up_rx: mpsc::Receiver<Vec<u8>>,
     frame_tx: mpsc::Sender<OutFrame>,
-    lim_cancel: Arc<Notify>,
-    st_cancel: Arc<Notify>,
-    session_closed: Arc<Notify>,
+    lim_cancel: Arc<Cancel>,
+    st_cancel: Arc<Cancel>,
+    session_closed: Arc<Cancel>,
 ) {
     // 1. Parse sing-box UoT v2 request header (`sing/common/uot/protocol.go::ReadRequest`):
     //    1B isConnect + M.SocksaddrSerializer (1=IPv4, 3=Domain, 4=IPv6).
@@ -912,9 +937,9 @@ async fn run_uot_v2_stream(
             return;
         }
         let chunk = tokio::select! {
-            _ = session_closed.notified() => return,
-            _ = lim_cancel.notified() => return,
-            _ = st_cancel.notified() => return,
+            _ = session_closed.cancelled() => return,
+            _ = lim_cancel.cancelled() => return,
+            _ = st_cancel.cancelled() => return,
             res = tokio::time::timeout(HANDSHAKE_TIMEOUT, up_rx.recv()) => match res {
                 Ok(Some(c)) => c,
                 _ => return,
@@ -937,7 +962,7 @@ async fn run_uot_v2_stream(
     let sock = Arc::new(sock);
 
     // Downlink UDP reader task
-    let done = Arc::new(Notify::new());
+    let done = Arc::new(Cancel::new());
     let down_done = done.clone();
     let down_sock = sock.clone();
     let down_tx = frame_tx.clone();
@@ -950,9 +975,9 @@ async fn run_uot_v2_stream(
         let mut rbuf = vec![0u8; 65535];
         loop {
             let res = tokio::select! {
-                _ = down_sess.notified() => break,
-                _ = down_lim.notified() => break,
-                _ = down_done.notified() => break,
+                _ = down_sess.cancelled() => break,
+                _ = down_lim.cancelled() => break,
+                _ = down_done.cancelled() => break,
                 r = tokio::time::timeout(DEFAULT_CONN_IDLE, down_sock.recv_from(&mut rbuf)) => r,
             };
             match res {
@@ -1052,9 +1077,9 @@ async fn run_uot_v2_stream(
         }
 
         let next = tokio::select! {
-            _ = session_closed.notified() => break,
-            _ = lim_cancel.notified() => break,
-            _ = st_cancel.notified() => break,
+            _ = session_closed.cancelled() => break,
+            _ = lim_cancel.cancelled() => break,
+            _ = st_cancel.cancelled() => break,
             res = tokio::time::timeout(DEFAULT_CONN_IDLE, up_rx.recv()) => res,
         };
         match next {
@@ -1063,8 +1088,8 @@ async fn run_uot_v2_stream(
         }
     }
 
-    done.notify_waiters();
-    let _ = down_task.await;
+    done.cancel();
+    crate::copy::join_or_abort(down_task, crate::copy::RELAY_TASK_GRACE).await;
     let _ = frame_tx
         .send(OutFrame {
             cmd: CMD_FIN,
@@ -1076,11 +1101,11 @@ async fn run_uot_v2_stream(
 
 async fn send_frame_or_closed(
     tx: &mpsc::Sender<OutFrame>,
-    closed: &Notify,
+    closed: &Cancel,
     frame: OutFrame,
 ) -> bool {
     tokio::select! {
-        _ = closed.notified() => false,
+        _ = closed.cancelled() => false,
         res = tx.send(frame) => res.is_ok(),
     }
 }

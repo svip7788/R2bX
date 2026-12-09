@@ -126,13 +126,23 @@ impl BucketHolder {
         p.base.clone()
     }
 
+    /// Hot path (called per read): no `Arc` clone, and the expiry check (a
+    /// `SystemTime` read) only runs when an override bucket exists.
     #[inline]
     pub async fn wait(&self, bytes: usize) {
-        if let Some(bucket) = self.active() {
-            let d = bucket.take(bytes);
-            if !d.is_zero() {
-                tokio::time::sleep(d).await;
+        let d = {
+            let p = self.pair.load();
+            let bucket = match &p.override_bucket {
+                Some(ov) if !ov.is_expired() => Some(ov),
+                _ => p.base.as_ref(),
+            };
+            match bucket {
+                Some(b) => b.take(bytes),
+                None => return,
             }
+        };
+        if !d.is_zero() {
+            tokio::time::sleep(d).await;
         }
     }
 }

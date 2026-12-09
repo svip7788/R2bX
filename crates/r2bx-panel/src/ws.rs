@@ -97,7 +97,7 @@ pub struct WSHandle {
     connected: Arc<AtomicBool>,
     is_machine: bool,
     out_tx: mpsc::Sender<String>,
-    shutdown: Arc<tokio::sync::Notify>,
+    shutdown: Arc<r2bx_common::cancel::Cancel>,
 }
 
 impl WSHandle {
@@ -132,7 +132,7 @@ impl WSHandle {
     }
 
     pub fn close(&self) {
-        self.shutdown.notify_waiters();
+        self.shutdown.cancel();
     }
 }
 
@@ -147,7 +147,7 @@ pub fn spawn_ws_client(
     let connected = Arc::new(AtomicBool::new(false));
     let (out_tx, mut out_rx) = mpsc::channel::<String>(256);
     let (evt_tx, evt_rx) = mpsc::channel::<WSEvent>(512);
-    let shutdown = Arc::new(tokio::sync::Notify::new());
+    let shutdown = Arc::new(r2bx_common::cancel::Cancel::new());
 
     let handle = WSHandle {
         connected: connected.clone(),
@@ -183,7 +183,7 @@ pub fn spawn_ws_client(
 
                         loop {
                             tokio::select! {
-                                _ = shutdown.notified() => {
+                                _ = shutdown.cancelled() => {
                                     let _ = sink.close().await;
                                     connected.store(false, Ordering::Relaxed);
                                     return;
@@ -249,7 +249,7 @@ pub fn spawn_ws_client(
             let jitter_ms = rand::random::<u64>() % (backoff.as_millis() as u64).max(1);
             let wait = backoff + Duration::from_millis(jitter_ms);
             tokio::select! {
-                _ = shutdown.notified() => return,
+                _ = shutdown.cancelled() => return,
                 _ = tokio::time::sleep(wait) => {}
             }
             backoff = (backoff * 2).min(Duration::from_secs(60));
