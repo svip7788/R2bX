@@ -454,24 +454,42 @@ mod tests {
         let dest = Destination::udp(Host::Ip(echo.ip()), echo.port());
         for i in 0..3 {
             let msg = format!("quic-{i}");
-            tr.send_dest(&dest, msg.as_bytes()).await.unwrap();
+            let want = format!("echo:{msg}");
             let mut buf = PooledBuf::acquire();
-            let (from, n) = if i % 2 == 0 {
-                tokio::time::timeout(T, tr.recv_dest(&mut buf)).await.unwrap().unwrap()
-            } else {
-                // readable() + try_recv_dest(), as SessionUdpRouter does.
+            // UDP may drop a datagram on a busy CI host: resend a few times, and skip
+            // late replies to an earlier resend.
+            let mut tries = 0;
+            let (from, n) = 'got: loop {
+                tries += 1;
+                assert!(tries <= 5, "no UDP reply to {msg} after 5 sends");
+                tr.send_dest(&dest, msg.as_bytes()).await.unwrap();
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
                 loop {
-                    tokio::time::timeout(T, tr.readable()).await.unwrap().unwrap();
-                    match tr.try_recv_dest(&mut buf) {
-                        Ok(v) => break v,
-                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
-                        Err(e) => panic!("{e}"),
+                    let got = if i % 2 == 0 {
+                        match tokio::time::timeout_at(deadline, tr.recv_dest(&mut buf)).await {
+                            Ok(r) => r.unwrap(),
+                            Err(_) => continue 'got,
+                        }
+                    } else {
+                        // readable() + try_recv_dest(), as SessionUdpRouter does.
+                        match tokio::time::timeout_at(deadline, tr.readable()).await {
+                            Ok(r) => r.unwrap(),
+                            Err(_) => continue 'got,
+                        }
+                        match tr.try_recv_dest(&mut buf) {
+                            Ok(v) => v,
+                            Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+                            Err(e) => panic!("{e}"),
+                        }
+                    };
+                    if &buf[..got.1] == want.as_bytes() {
+                        break 'got got;
                     }
                 }
             };
             assert_eq!(from.host, Host::Ip(echo.ip()));
             assert_eq!(from.port, echo.port());
-            assert_eq!(&buf[..n], format!("echo:{msg}").as_bytes());
+            assert_eq!(&buf[..n], want.as_bytes());
         }
     }
 
