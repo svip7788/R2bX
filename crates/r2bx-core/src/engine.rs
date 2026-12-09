@@ -346,6 +346,24 @@ impl Engine {
         guard.get(tag).map(|h| h.users.len()).unwrap_or(0)
     }
 
+    /// The node's current entry for each of `uids` that it has.
+    pub fn users_by_uid(&self, tag: &str, uids: impl IntoIterator<Item = i64>) -> Vec<UserInfo> {
+        let guard = self.nodes.lock();
+        let Some(h) = guard.get(tag) else {
+            return Vec::new();
+        };
+        uids.into_iter()
+            .filter_map(|uid| h.users.get_by_uid(uid))
+            .map(|s| UserInfo {
+                id: s.uid,
+                uuid: s.uuid.to_string(),
+                speed_limit: s.speed_limit,
+                device_limit: s.device_limit,
+                conn_limit: s.conn_limit,
+            })
+            .collect()
+    }
+
     pub fn snapshot_users(&self, tag: &str) -> Vec<UserInfo> {
         let guard = self.nodes.lock();
         let Some(h) = guard.get(tag) else {

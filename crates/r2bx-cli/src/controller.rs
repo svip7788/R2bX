@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use tokio::sync::mpsc;
@@ -11,7 +11,8 @@ use tracing::{error, info, warn};
 
 use r2bx_common::config::NodeConfig;
 use r2bx_common::limiter::NodeLimiter;
-use r2bx_common::types::{NodeInfo, UserTraffic};
+use r2bx_common::types::{NodeInfo, UserInfo, UserTraffic};
+use rustc_hash::{FxHashMap, FxHashSet};
 use r2bx_core::Engine;
 use r2bx_panel::client::{to_fx_map, PanelClient, UserListUpdate};
 use r2bx_panel::ws::{
@@ -190,11 +191,9 @@ async fn run_node_loop(
             *tick = tokio::time::interval_at(tokio::time::Instant::now() + new, new);
         }
     }
-    // Traffic handed back after a failed report, per uid, so the next cycle can
-    // tell it apart from fresh traffic (see `report_cycle`).
-    let mut restored: HashMap<i64, [u64; 2]> = HashMap::new();
-
-    let mut v2_report_supported = true;
+    let mut report = ReportState::default();
+    // The initial user list was fetched just before this loop started.
+    let mut user_sync = UserSync { last_poll: Some(Instant::now()), ..UserSync::default() };
     let min_report_bytes = (cfg.options.min_report_traffic.max(0) as u64) * 1024;
 
     loop {
@@ -220,6 +219,7 @@ async fn run_node_loop(
                         &engine,
                         &limiter,
                         &resync,
+                        &mut user_sync,
                         evt,
                     ).await;
                 }
@@ -228,7 +228,7 @@ async fn run_node_loop(
             }
             _ = push_tick.tick() => {
                 // Bounded so a hung panel cannot hold a stop/restart past the service
-                // manager's stop timeout; a timed-out report is restored and retried.
+                // manager's stop timeout.
                 report_cycle(
                     &tag,
                     &client,
@@ -236,9 +236,9 @@ async fn run_node_loop(
                     &limiter,
                     ws_handle.as_ref(),
                     min_report_bytes,
-                    &mut v2_report_supported,
-                    &mut restored,
-                    Some(tokio::time::Instant::now() + REPORT_DEADLINE),
+                    &mut report,
+                    tokio::time::Instant::now() + REPORT_DEADLINE,
+                    true,
                 ).await;
             }
             _ = pull_tick.tick() => {
@@ -263,11 +263,20 @@ async fn run_node_loop(
                     retime(&mut push_interval, &mut push_tick, normalize_interval(cur_info.push_interval, 60));
                     retime(&mut pull_interval, &mut pull_tick, normalize_interval(cur_info.pull_interval, 60));
                 }
-                if !ws_online || force {
+                // The WebSocket is fire-and-forget, and the panel pushes nothing for
+                // changes made by bulk SQL (a plan edit applied to all its users), so
+                // with it up the list is still polled, just rarely. Without this a
+                // lost `remove` let that user through until the next reconnect.
+                let due = user_sync.last_poll.is_none_or(|t| t.elapsed() >= WS_FALLBACK_POLL);
+                if !ws_online || force || due {
                     let Some(users_res) = or_shutdown(&shutdown, client.get_user_list()).await else { break };
                     match users_res {
-                        Ok(Some(upd)) => apply_user_list_update(&tag, &mut client, &engine, upd),
-                        Ok(None) => {}
+                        Ok(upd) => {
+                            user_sync.last_poll = Some(Instant::now());
+                            if let Some(upd) = upd {
+                                apply_user_list_update(&tag, &mut client, &engine, upd, &mut user_sync);
+                            }
+                        }
                         Err(e) => {
                             warn!(tag, "Fetch user list failed: {e}");
                             // A forced resync must not be forgotten because one fetch failed.
@@ -276,6 +285,8 @@ async fn run_node_loop(
                             }
                         }
                     }
+                }
+                if !ws_online || force {
                     let Some(alive_res) = or_shutdown(&shutdown, client.get_user_alive()).await else { break };
                     if let Ok(alive) = alive_res {
                         limiter.update_alive_counts(
@@ -299,8 +310,8 @@ async fn run_node_loop(
 
     // Final flush on shutdown/restart/node removal so the last push interval of
     // traffic is not lost. Each panel call is bounded so a dead panel can't stall
-    // process exit; on timeout the traffic is restored (kept in the user table,
-    // which the engine hands to the next node with the same tag).
+    // process exit; traffic that provably never reached the panel is restored (kept
+    // in the user table, which the engine hands to the next node with the same tag).
     report_cycle(
         &tag,
         &client,
@@ -308,9 +319,9 @@ async fn run_node_loop(
         &limiter,
         ws_handle.as_ref(),
         0,
-        &mut v2_report_supported,
-        &mut restored,
-        Some(tokio::time::Instant::now() + std::time::Duration::from_secs(8)),
+        &mut report,
+        tokio::time::Instant::now() + std::time::Duration::from_secs(8),
+        false,
     )
     .await;
 
@@ -320,6 +331,11 @@ async fn run_node_loop(
 }
 
 const WS_BATCH_MAX: usize = 512;
+/// How often the user list is polled while the WebSocket is up.
+const WS_FALLBACK_POLL: Duration = Duration::from_secs(300);
+/// Slack when comparing a WebSocket push with a polled snapshot's time (request
+/// round trip, push delay): within it the push is treated as the newer one.
+const WS_GRACE: Duration = Duration::from_secs(5);
 /// Upper bound for one regular report cycle (all of its panel calls together).
 const REPORT_DEADLINE: Duration = Duration::from_secs(15);
 
@@ -373,6 +389,7 @@ async fn handle_ws_event(
     engine: &Arc<Engine>,
     limiter: &Arc<NodeLimiter>,
     resync: &AtomicBool,
+    user_sync: &mut UserSync,
     evt: WSEvent,
 ) {
     match evt.event.as_str() {
@@ -390,18 +407,20 @@ async fn handle_ws_event(
                     apply_node_update(tag, cfg, cur_info, new_info, engine, limiter, resync).await;
                 }
                 if let Ok(Some(upd)) = client.get_user_list().await {
-                    apply_user_list_update(tag, client, engine, upd);
+                    apply_user_list_update(tag, client, engine, upd, user_sync);
                 }
             }
         }
         "sync.users" => {
             if let Ok(d) = serde_json::from_value::<WSUsersData>(evt.data) {
                 client.mark_users_synced();
+                user_sync.ws_full(Instant::now());
                 let _ = engine.replace_users(tag, &d.users);
             }
         }
         "sync.user.delta" => {
             if let Ok(d) = serde_json::from_value::<WSUserDeltaData>(evt.data) {
+                user_sync.ws_delta(d.users.iter().map(|u| u.id), Instant::now());
                 match d.action.as_str() {
                     "add" | "update" => {
                         let _ = engine.upsert_users(tag, &d.users);
@@ -511,6 +530,49 @@ fn apply_panel_cert_override(cfg: &mut NodeConfig, info: &NodeInfo) {
     }
 }
 
+/// What one node's report loop carries from cycle to cycle.
+struct ReportState {
+    v2_supported: bool,
+    /// Traffic handed back after a report that never reached the panel, per uid,
+    /// so the next cycle can tell it apart from fresh traffic.
+    restored: HashMap<i64, [u64; 2]>,
+    /// The panel still holds a device list from this node that has not been
+    /// replaced by an empty one.
+    devices_on_panel: bool,
+}
+
+impl Default for ReportState {
+    fn default() -> Self {
+        Self {
+            v2_supported: true,
+            restored: HashMap::new(),
+            devices_on_panel: false,
+        }
+    }
+}
+
+/// The cycle's deadline had already passed, so the call was never started.
+#[derive(Debug)]
+struct NotSent;
+
+impl std::fmt::Display for NotSent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "report deadline passed before the request was sent")
+    }
+}
+impl std::error::Error for NotSent {}
+
+/// Whether a failed traffic report may be sent again without billing twice.
+fn safe_to_resend(e: &anyhow::Error) -> bool {
+    e.is::<NotSent>() || r2bx_panel::client::is_not_delivered(e)
+}
+
+/// One report to the panel: traffic, online devices, violations.
+///
+/// `heartbeat`: post even when there is nothing to report. The panel marks a node
+/// online from its `/report` (or user-list) calls; a node on a live WebSocket no
+/// longer polls the user list, so without this an idle node showed as offline
+/// after 5 minutes and raised the panel's "node down" alert after 30.
 #[allow(clippy::too_many_arguments)]
 async fn report_cycle(
     tag: &str,
@@ -519,21 +581,20 @@ async fn report_cycle(
     limiter: &Arc<NodeLimiter>,
     ws: Option<&WSHandle>,
     min_report_bytes: u64,
-    v2_supported: &mut bool,
-    restored: &mut HashMap<i64, [u64; 2]>,
-    deadline: Option<tokio::time::Instant>,
+    state: &mut ReportState,
+    deadline: tokio::time::Instant,
+    heartbeat: bool,
 ) {
-    // A timed-out call is treated like a failed one (traffic restored), never dropped.
     async fn bounded<T>(
-        deadline: Option<tokio::time::Instant>,
+        deadline: tokio::time::Instant,
         f: impl std::future::Future<Output = anyhow::Result<T>>,
     ) -> anyhow::Result<T> {
-        match deadline {
-            Some(d) => tokio::time::timeout_at(d, f)
-                .await
-                .unwrap_or_else(|_| Err(anyhow::anyhow!("panel report timed out"))),
-            None => f.await,
+        if tokio::time::Instant::now() >= deadline {
+            return Err(anyhow::Error::new(NotSent));
         }
+        tokio::time::timeout_at(deadline, f)
+            .await
+            .unwrap_or_else(|_| Err(anyhow::anyhow!("panel report timed out")))
     }
 
     let traffic = engine.take_traffic(tag, min_report_bytes);
@@ -541,13 +602,13 @@ async fn report_cycle(
     // back after a failed report comes round again in the next `take`; counting
     // it again every cycle of a panel outage throttled users for traffic they
     // never sent.
-    if restored.is_empty() {
+    if state.restored.is_empty() {
         limiter.record_local_traffic(&traffic);
     } else {
         let fresh: Vec<UserTraffic> = traffic
             .iter()
             .map(|t| {
-                let prev = restored.remove(&t.uid).unwrap_or([0, 0]);
+                let prev = state.restored.remove(&t.uid).unwrap_or([0, 0]);
                 UserTraffic {
                     uid: t.uid,
                     upload: t.upload.saturating_sub(prev[0]),
@@ -557,12 +618,34 @@ async fn report_cycle(
             .collect();
         limiter.record_local_traffic(&fresh);
     }
-    let mut give_back = |traffic: &[UserTraffic]| {
-        engine.restore_traffic(tag, traffic);
-        for t in traffic {
-            let e = restored.entry(t.uid).or_insert([0, 0]);
-            e[0] = e[0].saturating_add(t.upload);
-            e[1] = e[1].saturating_add(t.download);
+    let restored = &mut state.restored;
+    // A failed traffic report is only sent again when it provably never reached
+    // the panel. The panel does not de-duplicate, and a resend is merged with the
+    // next interval's traffic, so retrying a report the panel did book (it was
+    // just slow to answer) billed the same bytes again every cycle.
+    let mut settle_failed = |what: &str, e: &anyhow::Error, traffic: &[UserTraffic]| {
+        if safe_to_resend(e) {
+            warn!(tag, "{what} not delivered, traffic kept for the next report: {e:#}");
+            engine.restore_traffic(tag, traffic);
+            for t in traffic {
+                let r = restored.entry(t.uid).or_insert([0, 0]);
+                r[0] = r[0].saturating_add(t.upload);
+                r[1] = r[1].saturating_add(t.download);
+            }
+        } else if traffic.is_empty() {
+            warn!(tag, "{what} failed: {e:#}");
+        } else {
+            let bytes: u64 = traffic
+                .iter()
+                .map(|t| t.upload.saturating_add(t.download))
+                .fold(0, u64::saturating_add);
+            warn!(
+                tag,
+                users = traffic.len(),
+                bytes,
+                "{what} failed after it was sent; the panel may already have booked it, \
+                 so this traffic is not sent again (avoids double billing): {e:#}"
+            );
         }
     };
     let online: HashMap<i64, Vec<String>> = limiter.take_online_users();
@@ -577,25 +660,32 @@ async fn report_cycle(
         }
     }
 
+    // The panel replaces this node's whole device list with each WS report, so
+    // when the last user leaves one empty report is needed to clear it; otherwise
+    // the departed devices keep counting against device limits until they expire.
+    if !online.is_empty() {
+        state.devices_on_panel = true;
+    }
     if let Some(w) = ws {
-        if w.is_connected() && !online.is_empty() {
+        if w.is_connected() && state.devices_on_panel {
             w.send_device_report(client.node_id, &online);
+            state.devices_on_panel = !online.is_empty();
         }
     }
 
-    if traffic.is_empty() && online.is_empty() {
+    let idle = traffic.is_empty() && online.is_empty();
+    if idle && !(heartbeat && state.v2_supported) {
         return;
     }
 
-    if *v2_supported {
+    if state.v2_supported {
         match bounded(deadline, client.report_v2(&traffic, &online)).await {
             Ok(()) => return,
             Err(e) if e.is::<r2bx_panel::client::UnsupportedReportError>() => {
-                *v2_supported = false;
+                state.v2_supported = false;
             }
             Err(e) => {
-                warn!(tag, "V2 report failed, restoring traffic: {e}");
-                give_back(&traffic);
+                settle_failed("V2 report", &e, &traffic);
                 return;
             }
         }
@@ -603,8 +693,7 @@ async fn report_cycle(
 
     if !traffic.is_empty() {
         if let Err(e) = bounded(deadline, client.report_user_traffic_v1(&traffic)).await {
-            warn!(tag, "V1 traffic report failed, restoring traffic: {e}");
-            give_back(&traffic);
+            settle_failed("V1 traffic report", &e, &traffic);
         }
     }
     if !online.is_empty() {
@@ -614,17 +703,149 @@ async fn report_cycle(
     }
 }
 
+/// Keeps polled user lists and WebSocket pushes from undoing each other.
+///
+/// The panel answers a poll from a snapshot that can be half a minute old, while
+/// a push describes the user as of now. Applied blindly, a poll landing just
+/// after a push put back what the push had changed: a user removed for running
+/// out of traffic was re-added, and a reset UUID reverted to the old one, until
+/// the next poll.
+#[derive(Default)]
+struct UserSync {
+    /// uid -> when a WebSocket delta last changed it.
+    touched: FxHashMap<i64, Instant>,
+    /// What a snapshot older than the push said about a touched uid (`None`:
+    /// not in the list). It becomes the truth once a later snapshot, newer than
+    /// the push, shows no further change for that uid.
+    deferred: FxHashMap<i64, Option<UserInfo>>,
+    /// When the WebSocket last delivered the whole list.
+    ws_full_at: Option<Instant>,
+    last_poll: Option<Instant>,
+}
+
+enum PolledUsers {
+    /// The whole snapshot predates a WebSocket full sync: nothing in it is news.
+    Stale,
+    Full(Vec<UserInfo>),
+    Delta {
+        add: Vec<UserInfo>,
+        remove: Vec<i64>,
+        /// The panel's user count, when the local table should now match it.
+        total: Option<usize>,
+    },
+}
+
+impl UserSync {
+    fn ws_delta(&mut self, uids: impl Iterator<Item = i64>, now: Instant) {
+        for uid in uids {
+            self.touched.insert(uid, now);
+        }
+    }
+
+    fn ws_full(&mut self, now: Instant) {
+        self.touched.clear();
+        self.deferred.clear();
+        self.ws_full_at = Some(now);
+    }
+
+    /// What of a polled update, describing the panel at `snapshot_at`, to apply.
+    /// `local` returns the node's current entries for the given uids.
+    fn reconcile(
+        &mut self,
+        upd: UserListUpdate,
+        snapshot_at: Instant,
+        local: impl FnOnce(&FxHashSet<i64>) -> Vec<UserInfo>,
+    ) -> PolledUsers {
+        let cutoff = snapshot_at.checked_sub(WS_GRACE).unwrap_or(snapshot_at);
+        if self.ws_full_at.is_some_and(|t| t > cutoff) {
+            // The next poll's delta starts from this snapshot, so nothing is lost.
+            return PolledUsers::Stale;
+        }
+        self.touched.retain(|_, t| *t > cutoff);
+        let recent: FxHashSet<i64> = self.touched.keys().copied().collect();
+
+        match upd {
+            UserListUpdate::Full(mut users) => {
+                // A full list settles everything except the uids pushed after it.
+                self.deferred.clear();
+                if !recent.is_empty() {
+                    for &uid in &recent {
+                        self.deferred.insert(uid, None);
+                    }
+                    users.retain(|u| match self.deferred.get_mut(&u.id) {
+                        Some(slot) => {
+                            *slot = Some(u.clone());
+                            false
+                        }
+                        None => true,
+                    });
+                    users.extend(local(&recent));
+                }
+                PolledUsers::Full(users)
+            }
+            UserListUpdate::Delta { mut add, mut remove, total } => {
+                if !self.deferred.is_empty() {
+                    let mentioned: FxHashSet<i64> =
+                        add.iter().map(|u| u.id).chain(remove.iter().copied()).collect();
+                    let settled: Vec<i64> = self
+                        .deferred
+                        .keys()
+                        .copied()
+                        .filter(|uid| !recent.contains(uid))
+                        .collect();
+                    for uid in settled {
+                        let state = self.deferred.remove(&uid).flatten();
+                        if mentioned.contains(&uid) {
+                            continue; // this delta carries something newer
+                        }
+                        match state {
+                            Some(info) => add.push(info),
+                            None => remove.push(uid),
+                        }
+                    }
+                }
+                if !recent.is_empty() {
+                    add.retain(|u| {
+                        let held = recent.contains(&u.id);
+                        if held {
+                            self.deferred.insert(u.id, Some(u.clone()));
+                        }
+                        !held
+                    });
+                    remove.retain(|uid| {
+                        let held = recent.contains(uid);
+                        if held {
+                            self.deferred.insert(*uid, None);
+                        }
+                        !held
+                    });
+                }
+                // While pushes newer than the snapshot are in play the two counts
+                // legitimately differ.
+                let total = (recent.is_empty() && self.deferred.is_empty() && total > 0).then_some(total);
+                PolledUsers::Delta { add, remove, total }
+            }
+        }
+    }
+}
+
 fn apply_user_list_update(
     tag: &str,
     client: &mut PanelClient,
     engine: &Arc<Engine>,
     upd: UserListUpdate,
+    user_sync: &mut UserSync,
 ) {
-    match upd {
-        UserListUpdate::Full(users) => {
+    let snapshot_at = client.user_list_at().unwrap_or_else(Instant::now);
+    let polled = user_sync.reconcile(upd, snapshot_at, |uids| {
+        engine.users_by_uid(tag, uids.iter().copied())
+    });
+    match polled {
+        PolledUsers::Stale => {}
+        PolledUsers::Full(users) => {
             let _ = engine.replace_users(tag, &users);
         }
-        UserListUpdate::Delta { add, remove, total } => {
+        PolledUsers::Delta { add, remove, total } => {
             if !remove.is_empty() {
                 let _ = engine.remove_uids(tag, &remove);
             }
@@ -632,7 +853,9 @@ fn apply_user_list_update(
                 let _ = engine.upsert_users(tag, &add);
             }
             let have = engine.user_count(tag);
-            if total > 0 && have != total {
+            if let Some(total) = total
+                && have != total
+            {
                 warn!(
                     tag,
                     have,
@@ -696,5 +919,93 @@ mod tests {
         );
         assert_eq!(out[0].data["action"], "update");
         assert_eq!(out[1].data["action"], "remove");
+    }
+
+    fn user(id: i64, uuid: &str) -> UserInfo {
+        UserInfo { id, uuid: uuid.into(), speed_limit: 0, device_limit: 0, conn_limit: 0 }
+    }
+
+    fn ids(users: &[UserInfo]) -> Vec<(i64, &str)> {
+        let mut v: Vec<_> = users.iter().map(|u| (u.id, u.uuid.as_str())).collect();
+        v.sort();
+        v
+    }
+
+    fn delta(add: Vec<UserInfo>, remove: Vec<i64>, total: usize) -> UserListUpdate {
+        UserListUpdate::Delta { add, remove, total }
+    }
+
+    /// A user kicked over the WebSocket must not come back because a poll
+    /// answered from a snapshot taken before the kick.
+    #[test]
+    fn stale_snapshot_does_not_undo_a_push() {
+        let t0 = Instant::now();
+        let at = |secs: u64| t0 + Duration::from_secs(secs);
+        let mut sync = UserSync::default();
+
+        // t=100: uid 1 removed (traffic used up), uid 2 got a new UUID.
+        sync.ws_delta([1, 2].into_iter(), at(100));
+
+        // Poll answered from a snapshot taken at t=80: it still lists both as before.
+        let full = UserListUpdate::Full(vec![user(1, "a"), user(2, "old"), user(3, "c")]);
+        let PolledUsers::Full(users) = sync.reconcile(full, at(80), |_| vec![user(2, "new")]) else {
+            panic!("expected a full list");
+        };
+        assert_eq!(ids(&users), [(2, "new"), (3, "c")]);
+
+        // Next snapshot (t=130) is newer than the pushes and reports both changes.
+        let PolledUsers::Delta { add, remove, total } =
+            sync.reconcile(delta(vec![user(2, "new")], vec![1], 2), at(130), |_| vec![])
+        else {
+            panic!("expected a delta");
+        };
+        assert_eq!(ids(&add), [(2, "new")]);
+        assert_eq!(remove, [1]);
+        assert_eq!(total, Some(2));
+        assert!(sync.touched.is_empty() && sync.deferred.is_empty());
+    }
+
+    /// A change the snapshot has but the push did not carry (made by bulk SQL
+    /// right after the push) is held back once, then applied; it is not lost.
+    #[test]
+    fn held_back_change_is_applied_once_the_snapshot_is_newer() {
+        let t0 = Instant::now();
+        let at = |secs: u64| t0 + Duration::from_secs(secs);
+        let mut sync = UserSync::default();
+
+        sync.ws_delta([5].into_iter(), at(98));
+        // Snapshot at t=100 is within the grace of the push: held back, count check off.
+        let PolledUsers::Delta { add, remove, total } =
+            sync.reconcile(delta(vec![user(5, "bulk"), user(6, "x")], vec![7], 10), at(100), |_| vec![])
+        else {
+            panic!("expected a delta");
+        };
+        assert_eq!(ids(&add), [(6, "x")]);
+        assert_eq!(remove, [7]);
+        assert_eq!(total, None);
+
+        // Snapshot at t=160 shows no further change for uid 5: the held one was right.
+        let PolledUsers::Delta { add, remove, total } =
+            sync.reconcile(delta(vec![], vec![], 10), at(160), |_| vec![])
+        else {
+            panic!("expected a delta");
+        };
+        assert_eq!(ids(&add), [(5, "bulk")]);
+        assert!(remove.is_empty());
+        assert_eq!(total, Some(10));
+    }
+
+    #[test]
+    fn snapshot_older_than_a_ws_full_sync_is_ignored() {
+        let t0 = Instant::now();
+        let at = |secs: u64| t0 + Duration::from_secs(secs);
+        let mut sync = UserSync::default();
+        sync.ws_delta([1].into_iter(), at(90));
+        sync.ws_full(at(100));
+
+        let stale = sync.reconcile(UserListUpdate::Full(vec![user(1, "a")]), at(85), |_| vec![]);
+        assert!(matches!(stale, PolledUsers::Stale));
+        let fresh = sync.reconcile(UserListUpdate::Full(vec![user(1, "a")]), at(140), |_| vec![]);
+        assert!(matches!(fresh, PolledUsers::Full(u) if u.len() == 1));
     }
 }

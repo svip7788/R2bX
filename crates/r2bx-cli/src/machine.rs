@@ -280,6 +280,16 @@ async fn handle_machine_ws_event(
                 handle_command(cfg, version, ws, reload, running, cmd).await;
             }
         }
+        "machine.term.open" => {
+            // R2bX has no web terminal. Say so, so the panel closes the session with
+            // a reason instead of leaving the admin on a blank, hanging terminal.
+            if let (Some(w), Some(sid)) = (ws, evt.data.get("sid").and_then(|v| v.as_str())) {
+                w.send_event(
+                    "machine.term.exit",
+                    &serde_json::json!({ "sid": sid, "reason": "R2bX 暂不支持网页终端" }),
+                );
+            }
+        }
         _ => {
             // Route node-targeted events (supports both `node_id` and `caps=multi` `node_ids`).
             if let Some(ids) = evt.data.get("node_ids").and_then(|v| v.as_array()) {

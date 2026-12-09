@@ -49,6 +49,9 @@ struct UserListJson {
     delta: bool,
     #[serde(default, deserialize_with = "de_null_default")]
     total: usize,
+    /// Seconds between the panel taking this snapshot and answering with it.
+    #[serde(default, deserialize_with = "de_null_default")]
+    age: u64,
     #[serde(default)]
     users: Option<Vec<UserInfo>>,
     #[serde(default, deserialize_with = "de_null_default")]
@@ -75,6 +78,39 @@ impl std::fmt::Display for UnsupportedReportError {
 }
 impl std::error::Error for UnsupportedReportError {}
 
+/// The panel (or a gateway in front of it) answered a report with a non-success status.
+#[derive(Debug)]
+pub struct StatusError(pub StatusCode);
+
+impl std::fmt::Display for StatusError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "panel answered {}", self.0)
+    }
+}
+impl std::error::Error for StatusError {}
+
+/// True when a failed report certainly never reached the panel's accounting: the
+/// connection could not be made (dial / DNS / TLS), or a gateway said the upstream
+/// was unavailable. Only then is it safe to send the same traffic again.
+///
+/// Everything else (a timeout after the request went out, a dropped connection,
+/// a 500) leaves it unknown whether the panel already booked the traffic. The
+/// panel has no de-duplication, and a resend carries the old traffic merged with
+/// the new, so retrying an ambiguous failure bills users twice, then three
+/// times, for as long as the panel stays slow.
+pub fn is_not_delivered(err: &anyhow::Error) -> bool {
+    for cause in err.chain() {
+        if let Some(se) = cause.downcast_ref::<StatusError>() {
+            // 429 rate limited; 502/503 upstream down; 521-523 Cloudflare could not reach the origin.
+            return matches!(se.0.as_u16(), 429 | 502 | 503 | 521 | 522 | 523);
+        }
+        if let Some(re) = cause.downcast_ref::<reqwest::Error>() {
+            return re.is_connect();
+        }
+    }
+    false
+}
+
 pub enum UserListUpdate {
     Full(Vec<UserInfo>),
     Delta {
@@ -98,6 +134,7 @@ pub struct PanelClient {
     user_etag: String,
     user_ver: String,
     last_full_fetch: Option<Instant>,
+    user_list_at: Option<Instant>,
 }
 
 pub(crate) fn build_http_client(send_ip: &str, timeout_secs: u64) -> Result<HttpClient> {
@@ -107,6 +144,9 @@ pub(crate) fn build_http_client(send_ip: &str, timeout_secs: u64) -> Result<Http
     let mut builder = HttpClient::builder()
         .default_headers(headers)
         .timeout(timeout)
+        // Shorter than a report cycle's deadline, so an unreachable panel fails as a
+        // connect error (traffic safely kept) and not as an ambiguous timeout.
+        .connect_timeout(timeout.min(Duration::from_secs(6)))
         .pool_max_idle_per_host(4);
     if !send_ip.is_empty() {
         if let Ok(ip) = send_ip.parse::<IpAddr>() {
@@ -131,6 +171,7 @@ impl PanelClient {
             user_etag: String::new(),
             user_ver: String::new(),
             last_full_fetch: None,
+            user_list_at: None,
         })
     }
 
@@ -228,6 +269,14 @@ impl PanelClient {
         self.last_full_fetch = Some(Instant::now());
     }
 
+    /// The moment (on this machine's clock) the last fetched user list describes.
+    /// The panel serves a snapshot that can be half a minute old and says how old
+    /// (`age`); anything pushed over the WebSocket after this moment is newer
+    /// than the list.
+    pub fn user_list_at(&self) -> Option<Instant> {
+        self.user_list_at
+    }
+
     /// Fetch user list (supports msgpack, ETag 304, and Xboard-pro `ver` delta sync).
     /// Returns `Ok(None)` when unchanged (304). Never keeps a duplicate copy of users in RAM.
     pub async fn get_user_list(&mut self) -> Result<Option<UserListUpdate>> {
@@ -258,6 +307,7 @@ impl PanelClient {
             req = req.header(IF_NONE_MATCH, &self.user_etag);
         }
 
+        let sent_at = Instant::now();
         let resp = req.send().await.map_err(reqwest::Error::without_url).with_context(|| format!("GET {url}"))?;
         if resp.status() == StatusCode::NOT_MODIFIED {
             return Ok(None);
@@ -290,12 +340,18 @@ impl PanelClient {
             self.user_ver.clear();
             self.user_etag = etag;
             self.last_full_fetch = Some(Instant::now());
+            self.user_list_at = Some(sent_at);
             return Ok(Some(UserListUpdate::Full(users)));
         }
 
         let parsed: UserListJson =
             serde_json::from_slice(&body).context("decode json user list")?;
         drop(body);
+        self.user_list_at = Some(
+            sent_at
+                .checked_sub(Duration::from_secs(parsed.age.min(86_400)))
+                .unwrap_or(sent_at),
+        );
         if parsed.delta {
             if ver == "0" {
                 bail!("unexpected delta user list without base version");
@@ -336,6 +392,9 @@ impl PanelClient {
     }
 
     /// Merged V2 report (traffic + alive). Returns `UnsupportedReportError` on 404/405/501.
+    /// With nothing to report it still posts `{}`: the panel refreshes the node's
+    /// "last seen" time on this call, and it is the only one an idle node on a
+    /// live WebSocket makes.
     pub async fn report_v2(
         &self,
         traffic: &[UserTraffic],
@@ -375,7 +434,10 @@ impl PanelClient {
         }
         if !status.is_success() {
             let body = resp.text().await.unwrap_or_default();
-            bail!("report_v2 failed: {status} {}", err_body(body.as_bytes(), &self.token));
+            return Err(anyhow::Error::new(StatusError(status)).context(format!(
+                "report_v2 failed: {status} {}",
+                err_body(body.as_bytes(), &self.token)
+            )));
         }
         Ok(())
     }
@@ -398,7 +460,9 @@ impl PanelClient {
             .map_err(reqwest::Error::without_url)
             .with_context(|| format!("POST {url}"))?;
         if !resp.status().is_success() {
-            bail!("report_user_traffic_v1 failed: {}", resp.status());
+            let status = resp.status();
+            return Err(anyhow::Error::new(StatusError(status))
+                .context(format!("report_user_traffic_v1 failed: {status}")));
         }
         Ok(())
     }
@@ -729,6 +793,95 @@ mod tests {
         assert!(j.users.is_none(), "must be rejected, not treated as zero users");
         let j: UserListJson = serde_json::from_str(r#"{"users":[]}"#).unwrap();
         assert_eq!(j.users.map(|u| u.len()), Some(0));
+    }
+
+    fn test_client(port: u16) -> PanelClient {
+        let cfg: ApiConfig = serde_json::from_value(serde_json::json!({
+            "ApiHost": format!("http://127.0.0.1:{port}"),
+            "ApiKey": "k",
+            "NodeID": 1,
+            "NodeType": "vless",
+            "Timeout": 1,
+        }))
+        .unwrap();
+        PanelClient::new(&cfg, 0).unwrap()
+    }
+
+    /// One-request HTTP server: answers with `status`, or never answers when `None`.
+    /// Returns its port and the request body it received.
+    async fn serve_once(status: Option<u16>) -> (u16, tokio::sync::oneshot::Receiver<String>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            let body = loop {
+                let n = sock.read(&mut tmp).await.unwrap();
+                buf.extend_from_slice(&tmp[..n]);
+                let text = String::from_utf8_lossy(&buf).to_string();
+                if let Some(head_end) = text.find("\r\n\r\n") {
+                    let len: usize = text[..head_end]
+                        .lines()
+                        .find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse().unwrap()))
+                        .unwrap_or(0);
+                    if text.len() >= head_end + 4 + len {
+                        break text[head_end + 4..].to_string();
+                    }
+                }
+                if n == 0 {
+                    break String::new();
+                }
+            };
+            let _ = tx.send(body);
+            match status {
+                Some(code) => {
+                    let resp = format!("HTTP/1.1 {code} X\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                }
+                None => tokio::time::sleep(Duration::from_secs(30)).await,
+            }
+        });
+        (port, rx)
+    }
+
+    #[tokio::test]
+    async fn idle_report_still_posts_an_empty_heartbeat() {
+        let (port, body) = serve_once(Some(200)).await;
+        test_client(port).report_v2(&[], &HashMap::new()).await.unwrap();
+        assert_eq!(body.await.unwrap(), "{}");
+    }
+
+    #[tokio::test]
+    async fn only_undelivered_reports_may_be_resent() {
+        let traffic = [UserTraffic { uid: 7, upload: 1, download: 2 }];
+        let alive = HashMap::new();
+
+        // Nothing listening: the request never left.
+        let port = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let e = test_client(port).report_v2(&traffic, &alive).await.unwrap_err();
+        assert!(is_not_delivered(&e), "refused connection: {e:#}");
+
+        // Gateway says the panel is down.
+        let (port, _b) = serve_once(Some(503)).await;
+        let e = test_client(port).report_v2(&traffic, &alive).await.unwrap_err();
+        assert!(is_not_delivered(&e), "503: {e:#}");
+
+        // The panel got the request and then failed or went quiet: it may have
+        // booked the traffic, so sending it again would bill it twice.
+        let (port, _b) = serve_once(Some(500)).await;
+        let e = test_client(port).report_v2(&traffic, &alive).await.unwrap_err();
+        assert!(!is_not_delivered(&e), "500: {e:#}");
+
+        let (port, body) = serve_once(None).await;
+        let e = test_client(port).report_v2(&traffic, &alive).await.unwrap_err();
+        assert!(!is_not_delivered(&e), "timeout after send: {e:#}");
+        assert_eq!(body.await.unwrap(), r#"{"traffic":{"7":[1,2]}}"#);
     }
 
     #[test]
