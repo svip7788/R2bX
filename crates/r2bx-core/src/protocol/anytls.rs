@@ -22,7 +22,7 @@ use r2bx_common::config::NodeOptions;
 use r2bx_common::limiter::{ConnGuard, LimitCheck, NodeLimiter};
 use r2bx_common::probe::{match_probe_response, PROBE_PORT};
 use r2bx_common::ratelimit::BucketHolder;
-use r2bx_common::sniffer::{sniff_tcp, sniff_udp};
+use r2bx_common::sniffer::sniff_tcp;
 use r2bx_common::sshguard::SSH_PORT;
 use r2bx_common::types::AnyTlsConfig;
 use r2bx_common::user_table::{UserSlot, UserTable};
@@ -32,6 +32,7 @@ use crate::copy::{pump_tcp_readable, Activity, DEFAULT_CONN_IDLE};
 use crate::outbound::{
     bind_tcp_listener, dial_tcp, DialConfig, OutUdpTransport, SessionUdpRouter,
 };
+use crate::protocol::udp_guard::{check_udp_packet, SeenDests, UdpVerdict};
 use crate::proxy_proto::read_proxy_protocol;
 
 const CMD_WASTE: u8 = 0;
@@ -702,12 +703,8 @@ async fn run_stream_task(
         }
     }
 
-    // 6. Domain rule, ip_watch monitoring & SSH port-22 guard
+    // 6. Domain rule, SSH port-22 guard & ip_watch monitoring
     let target_host = dest.host_str();
-    if cfg.limiter.has_ip_watch() {
-        cfg.limiter
-            .check_ip_watch(user.uid, &client_ip_str, &orig_host, &target_host);
-    }
     if cfg.limiter.check_domain_rule(&target_host) {
         let _ = frame_tx
             .send(OutFrame {
@@ -727,6 +724,11 @@ async fn run_stream_task(
             })
             .await;
         return;
+    }
+    // ip_watch after block rules (V2bX-pro order): rejected attempts never count.
+    if cfg.limiter.has_ip_watch() {
+        cfg.limiter
+            .check_ip_watch(user.uid, &client_ip_str, &orig_host, &target_host);
     }
 
     // 7. Plaintext HTTP latency probe fast-reply (port 80 `/generate_204`, `cp.cloudflare.com`, etc.)
@@ -1133,6 +1135,7 @@ async fn run_uot_v2_stream(
 
     // Uplink UoT packet decode & send loop
     let client_ip_str = client_ip.to_string();
+    let mut seen = SeenDests::default();
     loop {
         // Drain complete packets currently in `buf`. Parsed with a cursor and
         // compacted once per read: copying each payload out and draining per packet
@@ -1164,24 +1167,21 @@ async fn run_uot_v2_stream(
             let payload = &rest[hdr_len + 2..hdr_len + 2 + plen];
             off += hdr_len + 2 + plen;
 
-            if !cfg.disable_sniffing
-                && let Some(s) = sniff_udp(payload)
-                && s.protocol == "bittorrent"
-                && !cfg.limiter.allow_bt()
-            {
-                cfg.limiter
-                    .ban_bittorrent(user.uid, &client_ip_str, &pkt_dest.to_string());
-                malformed = true;
-                break;
-            }
-
-            let pkt_host = pkt_dest.host_str();
-            if cfg.limiter.has_ip_watch() {
-                cfg.limiter
-                    .check_ip_watch(user.uid, &client_ip_str, &pkt_host, &pkt_host);
-            }
-            if cfg.limiter.has_domain_rules() && cfg.limiter.check_domain_rule(&pkt_host) {
-                continue;
+            match check_udp_packet(
+                &cfg.limiter,
+                !cfg.disable_sniffing,
+                &mut seen,
+                user.uid,
+                &client_ip_str,
+                pkt_dest,
+                payload,
+            ) {
+                UdpVerdict::Forward => {}
+                UdpVerdict::Drop => continue,
+                UdpVerdict::Ban => {
+                    malformed = true;
+                    break;
+                }
             }
 
             user.add_up(payload.len() as u64);

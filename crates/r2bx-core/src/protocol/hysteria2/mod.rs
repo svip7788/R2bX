@@ -27,13 +27,14 @@ use r2bx_common::config::NodeOptions;
 use r2bx_common::limiter::{ConnGuard, LimitCheck, NodeLimiter};
 use r2bx_common::probe::{match_probe_response, PROBE_PORT};
 use r2bx_common::ratelimit::BucketHolder;
-use r2bx_common::sniffer::{sniff_tcp, sniff_udp};
+use r2bx_common::sniffer::sniff_tcp;
 use r2bx_common::sshguard::SSH_PORT;
 use r2bx_common::types::Hysteria2Config;
 use r2bx_common::user_table::{UserSlot, UserTable};
 
 use crate::cert::build_tls_server_config;
 use crate::copy::{Activity, DEFAULT_CONN_IDLE};
+use crate::protocol::udp_guard::{check_udp_packet, SeenDests, UdpVerdict};
 use crate::outbound::{
     bind_quic_udp_socket, dial_tcp, DialConfig, OutUdpTransport, SessionUdpRouter,
 };
@@ -525,10 +526,6 @@ async fn handle_tcp_stream(
     }
 
     let target_host = dest.host_str();
-    if cfg.limiter.has_ip_watch() {
-        cfg.limiter
-            .check_ip_watch(user.uid, &client_ip_str, &orig_host, &target_host);
-    }
     if cfg.limiter.check_domain_rule(&target_host) {
         let _ = send.finish();
         return;
@@ -536,6 +533,11 @@ async fn handle_tcp_stream(
     if dest.port == SSH_PORT && cfg.limiter.check_ssh(user.uid, &client_ip_str, &target_host) {
         let _ = send.finish();
         return;
+    }
+    // ip_watch after block rules (V2bX-pro order): rejected attempts never count.
+    if cfg.limiter.has_ip_watch() {
+        cfg.limiter
+            .check_ip_watch(user.uid, &client_ip_str, &orig_host, &target_host);
     }
 
     // Plaintext HTTP latency probe fast-reply (with keep-alive for mihomo unified-delay)
@@ -970,6 +972,7 @@ async fn run_udp_session_worker(
 
     // Uplink UDP packets
     let client_ip_str = client_ip.to_string();
+    let mut seen = SeenDests::default();
     let cancelled = cancel.cancelled();
     let idle = act.idle(UDP_SESSION_IDLE);
     tokio::pin!(cancelled, idle);
@@ -984,22 +987,18 @@ async fn run_udp_session_worker(
             break;
         };
         act.touch();
-        if !cfg.disable_sniffing {
-            if let Some(s) = sniff_udp(&payload) {
-                if s.protocol == "bittorrent" && !cfg.limiter.allow_bt() {
-                    cfg.limiter
-                        .ban_bittorrent(user.uid, &client_ip_str, &dest.to_string());
-                    break;
-                }
-            }
-        }
-        let dest_host = dest.host_str();
-        if cfg.limiter.has_ip_watch() {
-            cfg.limiter
-                .check_ip_watch(user.uid, &client_ip_str, &dest_host, &dest_host);
-        }
-        if cfg.limiter.has_domain_rules() && cfg.limiter.check_domain_rule(&dest_host) {
-            continue;
+        match check_udp_packet(
+            &cfg.limiter,
+            !cfg.disable_sniffing,
+            &mut seen,
+            user.uid,
+            &client_ip_str,
+            &dest,
+            &payload,
+        ) {
+            UdpVerdict::Forward => {}
+            UdpVerdict::Drop => continue,
+            UdpVerdict::Ban => break,
         }
         user.add_up(payload.len() as u64);
         if let Some(bh) = &bucket {
