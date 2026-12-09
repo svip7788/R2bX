@@ -167,6 +167,7 @@ async fn run_machine_loop(
                 status.v2bx = V2bXStatus {
                     status: "active".to_string(),
                     version: read_installed_version(&version),
+                    core: V2bXStatus::CORE,
                 };
                 if let Err(e) = client.report_status(&status).await {
                     warn!("Report machine status failed: {e}");

@@ -59,10 +59,18 @@ pub struct NetSpeed {
     pub out_speed: f64,
 }
 
+/// Panel field name is `v2bx` for compatibility; `core` tells Xboard-pro which
+/// node core runs on the machine (V2bX omits it), so install/upgrade pick the right
+/// release, service name and paths.
 #[derive(Debug, Clone, Serialize)]
 pub struct V2bXStatus {
     pub status: String,
     pub version: String,
+    pub core: &'static str,
+}
+
+impl V2bXStatus {
+    pub const CORE: &'static str = "r2bx";
 }
 
 #[derive(Debug, Clone, Serialize)]

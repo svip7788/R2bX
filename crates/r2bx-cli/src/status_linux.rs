@@ -55,6 +55,7 @@ impl StatusCollector {
             v2bx: V2bXStatus {
                 status: "running".to_string(),
                 version: String::new(),
+                core: V2bXStatus::CORE,
             },
         }
     }
