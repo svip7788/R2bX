@@ -156,6 +156,7 @@ mod tests {
     fn blocked_destination_is_dropped_and_not_counted() {
         let l = limiter(1);
         l.update_rules(&NodeRules {
+            dns: Vec::new(),
             allow_bt: false,
             regexp: vec![r"(\.|^)blocked\.example$".into()],
             protocol: Vec::new(),

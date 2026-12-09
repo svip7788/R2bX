@@ -19,6 +19,7 @@ quinn.workspace = true
 quinn-proto.workspace = true
 quinn-udp.workspace = true
 rand.workspace = true
+reqwest.workspace = true
 rcgen.workspace = true
 rustc-hash.workspace = true
 rustls.workspace = true
@@ -28,6 +29,7 @@ socket2.workspace = true
 tokio.workspace = true
 tokio-rustls.workspace = true
 tracing.workspace = true
+webpki-roots.workspace = true
 r2bx-common = { path = "../r2bx-common" }
 
 [target.'cfg(target_os = "linux")'.dependencies]

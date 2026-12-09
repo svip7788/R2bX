@@ -13,7 +13,7 @@ use sha2::{Digest, Sha256};
 use r2bx_common::config::ApiConfig;
 use r2bx_common::types::{
     de_null_default, AnyTlsConfig, DynamicSpeedLimit, Hysteria2Config, IPWatch, NodeInfo,
-    NodeRules, PanelCertConfig, ProtocolConfig, RealityExtraConfig, RelayRule, SecurityMode,
+    DnsRule, NodeRules, PanelCertConfig, ProtocolConfig, RealityExtraConfig, RelayRule, SecurityMode,
     TlsSettings, UserEgress, UserInfo, UserTraffic, ViolationItem, VlessConfig,
 };
 
@@ -651,6 +651,20 @@ pub fn parse_node_info(node_id: i64, node_type: &str, body: &[u8]) -> Result<Nod
                                 .regexp
                                 .push(m.strip_prefix("regexp:").unwrap_or(&m).to_string());
                         }
+                    }
+                }
+                // `match[0] == "main"` carries a raw xray DNS config, which only
+                // applies to xray-based nodes.
+                "dns" if matches.first().is_some_and(|m| m != "main") => {
+                    let server = r
+                        .get("action_value")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    let id = r.get("id").and_then(|x| x.as_i64()).unwrap_or(0);
+                    if !server.is_empty() {
+                        rules.dns.push(DnsRule { id, matches, server });
                     }
                 }
                 "proxy" => {

@@ -133,6 +133,15 @@ pub struct NodeRules {
     pub regexp: Vec<String>,
     pub protocol: Vec<String>,
     pub relay: Vec<RelayRule>,
+    pub dns: Vec<DnsRule>,
+}
+
+/// Panel route `action: dns`: names matching `matches` resolve through `server`.
+#[derive(Debug, Clone)]
+pub struct DnsRule {
+    pub id: i64,
+    pub matches: Vec<String>,
+    pub server: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

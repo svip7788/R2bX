@@ -238,6 +238,8 @@ struct RulesSnapshot {
     domain_rules: Option<regex::RegexSet>,
     protocol_rules: Vec<String>,
     relay_rules: Vec<CompiledRelayRule>,
+    /// Panel `dns` routes; `outbound` is always `ParsedOutbound::Dns`.
+    dns_rules: Vec<CompiledRelayRule>,
 }
 
 struct AliveState {
@@ -485,10 +487,30 @@ impl NodeLimiter {
                 outbound,
             });
         }
+        let mut dns_rules = Vec::new();
+        for r in &rules.dns {
+            let matchers: Vec<DomainMatcher> =
+                r.matches.iter().filter_map(|m| DomainMatcher::compile(m)).collect();
+            if matchers.is_empty() {
+                tracing::warn!(route = r.id, "Skip dns rule without a usable match line");
+                continue;
+            }
+            dns_rules.push(CompiledRelayRule {
+                id: r.id,
+                matchers,
+                outbound: ParsedOutbound::Dns(r.server.clone()),
+            });
+        }
+        if !dns_rules.is_empty() && !crate::config::custom_dns_allowed() {
+            tracing::info!(
+                "Panel dns routes are ignored: AllowCustomDNS is off, names resolve through the system resolver"
+            );
+        }
         self.rules.store(Arc::new(RulesSnapshot {
             domain_rules,
             protocol_rules,
             relay_rules,
+            dns_rules,
         }));
     }
 
@@ -1098,7 +1120,9 @@ impl NodeLimiter {
 
     #[inline]
     pub fn has_relay_rules(&self) -> bool {
-        !self.rules.load().relay_rules.is_empty()
+        let rules = self.rules.load();
+        !rules.relay_rules.is_empty()
+            || (!rules.dns_rules.is_empty() && crate::config::custom_dns_allowed())
     }
 
     /// Match a target `(host_or_domain, optional_ip, port)` against panel `proxy` relay rules.
@@ -1110,7 +1134,8 @@ impl NodeLimiter {
         port: u16,
     ) -> Option<ParsedOutbound> {
         let rules = self.rules.load();
-        if rules.relay_rules.is_empty() {
+        let dns_on = !rules.dns_rules.is_empty() && crate::config::custom_dns_allowed();
+        if rules.relay_rules.is_empty() && !dns_on {
             return None;
         }
         let lower = host.trim().trim_end_matches('.').to_ascii_lowercase();
@@ -1127,6 +1152,15 @@ impl NodeLimiter {
                 .any(|m| m.matches_target(&lower, parsed_ip, port))
             {
                 return Some(r.outbound.clone());
+            }
+        }
+        // No relay: a `dns` route picks the resolver for the target domain (V2bX-pro
+        // `MatchDNS`: domains only, no port/IP matching).
+        if dns_on && lower.parse::<IpAddr>().is_err() && !lower.is_empty() {
+            for r in &rules.dns_rules {
+                if r.matchers.iter().any(|m| m.matches_target(&lower, None, 0)) {
+                    return Some(r.outbound.clone());
+                }
             }
         }
         None
@@ -1471,6 +1505,7 @@ mod tests {
         .collect();
 
         l.update_rules(&NodeRules {
+            dns: Vec::new(),
             allow_bt: false,
             regexp: audit_patterns,
             protocol: Vec::new(),
@@ -1665,5 +1700,40 @@ mod tests {
         let v = l.drain_violations();
         assert_eq!(v.len(), 1);
         assert_eq!(v[0].kind, "speed");
+    }
+
+    #[test]
+    fn dns_routes_apply_only_with_allow_custom_dns_and_after_relays() {
+        use crate::types::{DnsRule, RelayRule};
+        let l = NodeLimiter::new(&LimitConfig::default());
+        l.update_rules(&NodeRules {
+            relay: vec![RelayRule {
+                id: 1,
+                matches: vec!["openai.com".into()],
+                outbound: "socks5://10.9.9.9:1080".into(),
+            }],
+            dns: vec![DnsRule {
+                id: 2,
+                matches: vec!["netflix.com".into(), "openai.com".into()],
+                server: "8.8.8.8".into(),
+            }],
+            ..NodeRules::default()
+        });
+        crate::config::set_allow_custom_dns(false);
+        assert_eq!(l.match_relay_outbound("www.netflix.com", None, 443), None);
+        crate::config::set_allow_custom_dns(true);
+        assert_eq!(
+            l.match_relay_outbound("www.netflix.com", None, 443),
+            Some(ParsedOutbound::Dns("8.8.8.8".into()))
+        );
+        // A relay rule wins over a dns rule for the same name.
+        assert!(matches!(
+            l.match_relay_outbound("api.openai.com", None, 443),
+            Some(ParsedOutbound::Socks5 { .. })
+        ));
+        // IP targets never use a dns route.
+        assert_eq!(l.match_relay_outbound("1.2.3.4", None, 443), None);
+        assert_eq!(l.match_relay_outbound("example.com", None, 443), None);
+        crate::config::set_allow_custom_dns(false);
     }
 }

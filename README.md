@@ -41,6 +41,16 @@ R2bX machine set --panel URL --machine-id 1 --token TOKEN
 R2bX machine remove --panel URL
 ```
 
+## 面板「指定 DNS」路由
+
+默认所有域名都用本机系统 DNS 解析（`/etc/resolv.conf`，机房的解锁 DNS 配在这里），面板下发的 `dns` 路由不生效，与 V2bX 一致。需要按面板路由走指定 DNS（`https://` DoH、`tls://` DoT、`tcp://`、`udp://` 或 IP）时，在 `/etc/R2bX/config.json` 顶层加：
+
+```json
+"AllowCustomDNS": true
+```
+
+然后执行 `r2bx reload`。转发规则和独享 IP 优先于 DNS 规则。
+
 ## 从源码编译
 
 ```bash

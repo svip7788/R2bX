@@ -1520,6 +1520,7 @@ dependencies = [
  "r2bx-core",
  "rand 0.8.8",
  "rcgen",
+ "reqwest",
  "rustc-hash",
  "rustls",
  "rustls-pemfile",
@@ -1530,6 +1531,7 @@ dependencies = [
  "tokio-rustls",
  "tracing",
  "uuid",
+ "webpki-roots 1.0.12",
 ]
 
 [[package]]

@@ -70,7 +70,30 @@ impl Default for DialConfig {
 /// its internal-address policy. The check runs on the *resolved* address, so a
 /// public name pointing at 127.0.0.1 / 169.254.169.254 is refused too.
 pub async fn resolve_dest(dest: &Destination, cfg: &DialConfig) -> Result<SocketAddr> {
-    let addr = resolve_with(dest, cfg.dns_strategy).await?;
+    resolve_dest_via(dest, cfg, None).await
+}
+
+/// [`resolve_dest`], resolving a domain through the panel `dns` route server
+/// `dns` instead of the system resolver when one matched.
+pub async fn resolve_dest_via(
+    dest: &Destination,
+    cfg: &DialConfig,
+    dns: Option<&str>,
+) -> Result<SocketAddr> {
+    let addr = match (dns, &dest.host) {
+        (Some(server), Host::Domain(domain)) => {
+            let ips = crate::dns_upstream::resolve(server, domain, cfg.dns_strategy).await?;
+            let pick = match cfg.dns_strategy {
+                DnsStrategy::ForceIPv4 => ips.iter().find(|ip| ip.is_ipv4()),
+                DnsStrategy::ForceIPv6 => ips.iter().find(|ip| ip.is_ipv6()),
+                DnsStrategy::UseIPv4 => ips.iter().find(|ip| ip.is_ipv4()).or_else(|| ips.first()),
+                DnsStrategy::AsIs => ips.first(),
+            };
+            let ip = pick.ok_or_else(|| anyhow!("no usable address for {domain} from {server}"))?;
+            SocketAddr::new(*ip, dest.port)
+        }
+        _ => resolve_with(dest, cfg.dns_strategy).await?,
+    };
     if cfg.block_private && r2bx_common::addr::is_internal_ip(addr.ip()) {
         bail!("destination {addr} is an internal address (blocked)");
     }
@@ -140,6 +163,10 @@ pub async fn dial_tcp(
     match override_outbound {
         None => {
             let target = resolve_dest(dest, cfg).await?;
+            dial_tcp_addr(target, cfg.send_ip).await
+        }
+        Some(ParsedOutbound::Dns(server)) => {
+            let target = resolve_dest_via(dest, cfg, Some(server)).await?;
             dial_tcp_addr(target, cfg.send_ip).await
         }
         Some(ParsedOutbound::Invalid(reason)) => {
@@ -613,6 +640,8 @@ pub enum OutUdpTransport {
         dial_cfg: DialConfig,
         /// Set for a `bind:IP` exit: targets of the other family are refused.
         bind_ip: Option<IpAddr>,
+        /// Panel `dns` route server for domain targets (None: system resolver).
+        dns: Option<String>,
     },
     Socks5(Socks5UdpRelay),
     Shadowsocks(ShadowsocksUdpRelay),
@@ -631,6 +660,17 @@ impl OutUdpTransport {
                     sock,
                     dial_cfg: base_cfg.clone(),
                     bind_ip: None,
+                    dns: None,
+                })
+            }
+            Some(ParsedOutbound::Dns(server)) => {
+                let ipv6 = base_cfg.send_ip.map(|ip| ip.is_ipv6()).unwrap_or(false);
+                let sock = bind_udp(base_cfg.send_ip, ipv6).await?;
+                Ok(Self::Direct {
+                    sock,
+                    dial_cfg: base_cfg.clone(),
+                    bind_ip: None,
+                    dns: Some(server.clone()),
                 })
             }
             Some(ParsedOutbound::Invalid(reason)) => {
@@ -642,6 +682,7 @@ impl OutUdpTransport {
                     sock,
                     dial_cfg: bound_dial_config(*ip, base_cfg.block_private),
                     bind_ip: Some(*ip),
+                    dns: None,
                 })
             }
             Some(ParsedOutbound::Socks5 {
@@ -686,8 +727,9 @@ impl OutUdpTransport {
                 sock,
                 dial_cfg,
                 bind_ip,
+                dns,
             } => {
-                let target = resolve_dest(dest, dial_cfg).await?;
+                let target = resolve_dest_via(dest, dial_cfg, dns.as_deref()).await?;
                 if let Some(ip) = bind_ip {
                     check_bind_family(*ip, target)?;
                 }
@@ -804,6 +846,7 @@ impl SessionUdpRouter {
                 method,
                 password,
             } => format!("ss:{method}:{password}@{server}:{port}"),
+            ParsedOutbound::Dns(server) => format!("dns:{server}"),
             // Non-UDP proxy (`http://`) or unusable outbound matched by a relay rule:
             // drop the packet so the host IP never leaks.
             ParsedOutbound::Http { .. } | ParsedOutbound::Invalid(_) => return,
@@ -1011,6 +1054,7 @@ mod tests {
 
         let limiter = NodeLimiter::new(&LimitConfig::default());
         limiter.update_rules(&NodeRules {
+            dns: Vec::new(),
             allow_bt: false,
             regexp: Vec::new(),
             protocol: Vec::new(),

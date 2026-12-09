@@ -42,6 +42,10 @@ pub enum ParsedOutbound {
     /// by [`parse_outbound`]; holders of a panel rule keep it in place of the
     /// rule's outbound so matching traffic is refused instead of going direct.
     Invalid(String),
+    /// Not a proxy: a panel `dns` route matched. Go out directly, resolving the
+    /// target domain through this DNS server (DoH / DoT / TCP / UDP syntax).
+    /// Never produced by [`parse_outbound`].
+    Dns(String),
 }
 
 /// Shadowsocks methods the core can dial (lower-case, canonical names).

@@ -8,6 +8,19 @@ use url::Url;
 
 pub const MACHINE_ASSET_DIR: &str = "/etc/R2bX/";
 
+static ALLOW_CUSTOM_DNS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// `AllowCustomDNS` (V2bX-pro `conf.CustomDNSAllowed`): off by default, every
+/// name resolves through the host's resolver (/etc/resolv.conf, where the
+/// datacenter's unlock DNS lives) and panel `dns` routes are ignored.
+pub fn custom_dns_allowed() -> bool {
+    ALLOW_CUSTOM_DNS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub fn set_allow_custom_dns(v: bool) {
+    ALLOW_CUSTOM_DNS.store(v, std::sync::atomic::Ordering::Relaxed);
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Conf {
     #[serde(rename = "Log", default)]

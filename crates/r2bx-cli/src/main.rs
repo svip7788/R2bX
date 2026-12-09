@@ -225,6 +225,7 @@ impl RunningRuntime {
     ) -> Result<()> {
         // Rebuilt below from the new config.
         self.failed.clear();
+        r2bx_common::config::set_allow_custom_dns(conf.allow_custom_dns);
         let machines = conf.enabled_machines();
         if !machines.is_empty() {
             if !conf.nodes.is_empty() {
