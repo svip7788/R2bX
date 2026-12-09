@@ -942,20 +942,11 @@ async fn run_upgrade(
     }
 
     tokio::fs::create_dir_all(&extract_dir).await?;
-    let unzip_out = tokio::process::Command::new("unzip")
-        .args([
-            "-oq",
-            zip_file.to_string_lossy().as_ref(),
-            "-d",
-            extract_dir.to_string_lossy().as_ref(),
-        ])
-        .output()
-        .await;
-    match unzip_out {
-        Ok(o) if o.status.success() => {}
-        Ok(o) => bail!("解压失败: {}", String::from_utf8_lossy(&o.stderr)),
-        Err(e) => bail!("执行 unzip 失败: {e}"),
-    }
+    let zf = zip_file.clone();
+    let ed = extract_dir.clone();
+    tokio::task::spawn_blocking(move || extract_zip_native(&zf, &ed))
+        .await
+        .map_err(|e| anyhow!("解压任务异常: {e}"))??;
 
     let new_bin = extract_dir.join("R2bX");
     #[cfg(unix)]
@@ -1004,6 +995,29 @@ async fn run_upgrade(
     progress(format!("已替换 {}（旧版本备份为 R2bX.bak，可用 r2bx rollback 回滚）", exe.display()));
     refresh_management_script(&http, repo, version, &progress).await;
     Ok((true, format!(">>> 升级到 {version} 完成，即将重启")))
+}
+
+fn extract_zip_native(zip_path: &Path, dest: &Path) -> Result<()> {
+    let file = std::fs::File::open(zip_path)?;
+    let mut archive = zip::ZipArchive::new(file).map_err(|e| anyhow!("不是有效的 zip 压缩包: {e}"))?;
+    for i in 0..archive.len() {
+        let mut entry = archive.by_index(i)?;
+        // `enclosed_name()` prevents ZipSlip path traversal (`../`).
+        let Some(rel) = entry.enclosed_name() else {
+            bail!("压缩包包含非法路径: {}", entry.name());
+        };
+        let out_path = dest.join(rel);
+        if entry.is_dir() {
+            std::fs::create_dir_all(&out_path)?;
+        } else {
+            if let Some(parent) = out_path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            let mut out = std::fs::File::create(&out_path)?;
+            std::io::copy(&mut entry, &mut out)?;
+        }
+    }
+    Ok(())
 }
 
 fn exec_dir() -> PathBuf {

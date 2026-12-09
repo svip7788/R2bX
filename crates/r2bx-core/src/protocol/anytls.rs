@@ -509,7 +509,11 @@ async fn run_stream_task(
     };
     let mut initial = first_psh[consumed..].to_vec();
 
-    // 1. Check limiter (BT ban, device limit, excess IP, conn limit)
+    // 1. Verify user is still active in UserTable, then check limiter
+    if cfg.users.get_by_uid(user.uid).is_none() {
+        reject_stream(&frame_tx, peer_version, sid, "limited: unknown_user").await;
+        return;
+    }
     let (bucket, guard, lim_cancel) =
         match cfg.limiter.check_and_register(user.uid, client_ip, true) {
             LimitCheck::Allowed {

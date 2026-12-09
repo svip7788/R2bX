@@ -10,15 +10,24 @@ pub enum SecurityMode {
     Reality,
 }
 
+pub fn de_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UserInfo {
     pub id: i64,
+    #[serde(default, deserialize_with = "de_null_default")]
     pub uuid: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub speed_limit: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub device_limit: usize,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub conn_limit: usize,
 }
 
@@ -47,65 +56,66 @@ pub struct ViolationItem {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PanelCertConfig {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub cert_mode: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub cert_file: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub key_file: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub cert_domain: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub provider: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub email: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub reject_unknown_sni: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DynamicSpeedLimit {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub enable: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub periods: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub trigger_time: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub trigger_speed: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub limit_speed: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub limit_time: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub white_user_ids: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub global: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IPWatch {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub enable: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub targets: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub threshold: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EgressOutbound {
     pub id: i64,
+    #[serde(default, deserialize_with = "de_null_default")]
     pub outbound: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UserEgress {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub outbounds: Vec<EgressOutbound>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub users: HashMap<String, i64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub strict: bool,
 }
 
@@ -126,17 +136,17 @@ pub struct NodeRules {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TlsSettings {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub server_name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub dest: String,
     #[serde(default, deserialize_with = "de_string_or_int")]
     pub server_port: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub short_id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub private_key: String,
-    #[serde(rename = "mldsa65Seed", default)]
+    #[serde(rename = "mldsa65Seed", default, deserialize_with = "de_null_default")]
     pub mldsa65_seed: String,
     #[serde(default, deserialize_with = "de_u64_or_string")]
     pub xver: u64,
@@ -233,5 +243,20 @@ where
         serde_json::Value::Number(n) => Ok(n.as_u64().unwrap_or(0)),
         serde_json::Value::String(s) => Ok(s.parse().unwrap_or(0)),
         _ => Ok(0),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn user_info_deserializes_null_limits_as_zero() {
+        let raw = r#"{"id":123,"uuid":"11111111-2222-3333-4444-555555555555","speed_limit":null,"device_limit":null,"conn_limit":null}"#;
+        let u: UserInfo = serde_json::from_str(raw).unwrap();
+        assert_eq!(u.id, 123);
+        assert_eq!(u.speed_limit, 0);
+        assert_eq!(u.device_limit, 0);
+        assert_eq!(u.conn_limit, 0);
     }
 }

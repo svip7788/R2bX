@@ -3,6 +3,7 @@ use reqwest::Client as HttpClient;
 use serde::{Deserialize, Serialize};
 
 use r2bx_common::config::MachineConfig;
+use r2bx_common::types::de_null_default;
 
 use crate::client::build_http_client;
 use crate::ws::HandshakeResponse;
@@ -10,13 +11,13 @@ use crate::ws::HandshakeResponse;
 #[derive(Debug, Clone, Deserialize)]
 pub struct MachineNode {
     pub id: i64,
-    #[serde(rename = "type", default)]
+    #[serde(rename = "type", default, deserialize_with = "de_null_default")]
     pub kind: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub node_type: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub proxy_protocol: bool,
 }
 
@@ -32,17 +33,17 @@ impl MachineNode {
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct MachineBaseConfig {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub push_interval: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub pull_interval: u64,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct MachineNodesResponse {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub nodes: Vec<MachineNode>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub base_config: MachineBaseConfig,
 }
 

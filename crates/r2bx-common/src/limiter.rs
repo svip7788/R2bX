@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use arc_swap::ArcSwap;
 use parking_lot::{Mutex, RwLock};
 use regex::Regex;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use tokio::sync::Notify;
 
 use crate::addr::normalize_ip;
@@ -51,7 +51,7 @@ struct UserDeviceState {
     reported: HashMap<String, String>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 struct UserPolicy {
     speed_limit: u64,
     device_limit: usize,
@@ -329,40 +329,53 @@ impl NodeLimiter {
         })));
     }
 
-    /// Synchronize user policies and rate-limit buckets.
+    /// Synchronize user policies and update active rate-limit buckets.
+    /// Sparse storage: users with no limits (0/0/0) and no active override consume 0 bytes,
+    /// and rate-limit buckets are created lazily on connection rather than upfront for offline users.
     pub fn sync_users(&self, users: &[UserInfo]) {
         let now = now_unix();
         let mut policies = self.policies.write();
         let mut buckets = self.buckets.write();
 
-        let mut alive_uids = HashSet::with_capacity(users.len());
+        let mut alive_uids: FxHashSet<i64> =
+            FxHashSet::with_capacity_and_hasher(users.len(), Default::default());
         for u in users {
             alive_uids.insert(u.id);
-            let policy = if let Some(existing) = policies.get_mut(&u.id) {
+            let has_base_limits = u.speed_limit > 0 || u.device_limit > 0 || u.conn_limit > 0;
+            let policy_opt = if let Some(existing) = policies.get_mut(&u.id) {
                 existing.speed_limit = u.speed_limit;
                 existing.device_limit = u.device_limit;
                 existing.conn_limit = u.conn_limit;
-                existing.clone()
-            } else {
+                let has_override = (existing.dynamic_speed_limit > 0 && existing.dynamic_expire > now)
+                    || (existing.share_divisor > 1 && existing.share_expire > now);
+                if has_base_limits || has_override {
+                    Some(existing.clone())
+                } else {
+                    policies.remove(&u.id);
+                    None
+                }
+            } else if has_base_limits {
                 let p = UserPolicy {
                     speed_limit: u.speed_limit,
                     device_limit: u.device_limit,
                     conn_limit: u.conn_limit,
-                    dynamic_speed_limit: 0,
-                    dynamic_expire: 0,
-                    share_divisor: 0,
-                    share_expire: 0,
+                    ..UserPolicy::default()
                 };
                 policies.insert(u.id, p.clone());
-                p
+                Some(p)
+            } else {
+                None
             };
-            let (base_mbps, ov_mbps, ov_exp) = policy.speed_buckets_spec(self.node_speed_limit, now);
-            let base_b = TokenBucket::from_mbps(base_mbps, 0);
-            let ov_b = TokenBucket::from_mbps(ov_mbps, ov_exp);
+
+            // Only update already-active BucketHolders in-place; offline users create theirs lazily on connect.
             if let Some(holder) = buckets.get(&u.id) {
+                let (base_mbps, ov_mbps, ov_exp) = match policy_opt {
+                    Some(p) => p.speed_buckets_spec(self.node_speed_limit, now),
+                    None => (self.node_speed_limit, 0, 0),
+                };
+                let base_b = TokenBucket::from_mbps(base_mbps, 0);
+                let ov_b = TokenBucket::from_mbps(ov_mbps, ov_exp);
                 holder.update(base_b, ov_b);
-            } else if base_b.is_some() || ov_b.is_some() {
-                buckets.insert(u.id, Arc::new(BucketHolder::new(base_b, ov_b)));
             }
         }
 
@@ -404,9 +417,7 @@ impl NodeLimiter {
     pub fn apply_dynamic_speed_limit(&self, uid: i64, limit_mbps: u64, duration_secs: i64) {
         let now = now_unix();
         let mut policies = self.policies.write();
-        let Some(p) = policies.get_mut(&uid) else {
-            return;
-        };
+        let p = policies.entry(uid).or_default();
         if limit_mbps == 0 || duration_secs <= 0 {
             p.dynamic_speed_limit = 0;
             p.dynamic_expire = 0;
@@ -531,13 +542,17 @@ impl NodeLimiter {
         let ip = normalize_ip(raw_ip);
         let ip_str = ip.to_string();
 
-        // 2. Policy lookup
-        let (device_limit, user_conn_limit) = {
+        // 2. Policy lookup (sparse: absent entry means user is authenticated with 0/0/0 limits)
+        let (device_limit, user_conn_limit, bucket_spec) = {
             let policies = self.policies.read();
-            let Some(p) = policies.get(&uid) else {
-                return LimitCheck::Rejected("unknown_user");
-            };
-            (p.device_limit, p.conn_limit)
+            match policies.get(&uid) {
+                Some(p) => (
+                    p.device_limit,
+                    p.conn_limit,
+                    p.speed_buckets_spec(self.node_speed_limit, now),
+                ),
+                None => (0, 0, (self.node_speed_limit, 0, 0)),
+            }
         };
 
         // 3. Device limit & panel excess check
@@ -620,17 +635,19 @@ impl NodeLimiter {
             );
         }
 
-        // Always return a lazily-created BucketHolder so active connections immediately
-        // observe dynamic/shared speed limits pushed later via WebSocket without reconnecting.
+        // Lazily create BucketHolder on first active connection, seeded with current speed limits.
         let bucket = {
             if let Some(h) = self.buckets.read().get(&uid).cloned() {
                 Some(h)
             } else {
+                let (base_mbps, ov_mbps, ov_exp) = bucket_spec;
+                let base_b = TokenBucket::from_mbps(base_mbps, 0);
+                let ov_b = TokenBucket::from_mbps(ov_mbps, ov_exp);
                 let mut buckets = self.buckets.write();
                 Some(
                     buckets
                         .entry(uid)
-                        .or_insert_with(|| Arc::new(BucketHolder::new(None, None)))
+                        .or_insert_with(|| Arc::new(BucketHolder::new(base_b, ov_b)))
                         .clone(),
                 )
             }

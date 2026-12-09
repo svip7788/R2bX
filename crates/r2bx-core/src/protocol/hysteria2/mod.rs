@@ -404,7 +404,13 @@ async fn handle_tcp_stream(
         return;
     };
 
-    // 2. Check limiter (BT ban, device limit, excess IP, conn limit)
+    // 2. Verify user is still active in UserTable, then check limiter
+    if cfg.users.get_by_uid(user.uid).is_none() {
+        let _ = write_tcp_response(&mut send, false, "unknown_user").await;
+        let _ = send.finish();
+        conn.close(VarInt::from_u32(H3_ERR_NO_ERROR), b"unknown_user");
+        return;
+    }
     let (bucket, guard, cancel) = match cfg.limiter.check_and_register(user.uid, client_ip, true) {
         LimitCheck::Allowed {
             bucket,
@@ -680,7 +686,11 @@ async fn run_udp_datagram_loop(
                 let mut df = Defragger::default();
                 let maybe_complete = df.feed(msg);
 
-                // Register connection with limiter
+                // Verify user is still active, then register connection with limiter
+                if cfg.users.get_by_uid(user.uid).is_none() {
+                    conn.close(VarInt::from_u32(H3_ERR_NO_ERROR), b"unknown_user");
+                    return;
+                }
                 let (bucket, guard, cancel) =
                     match cfg.limiter.check_and_register(user.uid, client_ip, true) {
                         LimitCheck::Allowed {

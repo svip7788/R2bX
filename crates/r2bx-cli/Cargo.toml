@@ -25,6 +25,7 @@ sha2.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+zip.workspace = true
 r2bx-common = { path = "../r2bx-common" }
 r2bx-core = { path = "../r2bx-core" }
 r2bx-panel = { path = "../r2bx-panel" }

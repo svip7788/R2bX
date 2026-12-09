@@ -12,9 +12,9 @@ use sha2::{Digest, Sha256};
 
 use r2bx_common::config::ApiConfig;
 use r2bx_common::types::{
-    AnyTlsConfig, DynamicSpeedLimit, Hysteria2Config, IPWatch, NodeInfo, NodeRules,
-    PanelCertConfig, ProtocolConfig, RealityExtraConfig, RelayRule, SecurityMode, TlsSettings,
-    UserEgress, UserInfo, UserTraffic, ViolationItem, VlessConfig,
+    de_null_default, AnyTlsConfig, DynamicSpeedLimit, Hysteria2Config, IPWatch, NodeInfo,
+    NodeRules, PanelCertConfig, ProtocolConfig, RealityExtraConfig, RelayRule, SecurityMode,
+    TlsSettings, UserEgress, UserInfo, UserTraffic, ViolationItem, VlessConfig,
 };
 
 use crate::ws::HandshakeResponse;
@@ -30,33 +30,33 @@ const HOT_RELOAD_KEYS: &[&str] = &[
 
 #[derive(Debug, Default, Clone, Deserialize)]
 pub struct AliveMap {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub alive: HashMap<i64, usize>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub device_ipv4_prefix: u8,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub excess: HashMap<i64, Vec<String>>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 struct UserListMsgpack {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     users: Vec<UserInfo>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 struct UserListJson {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     ver: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     delta: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     total: usize,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     users: Vec<UserInfo>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     add: Vec<UserInfo>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     remove: Vec<i64>,
 }
 
@@ -269,15 +269,18 @@ impl PanelClient {
         if content_type.contains("application/x-msgpack") {
             let parsed: UserListMsgpack =
                 rmp_serde::from_slice(&body).context("decode msgpack user list")?;
+            drop(body);
             self.user_ver.clear();
             self.user_etag = etag;
             self.last_full_fetch = Some(Instant::now());
-            self.cached_users = parsed.users.clone();
+            self.cached_users.clear();
+            self.cached_users.shrink_to_fit();
             return Ok(Some(parsed.users));
         }
 
         let parsed: UserListJson =
             serde_json::from_slice(&body).context("decode json user list")?;
+        drop(body);
         if parsed.delta {
             if ver == "0" {
                 bail!("unexpected delta user list without base version");
@@ -299,7 +302,13 @@ impl PanelClient {
         self.user_ver = parsed.ver;
         self.user_etag = etag;
         self.last_full_fetch = Some(Instant::now());
-        self.cached_users = parsed.users.clone();
+        if self.user_ver.is_empty() {
+            // Panel does not use `ver` delta sync; avoid keeping a redundant 50k+ user copy in RAM.
+            self.cached_users.clear();
+            self.cached_users.shrink_to_fit();
+        } else {
+            self.cached_users = parsed.users.clone();
+        }
         Ok(Some(parsed.users))
     }
 

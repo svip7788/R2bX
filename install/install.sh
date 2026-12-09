@@ -67,8 +67,12 @@ fi
 echo -e "架构: ${green}${arch}${plain} (${raw_arch})"
 
 # 幂等依赖检查：已装齐时直接跳过 apt/yum update，更新速度提升 5~10x
+has_unzip_tool() {
+    command -v unzip >/dev/null 2>&1 || command -v python3 >/dev/null 2>&1
+}
+
 install_base() {
-    if command -v curl >/dev/null 2>&1 && command -v unzip >/dev/null 2>&1 && command -v sha256sum >/dev/null 2>&1; then
+    if command -v curl >/dev/null 2>&1 && has_unzip_tool && command -v sha256sum >/dev/null 2>&1; then
         return 0
     fi
     echo -e "${gray}安装基础依赖 (curl / unzip / ca-certificates)...${plain}"
@@ -169,11 +173,26 @@ fetch_latest_version() {
 verify_zip_file() {
     local file="$1" expected="$2"
     [[ -s "$file" ]] || return 1
-    unzip -tq "$file" >/dev/null 2>&1 || return 1
+    if command -v unzip >/dev/null 2>&1; then
+        unzip -tq "$file" >/dev/null 2>&1 || return 1
+    elif command -v python3 >/dev/null 2>&1; then
+        python3 -m zipfile -t "$file" >/dev/null 2>&1 || return 1
+    fi
     if [[ -n "$expected" ]]; then
         echo "${expected}  ${file}" | sha256sum -c - >/dev/null 2>&1 || return 1
     fi
     return 0
+}
+
+extract_zip_file() {
+    local file="$1" dest="$2"
+    if command -v unzip >/dev/null 2>&1; then
+        unzip -oq "$file" -d "$dest"
+    elif command -v python3 >/dev/null 2>&1; then
+        python3 -m zipfile -e "$file" "$dest"
+    else
+        return 1
+    fi
 }
 
 write_machine_config() {
@@ -331,7 +350,7 @@ install_R2bX() {
     fi
 
     mkdir -p "$extract_dir"
-    unzip -oq "$zip_path" -d "$extract_dir" || { echo -e "${red}解压失败${plain}"; exit 1; }
+    extract_zip_file "$zip_path" "$extract_dir" || { echo -e "${red}解压失败${plain}"; exit 1; }
     [[ -f "${extract_dir}/R2bX" ]] || { echo -e "${red}压缩包中缺少 R2bX 二进制${plain}"; exit 1; }
     chmod 755 "${extract_dir}/R2bX"
 

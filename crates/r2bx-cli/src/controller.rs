@@ -52,7 +52,6 @@ impl NodeController {
 
         let limiter = NodeLimiter::new(&cfg.options.limit_config);
         apply_node_policies(&limiter, &info, &cfg);
-        limiter.sync_users(&users);
 
         if let Ok(alive) = client.get_user_alive().await {
             limiter.update_alive_counts(

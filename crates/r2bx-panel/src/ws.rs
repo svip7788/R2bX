@@ -14,7 +14,7 @@ use tokio_tungstenite::tungstenite::Message;
 use tracing::{info, warn};
 use url::Url;
 
-use r2bx_common::types::UserInfo;
+use r2bx_common::types::{de_null_default, UserInfo};
 
 const WS_READ_TIMEOUT: Duration = Duration::from_secs(90);
 
@@ -25,9 +25,9 @@ pub struct HandshakeResponse {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct WebsocketInfo {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub enabled: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub ws_url: String,
 }
 
@@ -42,49 +42,53 @@ pub struct WSEvent {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct WSUsersData {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub users: Vec<UserInfo>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct WSUserDeltaData {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub action: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub users: Vec<UserInfo>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct WSSpeedLimitItem {
     pub id: i64,
+    #[serde(default, deserialize_with = "de_null_default")]
     pub limit_speed: u64,
+    #[serde(default, deserialize_with = "de_null_default")]
     pub limit_time: i64,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct WSSpeedLimitData {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub users: Vec<WSSpeedLimitItem>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct WSSpeedShareItem {
     pub id: i64,
+    #[serde(default, deserialize_with = "de_null_default")]
     pub divisor: u64,
+    #[serde(default, deserialize_with = "de_null_default")]
     pub ttl: i64,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct WSSpeedShareData {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub users: Vec<WSSpeedShareItem>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct WSDevicesData {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub users: HashMap<String, Vec<String>>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub excess: HashMap<i64, Vec<String>>,
 }
 

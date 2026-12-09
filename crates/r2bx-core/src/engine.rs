@@ -12,7 +12,7 @@ use tracing::info;
 use r2bx_common::config::NodeOptions;
 use r2bx_common::limiter::NodeLimiter;
 use r2bx_common::types::{NodeInfo, ProtocolConfig, SecurityMode, UserInfo, UserTraffic};
-use r2bx_common::user_table::UserTable;
+use r2bx_common::user_table::{AuthIndexKind, UserTable};
 
 use crate::cert::build_tls_server_config;
 use crate::outbound::{DialConfig, DnsStrategy};
@@ -144,7 +144,12 @@ impl Engine {
             }
         }
 
-        let users = existing_users.unwrap_or_else(|| Arc::new(UserTable::new()));
+        let auth_kind = match &info.protocol {
+            ProtocolConfig::AnyTls(_) => AuthIndexKind::Sha256,
+            ProtocolConfig::Hysteria2(_) => AuthIndexKind::Password,
+            ProtocolConfig::Vless(_) => AuthIndexKind::Uuid16,
+        };
+        let users = existing_users.unwrap_or_else(|| Arc::new(UserTable::new_for(auth_kind)));
         let shutdown = Arc::new(Notify::new());
 
         let task = match &info.protocol {
@@ -252,7 +257,7 @@ impl Engine {
             .values()
             .map(|s| UserInfo {
                 id: s.uid,
-                uuid: s.uuid.clone(),
+                uuid: s.uuid.to_string(),
                 speed_limit: s.speed_limit,
                 device_limit: s.device_limit,
                 conn_limit: s.conn_limit,
@@ -302,7 +307,7 @@ impl Engine {
             .values()
             .map(|s| UserInfo {
                 id: s.uid,
-                uuid: s.uuid.clone(),
+                uuid: s.uuid.to_string(),
                 speed_limit: s.speed_limit,
                 device_limit: s.device_limit,
                 conn_limit: s.conn_limit,
