@@ -69,7 +69,7 @@ impl Activity {
 
 /// Copy `rd` → `wr` until EOF, borrowing a pooled buffer only while data is in
 /// hand (idle connections hold no I/O buffer), then half-close `wr`.
-async fn pump_tcp_half<W: AsyncWrite + Unpin>(
+pub(crate) async fn pump_tcp_half<W: AsyncWrite + Unpin>(
     rd: &OwnedReadHalf,
     wr: &mut W,
     act: &Activity,

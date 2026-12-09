@@ -22,6 +22,9 @@ use r2bx_common::outbound::ParsedOutbound;
 
 use crate::copy::Activity;
 
+mod ss;
+pub use ss::ShadowsocksUdpRelay;
+
 const DIAL_TIMEOUT: Duration = Duration::from_secs(10);
 /// Connect + negotiation with an upstream SOCKS5/HTTP proxy (it also has to dial the target).
 const PROXY_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(20);
@@ -103,30 +106,50 @@ async fn resolve_with(dest: &Destination, strategy: DnsStrategy) -> Result<Socke
     }
 }
 
-/// Dial TCP to `dest`, optionally routed through a `ParsedOutbound` (bind:IP / socks5 / http).
+/// `DialConfig` for a `bind:IP` exit: source pinned to `ip`, names resolved to
+/// `ip`'s family only.
+fn bound_dial_config(ip: IpAddr, block_private: bool) -> DialConfig {
+    DialConfig {
+        send_ip: Some(ip),
+        dns_strategy: if ip.is_ipv6() {
+            DnsStrategy::ForceIPv6
+        } else {
+            DnsStrategy::ForceIPv4
+        },
+        block_private,
+    }
+}
+
+/// A `bind:IP` exit can only reach targets of its own family; anything else
+/// would have to leave from another (the node's default) address.
+fn check_bind_family(bind_ip: IpAddr, target: SocketAddr) -> Result<()> {
+    if bind_ip.is_ipv4() != target.is_ipv4() {
+        bail!("destination {target} is not reachable from bound exit {bind_ip} (address family mismatch)");
+    }
+    Ok(())
+}
+
+/// Dial TCP to `dest`, optionally routed through a `ParsedOutbound`
+/// (bind:IP / socks5 / http / shadowsocks). An `Invalid` outbound is an error:
+/// the connection is refused, never sent direct.
 pub async fn dial_tcp(
     dest: &Destination,
     cfg: &DialConfig,
     override_outbound: Option<&ParsedOutbound>,
 ) -> Result<TcpStream> {
     match override_outbound {
-        None | Some(ParsedOutbound::Ref(_)) => {
+        None => {
             let target = resolve_dest(dest, cfg).await?;
             dial_tcp_addr(target, cfg.send_ip).await
         }
+        Some(ParsedOutbound::Invalid(reason)) => {
+            bail!("relay outbound is unusable ({reason}); connection refused")
+        }
         Some(ParsedOutbound::BindIp(ip)) => {
-            let strat = if ip.is_ipv6() {
-                DnsStrategy::ForceIPv6
-            } else {
-                DnsStrategy::ForceIPv4
-            };
-            let bound = DialConfig {
-                send_ip: Some(*ip),
-                dns_strategy: strat,
-                block_private: cfg.block_private,
-            };
+            let bound = bound_dial_config(*ip, cfg.block_private);
             let target = resolve_dest(dest, &bound).await?;
-            dial_tcp_addr(target, bound.send_ip).await
+            check_bind_family(*ip, target)?;
+            dial_tcp_addr_bound(target, *ip).await
         }
         Some(ParsedOutbound::Socks5 {
             server,
@@ -170,9 +193,17 @@ pub async fn dial_tcp(
             .await
             .map_err(|_| anyhow!("http upstream {server}:{port} handshake timed out"))?
         }
-        Some(ParsedOutbound::Shadowsocks { .. }) => {
-            bail!("shadowsocks relay outbound is not yet implemented in rust core")
-        }
+        Some(ParsedOutbound::Shadowsocks {
+            server,
+            port,
+            method,
+            password,
+        }) => tokio::time::timeout(
+            PROXY_HANDSHAKE_TIMEOUT,
+            ss::dial_tcp(server, *port, method, password, dest, cfg),
+        )
+        .await
+        .map_err(|_| anyhow!("shadowsocks upstream {server}:{port} handshake timed out"))?,
     }
 }
 
@@ -198,6 +229,25 @@ pub async fn dial_tcp_addr(target: SocketAddr, send_ip: Option<IpAddr>) -> Resul
             socket.bind(SocketAddr::new(ip, 0))?;
         }
     }
+    connect_socket(socket, target).await
+}
+
+/// Dial `target` from exactly `bind_ip`: unlike [`dial_tcp_addr`], never falls
+/// back to the kernel-chosen source address.
+async fn dial_tcp_addr_bound(target: SocketAddr, bind_ip: IpAddr) -> Result<TcpStream> {
+    check_bind_family(bind_ip, target)?;
+    let socket = if target.is_ipv4() {
+        TcpSocket::new_v4()?
+    } else {
+        TcpSocket::new_v6()?
+    };
+    socket
+        .bind(SocketAddr::new(bind_ip, 0))
+        .map_err(|e| anyhow!("bind exit ip {bind_ip}: {e}"))?;
+    connect_socket(socket, target).await
+}
+
+async fn connect_socket(socket: TcpSocket, target: SocketAddr) -> Result<TcpStream> {
     let stream = tokio::time::timeout(DIAL_TIMEOUT, socket.connect(target))
         .await
         .map_err(|_| anyhow!("dial {target} timed out"))??;
@@ -553,14 +603,19 @@ impl Socks5UdpRelay {
     }
 }
 
-/// Unified outbound UDP transport supporting Direct (`bind:IP` / default) and RFC 1928 SOCKS5 UDP ASSOCIATE.
-/// Non-UDP proxy outbounds (e.g. `http://`, `ss://`) explicitly error instead of silently leaking host IP.
+/// Unified outbound UDP transport: Direct (`bind:IP` / default), RFC 1928 SOCKS5
+/// UDP ASSOCIATE and Shadowsocks UDP. Outbounds that can't carry UDP (`http://`)
+/// or can't be used at all (`Invalid`) explicitly error instead of silently
+/// leaking the host IP.
 pub enum OutUdpTransport {
     Direct {
         sock: OutUdp,
         dial_cfg: DialConfig,
+        /// Set for a `bind:IP` exit: targets of the other family are refused.
+        bind_ip: Option<IpAddr>,
     },
     Socks5(Socks5UdpRelay),
+    Shadowsocks(ShadowsocksUdpRelay),
 }
 
 impl OutUdpTransport {
@@ -569,28 +624,24 @@ impl OutUdpTransport {
         base_cfg: &DialConfig,
     ) -> Result<Self> {
         match override_outbound {
-            None | Some(ParsedOutbound::Ref(_)) => {
+            None => {
                 let ipv6 = base_cfg.send_ip.map(|ip| ip.is_ipv6()).unwrap_or(false);
                 let sock = bind_udp(base_cfg.send_ip, ipv6).await?;
                 Ok(Self::Direct {
                     sock,
                     dial_cfg: base_cfg.clone(),
+                    bind_ip: None,
                 })
             }
+            Some(ParsedOutbound::Invalid(reason)) => {
+                bail!("relay outbound is unusable ({reason}); UDP refused")
+            }
             Some(ParsedOutbound::BindIp(ip)) => {
-                let strat = if ip.is_ipv6() {
-                    DnsStrategy::ForceIPv6
-                } else {
-                    DnsStrategy::ForceIPv4
-                };
                 let sock = bind_udp(Some(*ip), ip.is_ipv6()).await?;
                 Ok(Self::Direct {
                     sock,
-                    dial_cfg: DialConfig {
-                        send_ip: Some(*ip),
-                        dns_strategy: strat,
-                        block_private: base_cfg.block_private,
-                    },
+                    dial_cfg: bound_dial_config(*ip, base_cfg.block_private),
+                    bind_ip: Some(*ip),
                 })
             }
             Some(ParsedOutbound::Socks5 {
@@ -612,19 +663,38 @@ impl OutUdpTransport {
             Some(ParsedOutbound::Http { .. }) => {
                 bail!("http proxy outbound does not support UDP (blocked to prevent IP leak)")
             }
-            Some(ParsedOutbound::Shadowsocks { .. }) => {
-                bail!("shadowsocks relay outbound is not yet implemented")
+            Some(ParsedOutbound::Shadowsocks {
+                server,
+                port,
+                method,
+                password,
+            }) => {
+                let relay = tokio::time::timeout(
+                    PROXY_HANDSHAKE_TIMEOUT,
+                    ShadowsocksUdpRelay::connect(server, *port, method, password, base_cfg),
+                )
+                .await
+                .map_err(|_| anyhow!("shadowsocks udp {server}:{port} setup timed out"))??;
+                Ok(Self::Shadowsocks(relay))
             }
         }
     }
 
     pub async fn send_dest(&self, dest: &Destination, payload: &[u8]) -> Result<usize> {
         match self {
-            Self::Direct { sock, dial_cfg } => {
+            Self::Direct {
+                sock,
+                dial_cfg,
+                bind_ip,
+            } => {
                 let target = resolve_dest(dest, dial_cfg).await?;
+                if let Some(ip) = bind_ip {
+                    check_bind_family(*ip, target)?;
+                }
                 Ok(send_udp_to(sock, payload, target).await?)
             }
             Self::Socks5(relay) => relay.send_dest(dest, payload).await,
+            Self::Shadowsocks(relay) => relay.send_dest(dest, payload).await,
         }
     }
 
@@ -632,6 +702,7 @@ impl OutUdpTransport {
         match self {
             Self::Direct { sock, .. } => sock.readable().await,
             Self::Socks5(relay) => relay.readable().await,
+            Self::Shadowsocks(relay) => relay.readable().await,
         }
     }
 
@@ -643,6 +714,7 @@ impl OutUdpTransport {
                 Ok((Destination::udp(Host::Ip(ip), src.port()), n))
             }
             Self::Socks5(relay) => relay.try_recv_dest(buf),
+            Self::Shadowsocks(relay) => relay.try_recv_dest(buf),
         }
     }
 
@@ -654,6 +726,7 @@ impl OutUdpTransport {
                 Ok((Destination::udp(Host::Ip(ip), src.port()), n))
             }
             Self::Socks5(relay) => relay.recv_dest(buf).await,
+            Self::Shadowsocks(relay) => relay.recv_dest(buf).await,
         }
     }
 }
@@ -661,13 +734,14 @@ impl OutUdpTransport {
 /// Per-session UDP router that handles both pinned per-user egress (`user_egress`)
 /// and dynamic per-destination relay rules (`relay` routes matching domain/port/ip/cidr).
 ///
-/// - When `user_egress` is assigned (e.g., `socks5://` or `bind:IP`), `primary` carries all
-///   UDP packets directly with zero extra map lookups. (`http://` is rejected at `bind_for` so
-///   the host's default IP is never leaked.)
+/// - When `user_egress` is assigned (e.g., `socks5://`, `ss://` or `bind:IP`), `primary` carries
+///   all UDP packets directly with zero extra map lookups. (`http://` is rejected at `bind_for`
+///   so the host's default IP is never leaked.)
 /// - When `user_egress` is `None` and `limiter.has_relay_rules()` is true, matched destinations
-///   lazily open a cached `OutUdpTransport` (e.g., RFC 1928 SOCKS5 UDP ASSOCIATE) and forward
-///   replies back via `relay_tx`; matched non-UDP proxies (`http://`) drop the packet so QUIC
-///   cleanly falls back to TCP over the proxy instead of leaking direct UDP.
+///   lazily open a cached `OutUdpTransport` (SOCKS5 UDP ASSOCIATE, Shadowsocks UDP, bound
+///   socket) and forward replies back via `relay_tx`; matched non-UDP proxies (`http://`) and
+///   unusable outbounds (`Invalid`) drop the packet so QUIC cleanly falls back to TCP over the
+///   proxy instead of leaking direct UDP.
 pub struct SessionUdpRouter {
     primary: Arc<OutUdpTransport>,
     user_egress_pinned: bool,
@@ -724,18 +798,21 @@ impl SessionUdpRouter {
         let key = match &ob {
             ParsedOutbound::Socks5 { server, port, .. } => format!("s5:{server}:{port}"),
             ParsedOutbound::BindIp(ip) => format!("bind:{ip}"),
-            ParsedOutbound::Ref(_) => {
-                let _ = self.primary.send_dest(dest, payload).await;
-                return;
-            }
-            // Non-UDP proxy outbound matched by relay rule: drop UDP so host IP never leaks.
-            ParsedOutbound::Http { .. } | ParsedOutbound::Shadowsocks { .. } => return,
+            ParsedOutbound::Shadowsocks {
+                server,
+                port,
+                method,
+                password,
+            } => format!("ss:{method}:{password}@{server}:{port}"),
+            // Non-UDP proxy (`http://`) or unusable outbound matched by a relay rule:
+            // drop the packet so the host IP never leaks.
+            ParsedOutbound::Http { .. } | ParsedOutbound::Invalid(_) => return,
         };
         let transport = if let Some(existing) = self.relay_cache.get(&key) {
             existing.clone()
         } else {
             let Ok(tr) = OutUdpTransport::bind_for(Some(&ob), dial_cfg).await else {
-                // Failed to establish SOCKS5 UDP ASSOCIATE: drop rather than leaking direct IP.
+                // Failed to set up the relay transport: drop rather than leaking direct IP.
                 return;
             };
             let tr = Arc::new(tr);
@@ -887,6 +964,83 @@ mod tests {
         assert!(resolve_dest(&public, &block).await.is_ok());
         // Operator-configured endpoints are exempt.
         assert!(dial_tcp(&local, &block, None).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn bind_ip_never_falls_back_to_another_family() {
+        let cfg = DialConfig::default();
+        let v4 = ParsedOutbound::BindIp("127.0.0.1".parse().unwrap());
+        let v6 = ParsedOutbound::BindIp("::1".parse().unwrap());
+
+        // Same family: dials from exactly the bound address.
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        let dest = Destination::tcp(Host::Ip("127.0.0.1".parse().unwrap()), port);
+        let s = dial_tcp(&dest, &cfg, Some(&v4)).await.unwrap();
+        assert_eq!(s.local_addr().unwrap().ip(), "127.0.0.1".parse::<IpAddr>().unwrap());
+
+        // IP literal of the other family: refused (it used to be dialed unbound,
+        // i.e. from the host's default address).
+        let dest6 = Destination::tcp(Host::Ip("::1".parse().unwrap()), port);
+        let err = dial_tcp(&dest6, &cfg, Some(&v4)).await.unwrap_err().to_string();
+        assert!(err.contains("family"), "{err}");
+        let err = dial_tcp(&dest, &cfg, Some(&v6)).await.unwrap_err().to_string();
+        assert!(err.contains("family"), "{err}");
+        assert!(dial_tcp_addr_bound(SocketAddr::new("::1".parse().unwrap(), port), "127.0.0.1".parse().unwrap())
+            .await
+            .is_err());
+
+        // UDP over the same exit.
+        let udp = OutUdpTransport::bind_for(Some(&v4), &cfg).await.unwrap();
+        let udp6 = Destination::udp(Host::Ip("::1".parse().unwrap()), 53);
+        let err = udp.send_dest(&udp6, b"x").await.unwrap_err().to_string();
+        assert!(err.contains("family"), "{err}");
+        let echo = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let echo_dest = Destination::udp(Host::Ip("127.0.0.1".parse().unwrap()), echo.local_addr().unwrap().port());
+        udp.send_dest(&echo_dest, b"ok").await.unwrap();
+        let mut b = [0u8; 8];
+        let (n, from) = echo.recv_from(&mut b).await.unwrap();
+        assert_eq!(&b[..n], b"ok");
+        assert_eq!(from.ip(), "127.0.0.1".parse::<IpAddr>().unwrap());
+    }
+
+    #[tokio::test]
+    async fn unusable_relay_outbounds_fail_closed() {
+        use r2bx_common::config::LimitConfig;
+        use r2bx_common::types::{NodeRules, RelayRule};
+
+        let limiter = NodeLimiter::new(&LimitConfig::default());
+        limiter.update_rules(&NodeRules {
+            allow_bt: false,
+            regexp: Vec::new(),
+            protocol: Vec::new(),
+            relay: vec![
+                RelayRule { id: 1, matches: vec!["port:22".into()], outbound: "named-tag".into() },
+                RelayRule {
+                    id: 2,
+                    matches: vec!["port:23".into()],
+                    outbound: r#"{"protocol":"vmess","settings":{}}"#.into(),
+                },
+            ],
+        });
+        // The rules still match, as an outbound that refuses the connection...
+        let cfg = DialConfig::default();
+        for port in [22, 23] {
+            let ob = limiter.match_relay_outbound("example.com", None, port).unwrap();
+            assert!(matches!(ob, ParsedOutbound::Invalid(_)), "{ob:?}");
+            let dest = Destination::tcp(Host::Domain("example.com".into()), port);
+            assert!(dial_tcp(&dest, &cfg, Some(&ob)).await.is_err());
+            assert!(OutUdpTransport::bind_for(Some(&ob), &cfg).await.is_err());
+        }
+        // ...and the UDP router drops the packet (no relay transport is opened, and
+        // the match arm returns before the direct primary socket is used).
+        let primary = Arc::new(OutUdpTransport::bind_for(None, &cfg).await.unwrap());
+        let (mut router, _rx) = SessionUdpRouter::new(primary, false, Duration::from_secs(5));
+        let pub_dest = Destination::udp(Host::Ip("1.1.1.1".parse().unwrap()), 22);
+        let (done, cancel, act) = (Arc::new(Cancel::new()), Arc::new(Cancel::new()), Activity::new());
+        router.send(&pub_dest, b"x", &limiter, &cfg, &done, &cancel, &act).await;
+        assert!(router.relay_cache.is_empty() && router.relay_tasks.is_empty());
+        router.shutdown().await;
     }
 
     #[tokio::test]

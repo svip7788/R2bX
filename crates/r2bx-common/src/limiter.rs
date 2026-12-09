@@ -410,19 +410,21 @@ impl NodeLimiter {
             .collect();
         let mut relay_rules = Vec::new();
         for r in &rules.relay {
-            if let Ok(outbound) = parse_outbound(&r.outbound) {
-                let matchers = r
-                    .matches
-                    .iter()
-                    .filter_map(|m| DomainMatcher::compile(m))
-                    .collect::<Vec<_>>();
-                if !matchers.is_empty() {
-                    relay_rules.push(CompiledRelayRule {
-                        id: r.id,
-                        matchers,
-                        outbound,
-                    });
-                }
+            // An outbound we can't honour keeps its rule (as `Invalid`) so matching
+            // traffic is refused instead of silently going out direct.
+            let outbound = parse_outbound(&r.outbound)
+                .unwrap_or_else(|e| ParsedOutbound::Invalid(e.to_string()));
+            let matchers = r
+                .matches
+                .iter()
+                .filter_map(|m| DomainMatcher::compile(m))
+                .collect::<Vec<_>>();
+            if !matchers.is_empty() {
+                relay_rules.push(CompiledRelayRule {
+                    id: r.id,
+                    matchers,
+                    outbound,
+                });
             }
         }
         self.rules.store(Arc::new(RulesSnapshot {
