@@ -4,7 +4,7 @@ pub mod wire;
 
 use std::collections::HashMap;
 use std::io;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -18,7 +18,7 @@ use tokio::task::JoinHandle;
 use tokio_rustls::TlsAcceptor;
 use tracing::{debug, warn};
 
-use r2bx_common::addr::{normalize_ip, Host};
+use r2bx_common::addr::{normalize_ip, Destination, Host};
 use r2bx_common::buf_pool::PooledBuf;
 use r2bx_common::config::NodeOptions;
 use r2bx_common::limiter::{ConnGuard, LimitCheck, NodeLimiter};
@@ -32,7 +32,7 @@ use r2bx_common::user_table::{UserSlot, UserTable};
 use crate::cert::build_tls_server_config;
 use crate::copy::{Activity, DEFAULT_CONN_IDLE};
 use crate::outbound::{
-    bind_tcp_listener, bind_udp, dial_tcp, resolve_dest, send_udp_to, DialConfig,
+    bind_tcp_listener, dial_tcp, DialConfig, OutUdpTransport, SessionUdpRouter,
 };
 use crate::proxy_proto::read_proxy_protocol;
 
@@ -409,12 +409,19 @@ async fn handle_reality_vless(
         tls_filter.lock().filter(&initial_plain);
     }
 
-    // 2. Zero-copy first-packet sniffing + BT/domain/SSH checks
+    // 2. Zero-copy first-packet sniffing + BT/ip_watch/domain/SSH checks
+    let orig_host = req.dest.host_str();
+    let orig_ip = match req.dest.host {
+        Host::Ip(ip) => Some(ip),
+        Host::Domain(_) => None,
+    };
+    let client_ip_str = client_ip.to_string();
+
     if !cfg.disable_sniffing && !initial_plain.is_empty() {
         if let Some(sniff) = sniff_tcp(&initial_plain) {
             if sniff.protocol == "bittorrent" && !cfg.limiter.allow_bt() {
                 cfg.limiter
-                    .ban_bittorrent(user.uid, &client_ip.to_string(), &req.dest.to_string());
+                    .ban_bittorrent(user.uid, &client_ip_str, &req.dest.to_string());
                 return Ok(());
             }
             if cfg.limiter.check_protocol_rule(sniff.protocol) {
@@ -427,13 +434,15 @@ async fn handle_reality_vless(
     }
 
     let target_host = req.dest.host_str();
+    if cfg.limiter.has_ip_watch() {
+        cfg.limiter
+            .check_ip_watch(user.uid, &client_ip_str, &orig_host, &target_host);
+    }
     if cfg.limiter.check_domain_rule(&target_host) {
         return Ok(());
     }
     if req.dest.port == SSH_PORT
-        && cfg
-            .limiter
-            .check_ssh(user.uid, &client_ip.to_string(), &target_host)
+        && cfg.limiter.check_ssh(user.uid, &client_ip_str, &target_host)
     {
         return Ok(());
     }
@@ -495,7 +504,7 @@ async fn handle_reality_vless(
     // 4. Per-user egress / relay outbound resolution
     let override_outbound = match cfg.limiter.resolve_user_egress(user.uid) {
         Ok(Some(ob)) => Some(ob),
-        Ok(None) => cfg.limiter.match_relay_outbound(&target_host),
+        Ok(None) => cfg.limiter.match_relay_outbound(&target_host, orig_ip, req.dest.port),
         Err(()) => return Ok(()),
     };
 
@@ -720,24 +729,33 @@ async fn handle_reality_udp(
     cfg: Arc<SharedCfg>,
 ) -> io::Result<()> {
     let target_host = dest.host_str();
+    let orig_ip = match dest.host {
+        Host::Ip(ip) => Some(ip),
+        Host::Domain(_) => None,
+    };
+    let client_ip_str = client_ip.to_string();
+    if cfg.limiter.has_ip_watch() {
+        cfg.limiter
+            .check_ip_watch(user.uid, &client_ip_str, &target_host, &target_host);
+    }
     if cfg.limiter.check_domain_rule(&target_host) {
         return Ok(());
     }
-    let send_ip = match cfg.limiter.resolve_user_egress(user.uid) {
-        Ok(Some(r2bx_common::outbound::ParsedOutbound::BindIp(ip))) => Some(ip),
-        Ok(_) => cfg.dial_cfg.send_ip,
+    let override_outbound = match cfg.limiter.resolve_user_egress(user.uid) {
+        Ok(Some(ob)) => Some(ob),
+        Ok(None) => cfg.limiter.match_relay_outbound(&target_host, orig_ip, dest.port),
         Err(()) => return Ok(()),
     };
-    let target_addr = resolve_dest(&dest, &cfg.dial_cfg)
-        .await
-        .map_err(|e| io::Error::other(e.to_string()))?;
-    let ipv6 = send_ip.map(|ip| ip.is_ipv6()).unwrap_or(false);
-    let sock = Arc::new(bind_udp(send_ip, ipv6).await?);
+    let Ok(transport) = OutUdpTransport::bind_for(override_outbound.as_ref(), &cfg.dial_cfg).await
+    else {
+        return Ok(());
+    };
+    let transport = Arc::new(transport);
 
     let done = Arc::new(Cancel::new());
     let down_done = done.clone();
     let down_cancel = cancel.clone();
-    let down_sock = sock.clone();
+    let down_tr = transport.clone();
     let down_user = user.clone();
     let down_bucket = bucket.clone();
 
@@ -752,7 +770,7 @@ async fn handle_reality_udp(
             let ready = tokio::select! {
                 _ = down_cancel.cancelled() => break,
                 _ = down_done.cancelled() => break,
-                r = tokio::time::timeout(UDP_IDLE_TIMEOUT, down_sock.readable()) => r,
+                r = tokio::time::timeout(UDP_IDLE_TIMEOUT, down_tr.readable()) => r,
             };
             match ready {
                 Ok(Ok(())) => {}
@@ -761,8 +779,8 @@ async fn handle_reality_udp(
             }
             let pkt = {
                 let mut rbuf = PooledBuf::acquire();
-                match down_sock.try_recv_from(&mut rbuf) {
-                    Ok((n, _)) => rbuf[..n].to_vec(),
+                match down_tr.try_recv_dest(&mut rbuf) {
+                    Ok((_, n)) => rbuf[..n].to_vec(),
                     Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => continue,
                     Err(_) => break,
                 }
@@ -806,7 +824,7 @@ async fn handle_reality_udp(
                 if let Some(s) = sniff_udp(payload) {
                     if s.protocol == "bittorrent" && !cfg.limiter.allow_bt() {
                         cfg.limiter
-                            .ban_bittorrent(user.uid, &client_ip.to_string(), &dest.to_string());
+                            .ban_bittorrent(user.uid, &client_ip_str, &dest.to_string());
                         done.cancel();
                         crate::copy::join_or_abort(down_task, crate::copy::RELAY_TASK_GRACE).await;
                         return Ok(());
@@ -817,7 +835,7 @@ async fn handle_reality_udp(
             if let Some(bh) = &bucket {
                 bh.wait(payload.len()).await;
             }
-            let _ = send_udp_to(&sock, payload, target_addr).await;
+            let _ = transport.send_dest(&dest, payload).await;
         }
         pending.drain(..off);
         if pending.len() > MAX_UDP_PENDING_BUF {
@@ -868,13 +886,16 @@ async fn handle_reality_xudp(
     cancel: Arc<Cancel>,
     cfg: Arc<SharedCfg>,
 ) -> io::Result<()> {
-    let send_ip = match cfg.limiter.resolve_user_egress(user.uid) {
-        Ok(Some(r2bx_common::outbound::ParsedOutbound::BindIp(ip))) => Some(ip),
-        Ok(_) => cfg.dial_cfg.send_ip,
+    let user_egress = match cfg.limiter.resolve_user_egress(user.uid) {
+        Ok(ob) => ob,
         Err(()) => return Ok(()),
     };
-    let ipv6 = send_ip.map(|ip| ip.is_ipv6()).unwrap_or(false);
-    let sock = Arc::new(bind_udp(send_ip, ipv6).await?);
+    let Ok(transport) = OutUdpTransport::bind_for(user_egress.as_ref(), &cfg.dial_cfg).await else {
+        return Ok(());
+    };
+    let transport = Arc::new(transport);
+    let (mut router, mut relay_rx) =
+        SessionUdpRouter::new(transport.clone(), user_egress.is_some(), UDP_IDLE_TIMEOUT);
 
     let tls_filter = Arc::new(Mutex::new(VisionTlsFilter::default()));
     let peer_sessions: Arc<Mutex<HashMap<SocketAddr, u16>>> = Arc::new(Mutex::new(HashMap::new()));
@@ -883,7 +904,7 @@ async fn handle_reality_xudp(
     let done = Arc::new(Cancel::new());
     let down_done = done.clone();
     let down_cancel = cancel.clone();
-    let down_sock = sock.clone();
+    let down_tr = transport.clone();
     let down_user = user.clone();
     let down_bucket = bucket.clone();
     let down_filter = tls_filter.clone();
@@ -898,24 +919,31 @@ async fn handle_reality_xudp(
     let down_task = tokio::spawn(async move {
         let mut padder = VisionPadder::new(user_uuid);
         let mut sent_hdr = false;
+        let cancelled = down_cancel.cancelled();
+        let finished = down_done.cancelled();
+        let idle = down_act.idle(UDP_IDLE_TIMEOUT);
+        tokio::pin!(cancelled, finished, idle);
         loop {
-            let ready = tokio::select! {
-                _ = down_cancel.cancelled() => break,
-                _ = down_done.cancelled() => break,
-                r = tokio::time::timeout(UDP_IDLE_TIMEOUT, down_sock.readable()) => r,
-            };
-            match ready {
-                Ok(Ok(())) => {}
-                Err(_) if !down_act.is_idle(UDP_IDLE_TIMEOUT) => continue,
-                _ => break,
-            }
-            let (pkt, from) = {
-                let mut rbuf = PooledBuf::acquire();
-                match down_sock.try_recv_from(&mut rbuf) {
-                    Ok((n, addr)) => (rbuf[..n].to_vec(), addr),
-                    Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => continue,
-                    Err(_) => break,
+            let (from, pkt): (Destination, Vec<u8>) = tokio::select! {
+                biased;
+                _ = &mut cancelled => break,
+                _ = &mut finished => break,
+                r = down_tr.readable() => {
+                    if r.is_err() {
+                        break;
+                    }
+                    let mut rbuf = PooledBuf::acquire();
+                    match down_tr.try_recv_dest(&mut rbuf) {
+                        Ok((from, n)) => (from, rbuf[..n].to_vec()),
+                        Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+                        Err(_) => break,
+                    }
                 }
+                v = relay_rx.recv() => match v {
+                    Some(x) => x,
+                    None => break,
+                },
+                _ = &mut idle => break,
             };
             down_act.touch();
             if pkt.len() > u16::MAX as usize {
@@ -925,7 +953,11 @@ async fn handle_reality_xudp(
             if let Some(bh) = &down_bucket {
                 bh.wait(pkt.len()).await;
             }
-            let norm_from = SocketAddr::new(normalize_ip(from.ip()), from.port());
+            let from_ip = match from.host {
+                Host::Ip(ip) => normalize_ip(ip),
+                Host::Domain(_) => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            };
+            let norm_from = SocketAddr::new(from_ip, from.port);
             let sid = down_peers
                 .lock()
                 .get(&norm_from)
@@ -973,7 +1005,8 @@ async fn handle_reality_xudp(
         }
     }
 
-    let mut session_targets: HashMap<u16, SocketAddr> = HashMap::new();
+    let client_ip_str = client_ip.to_string();
+    let mut session_targets: HashMap<u16, Destination> = HashMap::new();
     loop {
         let mut off = 0usize;
         while let Some((frame, consumed)) = match try_parse_xudp_frame(&pending[off..]) {
@@ -981,6 +1014,7 @@ async fn handle_reality_xudp(
             Err(e) => {
                 debug!("xudp frame error: {e}");
                 done.cancel();
+                router.shutdown().await;
                 crate::copy::join_or_abort(down_task, crate::copy::RELAY_TASK_GRACE).await;
                 return Ok(());
             }
@@ -988,6 +1022,7 @@ async fn handle_reality_xudp(
             off += consumed;
             if frame.is_tcp {
                 done.cancel();
+                router.shutdown().await;
                 crate::copy::join_or_abort(down_task, crate::copy::RELAY_TASK_GRACE).await;
                 return Err(io::Error::new(
                     io::ErrorKind::Unsupported,
@@ -1001,52 +1036,64 @@ async fn handle_reality_xudp(
                 session_targets.remove(&frame.session_id);
                 continue;
             }
-            let target_addr = if let Some(ref dest) = frame.dest {
-                if cfg.limiter.has_domain_rules() && cfg.limiter.check_domain_rule(&dest.host_str()) {
+            let target_dest = if let Some(dest) = frame.dest {
+                let dh = dest.host_str();
+                if cfg.limiter.has_ip_watch() {
+                    cfg.limiter
+                        .check_ip_watch(user.uid, &client_ip_str, &dh, &dh);
+                }
+                if cfg.limiter.has_domain_rules() && cfg.limiter.check_domain_rule(&dh) {
                     continue;
                 }
-                match resolve_dest(dest, &cfg.dial_cfg).await {
-                    Ok(sa) => {
-                        if frame.status == MUX_STATUS_NEW && session_targets.len() < MAX_XUDP_SESSIONS {
-                            session_targets.insert(frame.session_id, sa);
-                        }
-                        Some(sa)
-                    }
-                    Err(_) => None,
+                if frame.status == MUX_STATUS_NEW && session_targets.len() < MAX_XUDP_SESSIONS {
+                    session_targets.insert(frame.session_id, dest.clone());
                 }
+                Some(dest)
             } else {
-                session_targets.get(&frame.session_id).copied()
+                session_targets.get(&frame.session_id).cloned()
             };
 
-            if let (Some(target_addr), Some(payload)) = (target_addr, frame.payload) {
+            if let (Some(target_dest), Some(payload)) = (target_dest, frame.payload) {
                 if !cfg.disable_sniffing {
                     if let Some(s) = sniff_udp(&payload) {
                         if s.protocol == "bittorrent" && !cfg.limiter.allow_bt() {
                             cfg.limiter.ban_bittorrent(
                                 user.uid,
-                                &client_ip.to_string(),
-                                &target_addr.to_string(),
+                                &client_ip_str,
+                                &target_dest.to_string(),
                             );
                             done.cancel();
-                            crate::copy::join_or_abort(down_task, crate::copy::RELAY_TASK_GRACE).await;
+                            router.shutdown().await;
+                            crate::copy::join_or_abort(down_task, crate::copy::RELAY_TASK_GRACE)
+                                .await;
                             return Ok(());
                         }
                     }
                 }
                 last_sid.store(frame.session_id, Ordering::Relaxed);
-                {
+                if let Host::Ip(ip) = target_dest.host {
                     let mut peers = peer_sessions.lock();
                     if peers.len() >= MAX_XUDP_SESSIONS {
                         peers.clear();
                     }
-                    let norm_t = SocketAddr::new(normalize_ip(target_addr.ip()), target_addr.port());
+                    let norm_t = SocketAddr::new(normalize_ip(ip), target_dest.port);
                     peers.insert(norm_t, frame.session_id);
                 }
                 user.add_up(payload.len() as u64);
                 if let Some(bh) = &bucket {
                     bh.wait(payload.len()).await;
                 }
-                let _ = send_udp_to(&sock, &payload, target_addr).await;
+                router
+                    .send(
+                        &target_dest,
+                        &payload,
+                        &cfg.limiter,
+                        &cfg.dial_cfg,
+                        &done,
+                        &cancel,
+                        &act,
+                    )
+                    .await;
             }
         }
         pending.drain(..off);
@@ -1085,6 +1132,7 @@ async fn handle_reality_xudp(
     }
 
     done.cancel();
+    router.shutdown().await;
     crate::copy::join_or_abort(down_task, crate::copy::RELAY_TASK_GRACE).await;
     Ok(())
 }
@@ -1141,11 +1189,18 @@ where
         }
     }
 
+    let orig_host = req.dest.host_str();
+    let orig_ip = match req.dest.host {
+        Host::Ip(ip) => Some(ip),
+        Host::Domain(_) => None,
+    };
+    let client_ip_str = client_ip.to_string();
+
     if !cfg.disable_sniffing && !initial.is_empty() {
         if let Some(sniff) = sniff_tcp(&initial) {
             if sniff.protocol == "bittorrent" && !cfg.limiter.allow_bt() {
                 cfg.limiter
-                    .ban_bittorrent(user.uid, &client_ip.to_string(), &req.dest.to_string());
+                    .ban_bittorrent(user.uid, &client_ip_str, &req.dest.to_string());
                 return Ok(());
             }
             if cfg.limiter.check_protocol_rule(sniff.protocol) {
@@ -1158,13 +1213,15 @@ where
     }
 
     let target_host = req.dest.host_str();
+    if cfg.limiter.has_ip_watch() {
+        cfg.limiter
+            .check_ip_watch(user.uid, &client_ip_str, &orig_host, &target_host);
+    }
     if cfg.limiter.check_domain_rule(&target_host) {
         return Ok(());
     }
     if req.dest.port == SSH_PORT
-        && cfg
-            .limiter
-            .check_ssh(user.uid, &client_ip.to_string(), &target_host)
+        && cfg.limiter.check_ssh(user.uid, &client_ip_str, &target_host)
     {
         return Ok(());
     }
@@ -1197,7 +1254,7 @@ where
 
     let override_outbound = match cfg.limiter.resolve_user_egress(user.uid) {
         Ok(Some(ob)) => Some(ob),
-        Ok(None) => cfg.limiter.match_relay_outbound(&target_host),
+        Ok(None) => cfg.limiter.match_relay_outbound(&target_host, orig_ip, req.dest.port),
         Err(()) => return Ok(()),
     };
 
@@ -1233,25 +1290,34 @@ where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let target_host = dest.host_str();
+    let orig_ip = match dest.host {
+        Host::Ip(ip) => Some(ip),
+        Host::Domain(_) => None,
+    };
+    let client_ip_str = client_ip.to_string();
+    if cfg.limiter.has_ip_watch() {
+        cfg.limiter
+            .check_ip_watch(user.uid, &client_ip_str, &target_host, &target_host);
+    }
     if cfg.limiter.check_domain_rule(&target_host) {
         return Ok(());
     }
-    let send_ip = match cfg.limiter.resolve_user_egress(user.uid) {
-        Ok(Some(r2bx_common::outbound::ParsedOutbound::BindIp(ip))) => Some(ip),
-        Ok(_) => cfg.dial_cfg.send_ip,
+    let override_outbound = match cfg.limiter.resolve_user_egress(user.uid) {
+        Ok(Some(ob)) => Some(ob),
+        Ok(None) => cfg.limiter.match_relay_outbound(&target_host, orig_ip, dest.port),
         Err(()) => return Ok(()),
     };
-    let target_addr = resolve_dest(&dest, &cfg.dial_cfg)
-        .await
-        .map_err(|e| io::Error::other(e.to_string()))?;
-    let ipv6 = send_ip.map(|ip| ip.is_ipv6()).unwrap_or(false);
-    let sock = Arc::new(bind_udp(send_ip, ipv6).await?);
+    let Ok(transport) = OutUdpTransport::bind_for(override_outbound.as_ref(), &cfg.dial_cfg).await
+    else {
+        return Ok(());
+    };
+    let transport = Arc::new(transport);
 
     let (mut s_rd, mut s_wr) = tokio::io::split(stream);
     let done = Arc::new(Cancel::new());
     let down_done = done.clone();
     let down_cancel = cancel.clone();
-    let down_sock = sock.clone();
+    let down_tr = transport.clone();
     let down_user = user.clone();
     let down_bucket = bucket.clone();
 
@@ -1266,7 +1332,7 @@ where
             let ready = tokio::select! {
                 _ = down_cancel.cancelled() => break,
                 _ = down_done.cancelled() => break,
-                r = tokio::time::timeout(UDP_IDLE_TIMEOUT, down_sock.readable()) => r,
+                r = tokio::time::timeout(UDP_IDLE_TIMEOUT, down_tr.readable()) => r,
             };
             match ready {
                 Ok(Ok(())) => {}
@@ -1275,8 +1341,8 @@ where
             }
             let pkt = {
                 let mut rbuf = PooledBuf::acquire();
-                match down_sock.try_recv_from(&mut rbuf) {
-                    Ok((n, _)) => rbuf[..n].to_vec(),
+                match down_tr.try_recv_dest(&mut rbuf) {
+                    Ok((_, n)) => rbuf[..n].to_vec(),
                     Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => continue,
                     Err(_) => break,
                 }
@@ -1319,7 +1385,7 @@ where
                 if let Some(s) = sniff_udp(payload) {
                     if s.protocol == "bittorrent" && !cfg.limiter.allow_bt() {
                         cfg.limiter
-                            .ban_bittorrent(user.uid, &client_ip.to_string(), &dest.to_string());
+                            .ban_bittorrent(user.uid, &client_ip_str, &dest.to_string());
                         done.cancel();
                         crate::copy::join_or_abort(down_task, crate::copy::RELAY_TASK_GRACE).await;
                         return Ok(());
@@ -1330,7 +1396,7 @@ where
             if let Some(bh) = &bucket {
                 bh.wait(payload.len()).await;
             }
-            let _ = send_udp_to(&sock, payload, target_addr).await;
+            let _ = transport.send_dest(&dest, payload).await;
         }
         pending.drain(..off);
         if pending.len() > MAX_UDP_PENDING_BUF {
@@ -1370,13 +1436,16 @@ async fn handle_generic_xudp<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let send_ip = match cfg.limiter.resolve_user_egress(user.uid) {
-        Ok(Some(r2bx_common::outbound::ParsedOutbound::BindIp(ip))) => Some(ip),
-        Ok(_) => cfg.dial_cfg.send_ip,
+    let user_egress = match cfg.limiter.resolve_user_egress(user.uid) {
+        Ok(ob) => ob,
         Err(()) => return Ok(()),
     };
-    let ipv6 = send_ip.map(|ip| ip.is_ipv6()).unwrap_or(false);
-    let sock = Arc::new(bind_udp(send_ip, ipv6).await?);
+    let Ok(transport) = OutUdpTransport::bind_for(user_egress.as_ref(), &cfg.dial_cfg).await else {
+        return Ok(());
+    };
+    let transport = Arc::new(transport);
+    let (mut router, mut relay_rx) =
+        SessionUdpRouter::new(transport.clone(), user_egress.is_some(), UDP_IDLE_TIMEOUT);
 
     let (mut s_rd, mut s_wr) = tokio::io::split(stream);
     let peer_sessions: Arc<Mutex<HashMap<SocketAddr, u16>>> = Arc::new(Mutex::new(HashMap::new()));
@@ -1384,7 +1453,7 @@ where
     let done = Arc::new(Cancel::new());
     let down_done = done.clone();
     let down_cancel = cancel.clone();
-    let down_sock = sock.clone();
+    let down_tr = transport.clone();
     let down_user = user.clone();
     let down_bucket = bucket.clone();
     let down_peers = peer_sessions.clone();
@@ -1397,24 +1466,31 @@ where
     let down_act = act.clone();
     let down_task = tokio::spawn(async move {
         let mut sent_hdr = false;
+        let cancelled = down_cancel.cancelled();
+        let finished = down_done.cancelled();
+        let idle = down_act.idle(UDP_IDLE_TIMEOUT);
+        tokio::pin!(cancelled, finished, idle);
         loop {
-            let ready = tokio::select! {
-                _ = down_cancel.cancelled() => break,
-                _ = down_done.cancelled() => break,
-                r = tokio::time::timeout(UDP_IDLE_TIMEOUT, down_sock.readable()) => r,
-            };
-            match ready {
-                Ok(Ok(())) => {}
-                Err(_) if !down_act.is_idle(UDP_IDLE_TIMEOUT) => continue,
-                _ => break,
-            }
-            let (pkt, from) = {
-                let mut rbuf = PooledBuf::acquire();
-                match down_sock.try_recv_from(&mut rbuf) {
-                    Ok((n, addr)) => (rbuf[..n].to_vec(), addr),
-                    Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => continue,
-                    Err(_) => break,
+            let (from, pkt): (Destination, Vec<u8>) = tokio::select! {
+                biased;
+                _ = &mut cancelled => break,
+                _ = &mut finished => break,
+                r = down_tr.readable() => {
+                    if r.is_err() {
+                        break;
+                    }
+                    let mut rbuf = PooledBuf::acquire();
+                    match down_tr.try_recv_dest(&mut rbuf) {
+                        Ok((from, n)) => (from, rbuf[..n].to_vec()),
+                        Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+                        Err(_) => break,
+                    }
                 }
+                v = relay_rx.recv() => match v {
+                    Some(x) => x,
+                    None => break,
+                },
+                _ = &mut idle => break,
             };
             down_act.touch();
             if pkt.len() > u16::MAX as usize {
@@ -1424,7 +1500,11 @@ where
             if let Some(bh) = &down_bucket {
                 bh.wait(pkt.len()).await;
             }
-            let norm_from = SocketAddr::new(normalize_ip(from.ip()), from.port());
+            let from_ip = match from.host {
+                Host::Ip(ip) => normalize_ip(ip),
+                Host::Domain(_) => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            };
+            let norm_from = SocketAddr::new(from_ip, from.port);
             let sid = down_peers
                 .lock()
                 .get(&norm_from)
@@ -1443,14 +1523,16 @@ where
         let _ = s_wr.shutdown().await;
     });
 
+    let client_ip_str = client_ip.to_string();
     let mut pending = Vec::new();
-    let mut session_targets: HashMap<u16, SocketAddr> = HashMap::new();
+    let mut session_targets: HashMap<u16, Destination> = HashMap::new();
     loop {
         let mut off = 0usize;
         while let Some((frame, consumed)) = match try_parse_xudp_frame(&pending[off..]) {
             Ok(v) => v,
             Err(_) => {
                 done.cancel();
+                router.shutdown().await;
                 crate::copy::join_or_abort(down_task, crate::copy::RELAY_TASK_GRACE).await;
                 return Ok(());
             }
@@ -1458,6 +1540,7 @@ where
             off += consumed;
             if frame.is_tcp {
                 done.cancel();
+                router.shutdown().await;
                 crate::copy::join_or_abort(down_task, crate::copy::RELAY_TASK_GRACE).await;
                 return Err(io::Error::new(
                     io::ErrorKind::Unsupported,
@@ -1471,51 +1554,63 @@ where
                 session_targets.remove(&frame.session_id);
                 continue;
             }
-            let target_addr = if let Some(ref dest) = frame.dest {
-                if cfg.limiter.has_domain_rules() && cfg.limiter.check_domain_rule(&dest.host_str()) {
+            let target_dest = if let Some(dest) = frame.dest {
+                let dh = dest.host_str();
+                if cfg.limiter.has_ip_watch() {
+                    cfg.limiter
+                        .check_ip_watch(user.uid, &client_ip_str, &dh, &dh);
+                }
+                if cfg.limiter.has_domain_rules() && cfg.limiter.check_domain_rule(&dh) {
                     continue;
                 }
-                match resolve_dest(dest, &cfg.dial_cfg).await {
-                    Ok(sa) => {
-                        if frame.status == MUX_STATUS_NEW && session_targets.len() < MAX_XUDP_SESSIONS {
-                            session_targets.insert(frame.session_id, sa);
-                        }
-                        Some(sa)
-                    }
-                    Err(_) => None,
+                if frame.status == MUX_STATUS_NEW && session_targets.len() < MAX_XUDP_SESSIONS {
+                    session_targets.insert(frame.session_id, dest.clone());
                 }
+                Some(dest)
             } else {
-                session_targets.get(&frame.session_id).copied()
+                session_targets.get(&frame.session_id).cloned()
             };
-            if let (Some(target_addr), Some(payload)) = (target_addr, frame.payload) {
+            if let (Some(target_dest), Some(payload)) = (target_dest, frame.payload) {
                 if !cfg.disable_sniffing {
                     if let Some(s) = sniff_udp(&payload) {
                         if s.protocol == "bittorrent" && !cfg.limiter.allow_bt() {
                             cfg.limiter.ban_bittorrent(
                                 user.uid,
-                                &client_ip.to_string(),
-                                &target_addr.to_string(),
+                                &client_ip_str,
+                                &target_dest.to_string(),
                             );
                             done.cancel();
-                            crate::copy::join_or_abort(down_task, crate::copy::RELAY_TASK_GRACE).await;
+                            router.shutdown().await;
+                            crate::copy::join_or_abort(down_task, crate::copy::RELAY_TASK_GRACE)
+                                .await;
                             return Ok(());
                         }
                     }
                 }
                 last_sid.store(frame.session_id, Ordering::Relaxed);
-                {
+                if let Host::Ip(ip) = target_dest.host {
                     let mut peers = peer_sessions.lock();
                     if peers.len() >= MAX_XUDP_SESSIONS {
                         peers.clear();
                     }
-                    let norm_t = SocketAddr::new(normalize_ip(target_addr.ip()), target_addr.port());
+                    let norm_t = SocketAddr::new(normalize_ip(ip), target_dest.port);
                     peers.insert(norm_t, frame.session_id);
                 }
                 user.add_up(payload.len() as u64);
                 if let Some(bh) = &bucket {
                     bh.wait(payload.len()).await;
                 }
-                let _ = send_udp_to(&sock, &payload, target_addr).await;
+                router
+                    .send(
+                        &target_dest,
+                        &payload,
+                        &cfg.limiter,
+                        &cfg.dial_cfg,
+                        &done,
+                        &cancel,
+                        &act,
+                    )
+                    .await;
             }
         }
         pending.drain(..off);
@@ -1539,6 +1634,7 @@ where
     }
 
     done.cancel();
+    router.shutdown().await;
     crate::copy::join_or_abort(down_task, crate::copy::RELAY_TASK_GRACE).await;
     Ok(())
 }

@@ -1,5 +1,7 @@
+use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Result};
@@ -7,9 +9,18 @@ use base64::Engine as _;
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpSocket, TcpStream, UdpSocket};
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
 
-use r2bx_common::addr::{Destination, Host};
+use r2bx_common::addr::{
+    is_internal_ip, normalize_ip, parse_socksaddr, write_socksaddr, Destination, Host,
+};
+use r2bx_common::buf_pool::PooledBuf;
+use r2bx_common::cancel::Cancel;
+use r2bx_common::limiter::NodeLimiter;
 use r2bx_common::outbound::ParsedOutbound;
+
+use crate::copy::Activity;
 
 const DIAL_TIMEOUT: Duration = Duration::from_secs(10);
 /// Connect + negotiation with an upstream SOCKS5/HTTP proxy (it also has to dial the target).
@@ -367,6 +378,417 @@ pub async fn send_udp_to(sock: &OutUdp, payload: &[u8], mut addr: SocketAddr) ->
     sock.sock.send_to(payload, addr).await
 }
 
+/// RFC 1928 SOCKS5 UDP ASSOCIATE (`CMD = 0x03`) relay handle.
+/// Keeps the TCP control connection alive for the lifetime of the UDP association.
+pub struct Socks5UdpRelay {
+    _ctrl: TcpStream,
+    udp: OutUdp,
+    relay_addr: SocketAddr,
+    block_private: bool,
+}
+
+impl Socks5UdpRelay {
+    pub async fn connect(
+        server: &str,
+        port: u16,
+        username: Option<&str>,
+        password: Option<&str>,
+        cfg: &DialConfig,
+    ) -> Result<Self> {
+        tokio::time::timeout(
+            PROXY_HANDSHAKE_TIMEOUT,
+            Self::connect_inner(server, port, username, password, cfg),
+        )
+        .await
+        .map_err(|_| anyhow!("socks5 udp associate {server}:{port} timed out"))?
+    }
+
+    async fn connect_inner(
+        server: &str,
+        port: u16,
+        username: Option<&str>,
+        password: Option<&str>,
+        cfg: &DialConfig,
+    ) -> Result<Self> {
+        let proxy_dest = Destination::tcp(Host::Domain(server.to_string()), port);
+        let mut ctrl = dial_direct_tcp(&proxy_dest, cfg.send_ip, DnsStrategy::AsIs).await?;
+        let peer_ip = ctrl.peer_addr()?.ip();
+
+        // Method negotiation
+        if username.is_some() {
+            ctrl.write_all(&[0x05, 0x02, 0x00, 0x02]).await?;
+        } else {
+            ctrl.write_all(&[0x05, 0x01, 0x00]).await?;
+        }
+        let mut rep = [0u8; 2];
+        ctrl.read_exact(&mut rep).await?;
+        if rep[0] != 0x05 {
+            bail!("socks5 invalid version {}", rep[0]);
+        }
+        match rep[1] {
+            0x00 => {}
+            0x02 => {
+                let u = username.unwrap_or("").as_bytes();
+                let p = password.unwrap_or("").as_bytes();
+                if u.len() > 255 || p.len() > 255 {
+                    bail!("socks5 credentials too long");
+                }
+                let mut buf = Vec::with_capacity(3 + u.len() + p.len());
+                buf.push(0x01);
+                buf.push(u.len() as u8);
+                buf.extend_from_slice(u);
+                buf.push(p.len() as u8);
+                buf.extend_from_slice(p);
+                ctrl.write_all(&buf).await?;
+                let mut auth_rep = [0u8; 2];
+                ctrl.read_exact(&mut auth_rep).await?;
+                if auth_rep[1] != 0x00 {
+                    bail!("socks5 auth rejected");
+                }
+            }
+            other => bail!("socks5 unsupported auth method {other}"),
+        }
+
+        // UDP ASSOCIATE request: VER=5, CMD=3, RSV=0, ATYP=1, 0.0.0.0:0
+        ctrl.write_all(&[0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+            .await?;
+        let mut hdr = [0u8; 4];
+        ctrl.read_exact(&mut hdr).await?;
+        if hdr[0] != 0x05 || hdr[1] != 0x00 {
+            bail!("socks5 udp associate failed rep={}", hdr[1]);
+        }
+        let relay_ip: IpAddr = match hdr[3] {
+            1 => {
+                let mut b = [0u8; 4];
+                ctrl.read_exact(&mut b).await?;
+                IpAddr::V4(Ipv4Addr::from(b))
+            }
+            4 => {
+                let mut b = [0u8; 16];
+                ctrl.read_exact(&mut b).await?;
+                IpAddr::V6(Ipv6Addr::from(b))
+            }
+            3 => {
+                let len = ctrl.read_u8().await? as usize;
+                let mut host_bytes = vec![0u8; len];
+                ctrl.read_exact(&mut host_bytes).await?;
+                let host_str = String::from_utf8_lossy(&host_bytes);
+                let resolved = resolve_with(
+                    &Destination::udp(Host::Domain(host_str.into_owned()), 0),
+                    DnsStrategy::AsIs,
+                )
+                .await?;
+                resolved.ip()
+            }
+            other => bail!("socks5 udp associate invalid atyp {other}"),
+        };
+        let relay_port = ctrl.read_u16().await?;
+        if relay_port == 0 {
+            bail!("socks5 udp associate returned port 0");
+        }
+        // RFC 1928: many SOCKS5 servers return 0.0.0.0 / :: meaning "use proxy server's own IP".
+        let effective_ip = if relay_ip.is_unspecified() {
+            normalize_ip(peer_ip)
+        } else {
+            normalize_ip(relay_ip)
+        };
+        let relay_addr = SocketAddr::new(effective_ip, relay_port);
+        let udp = bind_udp(cfg.send_ip, relay_addr.is_ipv6()).await?;
+        Ok(Self {
+            _ctrl: ctrl,
+            udp,
+            relay_addr,
+            block_private: cfg.block_private,
+        })
+    }
+
+    pub async fn send_dest(&self, dest: &Destination, payload: &[u8]) -> Result<usize> {
+        if self.block_private {
+            if let Host::Ip(ip) = dest.host {
+                if is_internal_ip(ip) {
+                    bail!("refusing to relay UDP to internal address {ip}");
+                }
+            }
+        }
+        let mut pkt = Vec::with_capacity(3 + 32 + payload.len());
+        pkt.extend_from_slice(&[0x00, 0x00, 0x00]); // RSV(2) + FRAG(0)
+        write_socksaddr(&dest.host, dest.port, &mut pkt)?;
+        pkt.extend_from_slice(payload);
+        send_udp_to(&self.udp, &pkt, self.relay_addr).await?;
+        Ok(payload.len())
+    }
+
+    pub async fn readable(&self) -> io::Result<()> {
+        self.udp.readable().await
+    }
+
+    /// Non-blocking receive & decapsulation into `buf` in-place (zero allocation;
+    /// lets idle UDP sessions hold 0 bytes of buffer via `PooledBuf::acquire()`).
+    pub fn try_recv_dest(&self, buf: &mut [u8]) -> io::Result<(Destination, usize)> {
+        loop {
+            let (n, _) = self.udp.try_recv_from(buf)?;
+            if n < 10 || buf[0] != 0 || buf[1] != 0 || buf[2] != 0 {
+                continue;
+            }
+            let Ok((host, port, consumed)) = parse_socksaddr(&buf[3..n]) else {
+                continue;
+            };
+            let hdr_len = 3 + consumed;
+            let payload_len = n.saturating_sub(hdr_len);
+            buf.copy_within(hdr_len..hdr_len + payload_len, 0);
+            return Ok((Destination::udp(host, port), payload_len));
+        }
+    }
+
+    /// Receive one encapsulated UDP reply, writing the decapsulated payload into `buf[..n]`.
+    pub async fn recv_dest(&self, buf: &mut [u8]) -> Result<(Destination, usize)> {
+        loop {
+            self.udp.readable().await?;
+            match self.try_recv_dest(buf) {
+                Ok(v) => return Ok(v),
+                Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+}
+
+/// Unified outbound UDP transport supporting Direct (`bind:IP` / default) and RFC 1928 SOCKS5 UDP ASSOCIATE.
+/// Non-UDP proxy outbounds (e.g. `http://`, `ss://`) explicitly error instead of silently leaking host IP.
+pub enum OutUdpTransport {
+    Direct {
+        sock: OutUdp,
+        dial_cfg: DialConfig,
+    },
+    Socks5(Socks5UdpRelay),
+}
+
+impl OutUdpTransport {
+    pub async fn bind_for(
+        override_outbound: Option<&ParsedOutbound>,
+        base_cfg: &DialConfig,
+    ) -> Result<Self> {
+        match override_outbound {
+            None | Some(ParsedOutbound::Ref(_)) => {
+                let ipv6 = base_cfg.send_ip.map(|ip| ip.is_ipv6()).unwrap_or(false);
+                let sock = bind_udp(base_cfg.send_ip, ipv6).await?;
+                Ok(Self::Direct {
+                    sock,
+                    dial_cfg: base_cfg.clone(),
+                })
+            }
+            Some(ParsedOutbound::BindIp(ip)) => {
+                let strat = if ip.is_ipv6() {
+                    DnsStrategy::ForceIPv6
+                } else {
+                    DnsStrategy::ForceIPv4
+                };
+                let sock = bind_udp(Some(*ip), ip.is_ipv6()).await?;
+                Ok(Self::Direct {
+                    sock,
+                    dial_cfg: DialConfig {
+                        send_ip: Some(*ip),
+                        dns_strategy: strat,
+                        block_private: base_cfg.block_private,
+                    },
+                })
+            }
+            Some(ParsedOutbound::Socks5 {
+                server,
+                port,
+                username,
+                password,
+            }) => {
+                let relay = Socks5UdpRelay::connect(
+                    server,
+                    *port,
+                    username.as_deref(),
+                    password.as_deref(),
+                    base_cfg,
+                )
+                .await?;
+                Ok(Self::Socks5(relay))
+            }
+            Some(ParsedOutbound::Http { .. }) => {
+                bail!("http proxy outbound does not support UDP (blocked to prevent IP leak)")
+            }
+            Some(ParsedOutbound::Shadowsocks { .. }) => {
+                bail!("shadowsocks relay outbound is not yet implemented")
+            }
+        }
+    }
+
+    pub async fn send_dest(&self, dest: &Destination, payload: &[u8]) -> Result<usize> {
+        match self {
+            Self::Direct { sock, dial_cfg } => {
+                let target = resolve_dest(dest, dial_cfg).await?;
+                Ok(send_udp_to(sock, payload, target).await?)
+            }
+            Self::Socks5(relay) => relay.send_dest(dest, payload).await,
+        }
+    }
+
+    pub async fn readable(&self) -> io::Result<()> {
+        match self {
+            Self::Direct { sock, .. } => sock.readable().await,
+            Self::Socks5(relay) => relay.readable().await,
+        }
+    }
+
+    pub fn try_recv_dest(&self, buf: &mut [u8]) -> io::Result<(Destination, usize)> {
+        match self {
+            Self::Direct { sock, .. } => {
+                let (n, src) = sock.try_recv_from(buf)?;
+                let ip = normalize_ip(src.ip());
+                Ok((Destination::udp(Host::Ip(ip), src.port()), n))
+            }
+            Self::Socks5(relay) => relay.try_recv_dest(buf),
+        }
+    }
+
+    pub async fn recv_dest(&self, buf: &mut [u8]) -> Result<(Destination, usize)> {
+        match self {
+            Self::Direct { sock, .. } => {
+                let (n, src) = sock.recv_from(buf).await?;
+                let ip = normalize_ip(src.ip());
+                Ok((Destination::udp(Host::Ip(ip), src.port()), n))
+            }
+            Self::Socks5(relay) => relay.recv_dest(buf).await,
+        }
+    }
+}
+
+/// Per-session UDP router that handles both pinned per-user egress (`user_egress`)
+/// and dynamic per-destination relay rules (`relay` routes matching domain/port/ip/cidr).
+///
+/// - When `user_egress` is assigned (e.g., `socks5://` or `bind:IP`), `primary` carries all
+///   UDP packets directly with zero extra map lookups. (`http://` is rejected at `bind_for` so
+///   the host's default IP is never leaked.)
+/// - When `user_egress` is `None` and `limiter.has_relay_rules()` is true, matched destinations
+///   lazily open a cached `OutUdpTransport` (e.g., RFC 1928 SOCKS5 UDP ASSOCIATE) and forward
+///   replies back via `relay_tx`; matched non-UDP proxies (`http://`) drop the packet so QUIC
+///   cleanly falls back to TCP over the proxy instead of leaking direct UDP.
+pub struct SessionUdpRouter {
+    primary: Arc<OutUdpTransport>,
+    user_egress_pinned: bool,
+    relay_cache: HashMap<String, Arc<OutUdpTransport>>,
+    relay_tasks: Vec<JoinHandle<()>>,
+    relay_tx: mpsc::Sender<(Destination, Vec<u8>)>,
+    idle_timeout: Duration,
+}
+
+impl SessionUdpRouter {
+    pub fn new(
+        primary: Arc<OutUdpTransport>,
+        user_egress_pinned: bool,
+        idle_timeout: Duration,
+    ) -> (Self, mpsc::Receiver<(Destination, Vec<u8>)>) {
+        let (relay_tx, relay_rx) = mpsc::channel(64);
+        (
+            Self {
+                primary,
+                user_egress_pinned,
+                relay_cache: HashMap::new(),
+                relay_tasks: Vec::new(),
+                relay_tx,
+                idle_timeout,
+            },
+            relay_rx,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn send(
+        &mut self,
+        dest: &Destination,
+        payload: &[u8],
+        limiter: &NodeLimiter,
+        dial_cfg: &DialConfig,
+        done: &Arc<Cancel>,
+        cancel: &Arc<Cancel>,
+        act: &Arc<Activity>,
+    ) {
+        if self.user_egress_pinned || !limiter.has_relay_rules() {
+            let _ = self.primary.send_dest(dest, payload).await;
+            return;
+        }
+        let host = dest.host_str();
+        let ip = match dest.host {
+            Host::Ip(ip) => Some(ip),
+            Host::Domain(_) => None,
+        };
+        let Some(ob) = limiter.match_relay_outbound(&host, ip, dest.port) else {
+            let _ = self.primary.send_dest(dest, payload).await;
+            return;
+        };
+        let key = match &ob {
+            ParsedOutbound::Socks5 { server, port, .. } => format!("s5:{server}:{port}"),
+            ParsedOutbound::BindIp(ip) => format!("bind:{ip}"),
+            ParsedOutbound::Ref(_) => {
+                let _ = self.primary.send_dest(dest, payload).await;
+                return;
+            }
+            // Non-UDP proxy outbound matched by relay rule: drop UDP so host IP never leaks.
+            ParsedOutbound::Http { .. } | ParsedOutbound::Shadowsocks { .. } => return,
+        };
+        let transport = if let Some(existing) = self.relay_cache.get(&key) {
+            existing.clone()
+        } else {
+            let Ok(tr) = OutUdpTransport::bind_for(Some(&ob), dial_cfg).await else {
+                // Failed to establish SOCKS5 UDP ASSOCIATE: drop rather than leaking direct IP.
+                return;
+            };
+            let tr = Arc::new(tr);
+            let r_tr = tr.clone();
+            let r_tx = self.relay_tx.clone();
+            let r_done = done.clone();
+            let r_cancel = cancel.clone();
+            let r_act = act.clone();
+            let idle_dur = self.idle_timeout;
+            let handle = tokio::spawn(async move {
+                let cancelled = r_cancel.cancelled();
+                let finished = r_done.cancelled();
+                let idle = r_act.idle(idle_dur);
+                tokio::pin!(cancelled, finished, idle);
+                loop {
+                    let ready = tokio::select! {
+                        biased;
+                        _ = &mut cancelled => break,
+                        _ = &mut finished => break,
+                        r = r_tr.readable() => r,
+                        _ = &mut idle => break,
+                    };
+                    if ready.is_err() {
+                        break;
+                    }
+                    let pkt = {
+                        let mut rbuf = PooledBuf::acquire();
+                        match r_tr.try_recv_dest(&mut rbuf) {
+                            Ok((from, n)) => (from, rbuf[..n].to_vec()),
+                            Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+                            Err(_) => break,
+                        }
+                    };
+                    r_act.touch();
+                    if r_tx.send(pkt).await.is_err() {
+                        break;
+                    }
+                }
+            });
+            self.relay_tasks.push(handle);
+            self.relay_cache.insert(key, tr.clone());
+            tr
+        };
+        let _ = transport.send_dest(dest, payload).await;
+    }
+
+    pub async fn shutdown(self) {
+        for h in self.relay_tasks {
+            crate::copy::join_or_abort(h, crate::copy::RELAY_TASK_GRACE).await;
+        }
+    }
+}
+
 /// Create a high-performance UDP socket bound to `addr` with `SO_REUSEADDR`, `SO_REUSEPORT`,
 /// and best-effort 4 MiB kernel send/receive buffers (essential for high-throughput QUIC/Hysteria2).
 pub fn bind_quic_udp_socket(addr: SocketAddr) -> io::Result<std::net::UdpSocket> {
@@ -465,5 +887,74 @@ mod tests {
         assert!(resolve_dest(&public, &block).await.is_ok());
         // Operator-configured endpoints are exempt.
         assert!(dial_tcp(&local, &block, None).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn socks5_udp_associate_roundtrip_and_http_blocks_udp() {
+        // 1. HTTP outbound must refuse UDP (never silently leak host IP)
+        let http_ob = ParsedOutbound::Http {
+            server: "127.0.0.1".into(),
+            port: 8080,
+            username: None,
+            password: None,
+        };
+        assert!(OutUdpTransport::bind_for(Some(&http_ob), &DialConfig::default())
+            .await
+            .is_err());
+
+        // 2. Spin up a local RFC 1928 SOCKS5 server with auth + UDP ASSOCIATE
+        let tcp_srv = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tcp_addr = tcp_srv.local_addr().unwrap();
+        let udp_relay = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let udp_relay_addr = udp_relay.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            let (mut s, _) = tcp_srv.accept().await.unwrap();
+            let mut m = [0u8; 4];
+            s.read_exact(&mut m).await.unwrap();
+            assert_eq!(&m, &[0x05, 0x02, 0x00, 0x02]);
+            s.write_all(&[0x05, 0x02]).await.unwrap(); // choose user/pass auth
+            let mut ah = [0u8; 2];
+            s.read_exact(&mut ah).await.unwrap();
+            let mut uname = vec![0u8; ah[1] as usize];
+            s.read_exact(&mut uname).await.unwrap();
+            let plen = s.read_u8().await.unwrap() as usize;
+            let mut pass = vec![0u8; plen];
+            s.read_exact(&mut pass).await.unwrap();
+            assert_eq!(uname, b"relay");
+            assert_eq!(pass, b"secret");
+            s.write_all(&[0x01, 0x00]).await.unwrap(); // auth OK
+
+            let mut req = [0u8; 10];
+            s.read_exact(&mut req).await.unwrap();
+            assert_eq!(req[1], 0x03); // UDP ASSOCIATE
+            let mut rep = vec![0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0]; // 0.0.0.0 => peer IP
+            rep.extend_from_slice(&udp_relay_addr.port().to_be_bytes());
+            s.write_all(&rep).await.unwrap();
+            // Keep control socket open while UDP echoes once
+            let mut buf = [0u8; 2048];
+            let (n, from) = udp_relay.recv_from(&mut buf).await.unwrap();
+            udp_relay.send_to(&buf[..n], from).await.unwrap();
+            let _ = s.read_u8().await;
+        });
+
+        let ob = ParsedOutbound::Socks5 {
+            server: "127.0.0.1".into(),
+            port: tcp_addr.port(),
+            username: Some("relay".into()),
+            password: Some("secret".into()),
+        };
+        let cfg = DialConfig {
+            block_private: false,
+            ..DialConfig::default()
+        };
+        let transport = OutUdpTransport::bind_for(Some(&ob), &cfg).await.unwrap();
+        let dest = Destination::udp(Host::Domain("chat.abacus.ai".into()), 443);
+        transport.send_dest(&dest, b"hello-quic-udp").await.unwrap();
+        let mut rbuf = [0u8; 256];
+        let (src, n) = transport.recv_dest(&mut rbuf).await.unwrap();
+        assert_eq!(src.host.to_string(), "chat.abacus.ai");
+        assert_eq!(src.port, 443);
+        assert_eq!(&rbuf[..n], b"hello-quic-udp");
     }
 }

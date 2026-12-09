@@ -66,6 +66,8 @@ struct ReportRequest<'a> {
     traffic: Option<HashMap<i64, [u64; 2]>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     alive: Option<&'a HashMap<i64, Vec<String>>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    online: Option<&'a HashMap<i64, usize>>,
 }
 
 #[derive(Debug)]
@@ -391,7 +393,8 @@ impl PanelClient {
         serde_json::from_slice(&body).context("decode alivelist")
     }
 
-    /// Merged V2 report (traffic + alive). Returns `UnsupportedReportError` on 404/405/501.
+    /// Merged V2 report (traffic + alive + active connection counts).
+    /// Returns `UnsupportedReportError` on 404/405/501.
     /// With nothing to report it still posts `{}`: the panel refreshes the node's
     /// "last seen" time on this call, and it is the only one an idle node on a
     /// live WebSocket makes.
@@ -399,6 +402,7 @@ impl PanelClient {
         &self,
         traffic: &[UserTraffic],
         alive: &HashMap<i64, Vec<String>>,
+        online: &HashMap<i64, usize>,
     ) -> Result<()> {
         let traffic_map = if traffic.is_empty() {
             None
@@ -414,6 +418,7 @@ impl PanelClient {
         let req = ReportRequest {
             traffic: traffic_map,
             alive: if alive.is_empty() { None } else { Some(alive) },
+            online: if online.is_empty() { None } else { Some(online) },
         };
         let url = format!("{}/api/v2/server/report", self.api_host);
         let resp = self
@@ -850,7 +855,10 @@ mod tests {
     #[tokio::test]
     async fn idle_report_still_posts_an_empty_heartbeat() {
         let (port, body) = serve_once(Some(200)).await;
-        test_client(port).report_v2(&[], &HashMap::new()).await.unwrap();
+        test_client(port)
+            .report_v2(&[], &HashMap::new(), &HashMap::new())
+            .await
+            .unwrap();
         assert_eq!(body.await.unwrap(), "{}");
     }
 
@@ -858,28 +866,29 @@ mod tests {
     async fn only_undelivered_reports_may_be_resent() {
         let traffic = [UserTraffic { uid: 7, upload: 1, download: 2 }];
         let alive = HashMap::new();
+        let online = HashMap::new();
 
         // Nothing listening: the request never left.
         let port = {
             let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             l.local_addr().unwrap().port()
         };
-        let e = test_client(port).report_v2(&traffic, &alive).await.unwrap_err();
+        let e = test_client(port).report_v2(&traffic, &alive, &online).await.unwrap_err();
         assert!(is_not_delivered(&e), "refused connection: {e:#}");
 
         // Gateway says the panel is down.
         let (port, _b) = serve_once(Some(503)).await;
-        let e = test_client(port).report_v2(&traffic, &alive).await.unwrap_err();
+        let e = test_client(port).report_v2(&traffic, &alive, &online).await.unwrap_err();
         assert!(is_not_delivered(&e), "503: {e:#}");
 
         // The panel got the request and then failed or went quiet: it may have
         // booked the traffic, so sending it again would bill it twice.
         let (port, _b) = serve_once(Some(500)).await;
-        let e = test_client(port).report_v2(&traffic, &alive).await.unwrap_err();
+        let e = test_client(port).report_v2(&traffic, &alive, &online).await.unwrap_err();
         assert!(!is_not_delivered(&e), "500: {e:#}");
 
         let (port, body) = serve_once(None).await;
-        let e = test_client(port).report_v2(&traffic, &alive).await.unwrap_err();
+        let e = test_client(port).report_v2(&traffic, &alive, &online).await.unwrap_err();
         assert!(!is_not_delivered(&e), "timeout after send: {e:#}");
         assert_eq!(body.await.unwrap(), r#"{"traffic":{"7":[1,2]}}"#);
     }

@@ -48,8 +48,9 @@ pub struct OnlineUser {
 pub struct ViolationItem {
     pub uid: i64,
     pub kind: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub ip: String,
-    pub dest: String,
+    pub target: String,
     pub detail: String,
     pub at: i64,
 }

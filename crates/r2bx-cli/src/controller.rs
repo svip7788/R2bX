@@ -507,6 +507,7 @@ fn apply_node_policies(limiter: &NodeLimiter, info: &NodeInfo, cfg: &NodeConfig)
     limiter.update_rules(&info.rules);
     limiter.update_dynamic_config(info.dynamic_speed_limit.clone());
     limiter.update_egress(info.user_egress.as_ref());
+    limiter.update_ip_watch(info.ip_watch.as_ref());
     if let Some(cl) = info.conn_limit {
         limiter.set_conn_limit(cl);
     } else {
@@ -649,6 +650,7 @@ async fn report_cycle(
         }
     };
     let online: HashMap<i64, Vec<String>> = limiter.take_online_users();
+    let online_conns: HashMap<i64, usize> = limiter.snapshot_online_conns();
     let violations = limiter.drain_violations();
 
     if !violations.is_empty() {
@@ -673,13 +675,13 @@ async fn report_cycle(
         }
     }
 
-    let idle = traffic.is_empty() && online.is_empty();
+    let idle = traffic.is_empty() && online.is_empty() && online_conns.is_empty();
     if idle && !(heartbeat && state.v2_supported) {
         return;
     }
 
     if state.v2_supported {
-        match bounded(deadline, client.report_v2(&traffic, &online)).await {
+        match bounded(deadline, client.report_v2(&traffic, &online, &online_conns)).await {
             Ok(()) => return,
             Err(e) if e.is::<r2bx_panel::client::UnsupportedReportError>() => {
                 state.v2_supported = false;

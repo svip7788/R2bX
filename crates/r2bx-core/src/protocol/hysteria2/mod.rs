@@ -21,7 +21,7 @@ use r2bx_common::cancel::Cancel;
 use tokio::task::JoinHandle;
 use tracing::debug;
 
-use r2bx_common::addr::{normalize_ip, Destination, Host};
+use r2bx_common::addr::{Destination, Host};
 use r2bx_common::buf_pool::PooledBuf;
 use r2bx_common::config::NodeOptions;
 use r2bx_common::limiter::{ConnGuard, LimitCheck, NodeLimiter};
@@ -35,7 +35,7 @@ use r2bx_common::user_table::{UserSlot, UserTable};
 use crate::cert::build_tls_server_config;
 use crate::copy::{Activity, DEFAULT_CONN_IDLE};
 use crate::outbound::{
-    bind_quic_udp_socket, bind_udp, dial_tcp, resolve_dest, send_udp_to, DialConfig,
+    bind_quic_udp_socket, dial_tcp, DialConfig, OutUdpTransport, SessionUdpRouter,
 };
 
 use self::brutal::BrutalFactory;
@@ -499,11 +499,18 @@ async fn handle_tcp_stream(
         }
     }
 
+    let orig_host = dest.host_str();
+    let orig_ip = match dest.host {
+        Host::Ip(ip) => Some(ip),
+        Host::Domain(_) => None,
+    };
+    let client_ip_str = client_ip.to_string();
+
     if !cfg.disable_sniffing && !initial.is_empty() {
         if let Some(sniff) = sniff_tcp(&initial) {
             if sniff.protocol == "bittorrent" && !cfg.limiter.allow_bt() {
                 cfg.limiter
-                    .ban_bittorrent(user.uid, &client_ip.to_string(), &dest.to_string());
+                    .ban_bittorrent(user.uid, &client_ip_str, &dest.to_string());
                 let _ = send.finish();
                 return;
             }
@@ -518,12 +525,15 @@ async fn handle_tcp_stream(
     }
 
     let target_host = dest.host_str();
+    if cfg.limiter.has_ip_watch() {
+        cfg.limiter
+            .check_ip_watch(user.uid, &client_ip_str, &orig_host, &target_host);
+    }
     if cfg.limiter.check_domain_rule(&target_host) {
         let _ = send.finish();
         return;
     }
-    if dest.port == SSH_PORT && cfg.limiter.check_ssh(user.uid, &client_ip.to_string(), &target_host)
-    {
+    if dest.port == SSH_PORT && cfg.limiter.check_ssh(user.uid, &client_ip_str, &target_host) {
         let _ = send.finish();
         return;
     }
@@ -572,7 +582,7 @@ async fn handle_tcp_stream(
 
     let override_outbound = match cfg.limiter.resolve_user_egress(user.uid) {
         Ok(Some(ob)) => Some(ob),
-        Ok(None) => cfg.limiter.match_relay_outbound(&target_host),
+        Ok(None) => cfg.limiter.match_relay_outbound(&target_host, orig_ip, dest.port),
         Err(()) => {
             let _ = send.finish();
             return;
@@ -856,20 +866,20 @@ async fn run_udp_session_worker(
     cfg: Arc<SharedCfg>,
     mut rx: mpsc::Receiver<(Destination, Vec<u8>)>,
 ) {
-    // Respect per-user bind:IP egress if assigned
-    let send_ip = match cfg.limiter.resolve_user_egress(user.uid) {
-        Ok(Some(r2bx_common::outbound::ParsedOutbound::BindIp(ip))) => Some(ip),
-        Ok(_) => cfg.dial_cfg.send_ip,
+    // Respect per-user egress (bind:IP or socks5:// UDP ASSOCIATE; http:// is refused so host IP never leaks)
+    let user_egress = match cfg.limiter.resolve_user_egress(user.uid) {
+        Ok(ob) => ob,
         Err(()) => return,
     };
-    let ipv6 = send_ip.map(|ip| ip.is_ipv6()).unwrap_or(false);
-    let Ok(sock) = bind_udp(send_ip, ipv6).await else {
+    let Ok(transport) = OutUdpTransport::bind_for(user_egress.as_ref(), &cfg.dial_cfg).await else {
         return;
     };
-    let sock = Arc::new(sock);
+    let transport = Arc::new(transport);
+    let (mut router, mut relay_rx) =
+        SessionUdpRouter::new(transport.clone(), user_egress.is_some(), UDP_SESSION_IDLE);
 
     // Downlink UDP reader -> fragment & send QUIC datagrams
-    let down_sock = sock.clone();
+    let down_tr = transport.clone();
     let down_conn = conn.clone();
     let down_user = user.clone();
     let down_bucket = bucket.clone();
@@ -889,38 +899,48 @@ async fn run_udp_session_worker(
         let idle = down_act.idle(UDP_SESSION_IDLE);
         tokio::pin!(cancelled, finished, idle);
         // Most sessions talk to one peer: format its address once.
-        let mut last_from: Option<(SocketAddr, String)> = None;
+        let mut last_from: Option<(Host, u16, String)> = None;
         loop {
-            let ready = tokio::select! {
+            let (from, payload): (Destination, Vec<u8>) = tokio::select! {
                 biased;
                 _ = &mut cancelled => break,
                 _ = &mut finished => break,
-                r = down_sock.readable() => r,
+                r = down_tr.readable() => {
+                    if r.is_err() {
+                        break;
+                    }
+                    // Buffer-on-read: borrow PooledBuf (16 KiB) ONLY while a packet is in
+                    // flight, so idle UDP sessions hold no buffer memory.
+                    let mut rbuf = PooledBuf::acquire();
+                    match down_tr.try_recv_dest(&mut rbuf) {
+                        Ok((from, n)) => (from, rbuf[..n].to_vec()),
+                        Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+                        Err(_) => break,
+                    }
+                }
+                pkt = relay_rx.recv() => match pkt {
+                    Some(v) => v,
+                    None => break,
+                },
                 _ = &mut idle => break,
             };
-            if ready.is_err() {
-                break;
-            }
-            // Buffer-on-read: borrow PooledBuf (16 KiB) ONLY while a packet is in
-            // flight, so idle UDP sessions hold no buffer memory.
-            let mut rbuf = PooledBuf::acquire();
-            let (n, from) = match down_sock.try_recv_from(&mut rbuf) {
-                Ok(v) => v,
-                Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => continue,
-                Err(_) => break,
-            };
             down_act.touch();
+            let n = payload.len();
             down_user.add_down(n as u64);
             if let Some(bh) = &down_bucket {
                 bh.wait(n).await;
             }
             let pkt_id = next_pkt_id;
             next_pkt_id = next_pkt_id.wrapping_add(1).max(1);
-            if last_from.as_ref().map(|(a, _)| *a) != Some(from) {
-                let norm = SocketAddr::new(normalize_ip(from.ip()), from.port());
-                last_from = Some((from, norm.to_string()));
+            let same = last_from
+                .as_ref()
+                .map(|(h, p, _)| *p == from.port && *h == from.host)
+                .unwrap_or(false);
+            if !same {
+                let s = from.to_string();
+                last_from = Some((from.host, from.port, s));
             }
-            let addr = last_from.as_ref().map(|(_, s)| s.as_str()).unwrap_or_default();
+            let addr = last_from.as_ref().map(|(_, _, s)| s.as_str()).unwrap_or_default();
             // Leave 32B headroom below max_datagram_size so QUIC can coalesce ACK/PN bytes
             // and Salamander's 8B salt without dropping full-size first fragments.
             let max_dgram = down_conn
@@ -930,7 +950,7 @@ async fn run_udp_session_worker(
                 .clamp(256, 1150);
             // Straight from the receive buffer into wire datagrams: one copy.
             let mut conn_gone = false;
-            encode_udp_datagrams(session_id, pkt_id, addr, &rbuf[..n], max_dgram, |dgram| {
+            encode_udp_datagrams(session_id, pkt_id, addr, &payload, max_dgram, |dgram| {
                 match down_conn.send_datagram(Bytes::from(dgram)) {
                     Ok(()) => true,
                     // Peer's limit shrank under us: drop this packet, keep the session.
@@ -949,6 +969,7 @@ async fn run_udp_session_worker(
     });
 
     // Uplink UDP packets
+    let client_ip_str = client_ip.to_string();
     let cancelled = cancel.cancelled();
     let idle = act.idle(UDP_SESSION_IDLE);
     tokio::pin!(cancelled, idle);
@@ -967,24 +988,30 @@ async fn run_udp_session_worker(
             if let Some(s) = sniff_udp(&payload) {
                 if s.protocol == "bittorrent" && !cfg.limiter.allow_bt() {
                     cfg.limiter
-                        .ban_bittorrent(user.uid, &client_ip.to_string(), &dest.to_string());
+                        .ban_bittorrent(user.uid, &client_ip_str, &dest.to_string());
                     break;
                 }
             }
         }
-        if cfg.limiter.has_domain_rules() && cfg.limiter.check_domain_rule(&dest.host_str()) {
+        let dest_host = dest.host_str();
+        if cfg.limiter.has_ip_watch() {
+            cfg.limiter
+                .check_ip_watch(user.uid, &client_ip_str, &dest_host, &dest_host);
+        }
+        if cfg.limiter.has_domain_rules() && cfg.limiter.check_domain_rule(&dest_host) {
             continue;
         }
         user.add_up(payload.len() as u64);
         if let Some(bh) = &bucket {
             bh.wait(payload.len()).await;
         }
-        if let Ok(addr) = resolve_dest(&dest, &cfg.dial_cfg).await {
-            let _ = send_udp_to(&sock, &payload, addr).await;
-        }
+        router
+            .send(&dest, &payload, &cfg.limiter, &cfg.dial_cfg, &done, &cancel, &act)
+            .await;
     }
 
     done.cancel();
+    router.shutdown().await;
     crate::copy::join_or_abort(down_task, crate::copy::RELAY_TASK_GRACE).await;
 }
 

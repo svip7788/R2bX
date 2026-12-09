@@ -15,8 +15,9 @@ use tokio_rustls::TlsAcceptor;
 use tracing::{debug, warn};
 
 use r2bx_common::addr::{
-    normalize_ip, parse_socksaddr, parse_uot_addr, write_uot_addr, Destination, Host,
+    parse_socksaddr, parse_uot_addr, write_uot_addr, Destination, Host,
 };
+use r2bx_common::buf_pool::PooledBuf;
 use r2bx_common::config::NodeOptions;
 use r2bx_common::limiter::{ConnGuard, LimitCheck, NodeLimiter};
 use r2bx_common::probe::{match_probe_response, PROBE_PORT};
@@ -28,7 +29,9 @@ use r2bx_common::user_table::{UserSlot, UserTable};
 
 use crate::cert::build_tls_server_config;
 use crate::copy::{pump_tcp_readable, Activity, DEFAULT_CONN_IDLE};
-use crate::outbound::{bind_tcp_listener, bind_udp, dial_tcp, resolve_dest, send_udp_to, DialConfig};
+use crate::outbound::{
+    bind_tcp_listener, dial_tcp, DialConfig, OutUdpTransport, SessionUdpRouter,
+};
 use crate::proxy_proto::read_proxy_protocol;
 
 const CMD_WASTE: u8 = 0;
@@ -662,11 +665,18 @@ async fn run_stream_task(
     }
 
     // 5. Zero-copy first-packet sniffing
+    let orig_host = dest.host_str();
+    let orig_ip = match dest.host {
+        Host::Ip(ip) => Some(ip),
+        Host::Domain(_) => None,
+    };
+    let client_ip_str = client_ip.to_string();
+
     if !cfg.disable_sniffing && !initial.is_empty() {
         if let Some(sniff) = sniff_tcp(&initial) {
             if sniff.protocol == "bittorrent" && !cfg.limiter.allow_bt() {
                 cfg.limiter
-                    .ban_bittorrent(user.uid, &client_ip.to_string(), &dest.to_string());
+                    .ban_bittorrent(user.uid, &client_ip_str, &dest.to_string());
                 let _ = frame_tx
                     .send(OutFrame {
                         cmd: CMD_FIN,
@@ -692,8 +702,12 @@ async fn run_stream_task(
         }
     }
 
-    // 6. Domain rule & SSH port-22 guard
+    // 6. Domain rule, ip_watch monitoring & SSH port-22 guard
     let target_host = dest.host_str();
+    if cfg.limiter.has_ip_watch() {
+        cfg.limiter
+            .check_ip_watch(user.uid, &client_ip_str, &orig_host, &target_host);
+    }
     if cfg.limiter.check_domain_rule(&target_host) {
         let _ = frame_tx
             .send(OutFrame {
@@ -704,8 +718,7 @@ async fn run_stream_task(
             .await;
         return;
     }
-    if dest.port == SSH_PORT && cfg.limiter.check_ssh(user.uid, &client_ip.to_string(), &target_host)
-    {
+    if dest.port == SSH_PORT && cfg.limiter.check_ssh(user.uid, &client_ip_str, &target_host) {
         let _ = frame_tx
             .send(OutFrame {
                 cmd: CMD_FIN,
@@ -737,7 +750,7 @@ async fn run_stream_task(
     // 8. Per-user egress / relay outbound selection
     let override_outbound = match cfg.limiter.resolve_user_egress(user.uid) {
         Ok(Some(ob)) => Some(ob),
-        Ok(None) => cfg.limiter.match_relay_outbound(&target_host),
+        Ok(None) => cfg.limiter.match_relay_outbound(&target_host, orig_ip, dest.port),
         Err(()) => {
             let _ = frame_tx
                 .send(OutFrame {
@@ -1009,8 +1022,20 @@ async fn run_uot_v2_stream(
         buf.extend_from_slice(&chunk);
     };
 
-    let ipv6 = matches!(default_dest.host, Host::Ip(IpAddr::V6(_)));
-    let Ok(sock) = bind_udp(cfg.dial_cfg.send_ip, ipv6).await else {
+    let user_egress = match cfg.limiter.resolve_user_egress(user.uid) {
+        Ok(ob) => ob,
+        Err(()) => {
+            let _ = frame_tx
+                .send(OutFrame {
+                    cmd: CMD_FIN,
+                    sid,
+                    data: Vec::new(),
+                })
+                .await;
+            return;
+        }
+    };
+    let Ok(transport) = OutUdpTransport::bind_for(user_egress.as_ref(), &cfg.dial_cfg).await else {
         let _ = frame_tx
             .send(OutFrame {
                 cmd: CMD_FIN,
@@ -1020,12 +1045,14 @@ async fn run_uot_v2_stream(
             .await;
         return;
     };
-    let sock = Arc::new(sock);
+    let transport = Arc::new(transport);
+    let (mut router, mut relay_rx) =
+        SessionUdpRouter::new(transport.clone(), user_egress.is_some(), DEFAULT_CONN_IDLE);
 
-    // Downlink UDP reader task
+    // Downlink UDP reader task (0 bytes buffered while idle)
     let done = Arc::new(Cancel::new());
     let down_done = done.clone();
-    let down_sock = sock.clone();
+    let down_tr = transport.clone();
     let down_tx = frame_tx.clone();
     let down_user = user.clone();
     let down_bucket = bucket.clone();
@@ -1038,56 +1065,74 @@ async fn run_uot_v2_stream(
     let act = Activity::new();
     let down_act = act.clone();
     let down_task = tokio::spawn(async move {
-        let mut rbuf = vec![0u8; 65535];
+        let sess_c = down_sess.cancelled();
+        let lim_c = down_lim.cancelled();
+        let done_c = down_done.cancelled();
+        let idle = down_act.idle(DEFAULT_CONN_IDLE);
+        tokio::pin!(sess_c, lim_c, done_c, idle);
         loop {
-            let res = tokio::select! {
-                _ = down_sess.cancelled() => break,
-                _ = down_lim.cancelled() => break,
-                _ = down_done.cancelled() => break,
-                r = tokio::time::timeout(DEFAULT_CONN_IDLE, down_sock.recv_from(&mut rbuf)) => r,
-            };
-            match res {
-                Ok(Ok((n, from))) => {
-                    down_act.touch();
-                    down_user.add_down(n as u64);
-                    if let Some(bh) = &down_bucket {
-                        bh.wait(n).await;
+            let (from, payload): (Destination, Vec<u8>) = tokio::select! {
+                biased;
+                _ = &mut sess_c => break,
+                _ = &mut lim_c => break,
+                _ = &mut done_c => break,
+                r = down_tr.readable() => {
+                    if r.is_err() {
+                        break;
                     }
-                    let mut frame_body = Vec::with_capacity(n + 24);
-                    if !is_connect {
-                        let _ = write_uot_addr(&Host::Ip(normalize_ip(from.ip())), from.port(), &mut frame_body);
-                    }
-                    frame_body.extend_from_slice(&(n as u16).to_be_bytes());
-                    frame_body.extend_from_slice(&rbuf[..n]);
-                    // Nearly always one frame: move the body instead of copying it again.
-                    if frame_body.len() <= MAX_FRAME_PAYLOAD {
-                        if down_tx.send(OutFrame { cmd: CMD_PSH, sid, data: frame_body }).await.is_err() {
-                            return;
-                        }
-                        continue;
-                    }
-                    for part in frame_body.chunks(MAX_FRAME_PAYLOAD) {
-                        if down_tx
-                            .send(OutFrame {
-                                cmd: CMD_PSH,
-                                sid,
-                                data: part.to_vec(),
-                            })
-                            .await
-                            .is_err()
-                        {
-                            return;
-                        }
+                    let mut rbuf = PooledBuf::acquire();
+                    match down_tr.try_recv_dest(&mut rbuf) {
+                        Ok((from, n)) => (from, rbuf[..n].to_vec()),
+                        Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+                        Err(_) => break,
                     }
                 }
-                Err(_) if !down_act.is_idle(DEFAULT_CONN_IDLE) => continue,
-                _ => break,
+                pkt = relay_rx.recv() => match pkt {
+                    Some(v) => v,
+                    None => break,
+                },
+                _ = &mut idle => break,
+            };
+            down_act.touch();
+            let n = payload.len();
+            if n > u16::MAX as usize {
+                continue;
+            }
+            down_user.add_down(n as u64);
+            if let Some(bh) = &down_bucket {
+                bh.wait(n).await;
+            }
+            let mut frame_body = Vec::with_capacity(n + 24);
+            if !is_connect {
+                let _ = write_uot_addr(&from.host, from.port, &mut frame_body);
+            }
+            frame_body.extend_from_slice(&(n as u16).to_be_bytes());
+            frame_body.extend_from_slice(&payload);
+            // Nearly always one frame: move the body instead of copying it again.
+            if frame_body.len() <= MAX_FRAME_PAYLOAD {
+                if down_tx.send(OutFrame { cmd: CMD_PSH, sid, data: frame_body }).await.is_err() {
+                    return;
+                }
+                continue;
+            }
+            for part in frame_body.chunks(MAX_FRAME_PAYLOAD) {
+                if down_tx
+                    .send(OutFrame {
+                        cmd: CMD_PSH,
+                        sid,
+                        data: part.to_vec(),
+                    })
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
             }
         }
     });
 
     // Uplink UoT packet decode & send loop
-    let mut cached_connect_addr: Option<SocketAddr> = None;
+    let client_ip_str = client_ip.to_string();
     loop {
         // Drain complete packets currently in `buf`. Parsed with a cursor and
         // compacted once per read: copying each payload out and draining per packet
@@ -1125,9 +1170,18 @@ async fn run_uot_v2_stream(
                 && !cfg.limiter.allow_bt()
             {
                 cfg.limiter
-                    .ban_bittorrent(user.uid, &client_ip.to_string(), &pkt_dest.to_string());
+                    .ban_bittorrent(user.uid, &client_ip_str, &pkt_dest.to_string());
                 malformed = true;
                 break;
+            }
+
+            let pkt_host = pkt_dest.host_str();
+            if cfg.limiter.has_ip_watch() {
+                cfg.limiter
+                    .check_ip_watch(user.uid, &client_ip_str, &pkt_host, &pkt_host);
+            }
+            if cfg.limiter.has_domain_rules() && cfg.limiter.check_domain_rule(&pkt_host) {
+                continue;
             }
 
             user.add_up(payload.len() as u64);
@@ -1135,21 +1189,17 @@ async fn run_uot_v2_stream(
                 bh.wait(payload.len()).await;
             }
 
-            let target_addr = if is_connect {
-                if let Some(a) = cached_connect_addr {
-                    Some(a)
-                } else {
-                    let resolved = resolve_dest(pkt_dest, &cfg.dial_cfg).await.ok();
-                    cached_connect_addr = resolved;
-                    resolved
-                }
-            } else {
-                resolve_dest(pkt_dest, &cfg.dial_cfg).await.ok()
-            };
-
-            if let Some(addr) = target_addr {
-                let _ = send_udp_to(&sock, payload, addr).await;
-            }
+            router
+                .send(
+                    pkt_dest,
+                    payload,
+                    &cfg.limiter,
+                    &cfg.dial_cfg,
+                    &done,
+                    &lim_cancel,
+                    &act,
+                )
+                .await;
         }
         buf.drain(..off);
 
@@ -1174,6 +1224,7 @@ async fn run_uot_v2_stream(
     }
 
     done.cancel();
+    router.shutdown().await;
     crate::copy::join_or_abort(down_task, crate::copy::RELAY_TASK_GRACE).await;
     let _ = frame_tx
         .send(OutFrame {

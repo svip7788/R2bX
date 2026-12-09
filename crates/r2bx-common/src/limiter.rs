@@ -6,17 +6,19 @@ use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
 use parking_lot::{Mutex, RwLock};
-use regex::Regex;
+use regex::{Regex, RegexBuilder, RegexSetBuilder};
 use rustc_hash::{FxHashMap, FxHashSet};
 use crate::cancel::Cancel;
 
 use crate::addr::normalize_ip;
 use crate::config::LimitConfig;
+use crate::ipwatch::{is_non_public_ip, IpPrefix, IpWatchMonitor};
 use crate::outbound::{parse_outbound, ParsedOutbound};
 use crate::ratelimit::{now_unix, BucketHolder, TokenBucket};
 use crate::sshguard::SshGuard;
 use crate::types::{
-    DynamicSpeedLimit, NodeRules, OnlineUser, UserEgress, UserInfo, UserTraffic, ViolationItem,
+    DynamicSpeedLimit, IPWatch, NodeRules, OnlineUser, UserEgress, UserInfo, UserTraffic,
+    ViolationItem,
 };
 
 const ALIVE_IPS_MAX_AGE: Duration = Duration::from_secs(600);
@@ -123,6 +125,25 @@ pub enum DomainMatcher {
     Suffix(String, String),
     Keyword(String),
     Regex(Regex),
+    /// `port:22` or `port:8000-8100`
+    PortRange(u16, u16),
+    /// `ip:1.2.3.4`, `ip:1.2.3.0/24`, `cidr:10.0.0.0/8`, or bare IP/CIDR
+    Prefix(IpPrefix),
+}
+
+fn parse_port_range(raw: &str) -> Option<(u16, u16)> {
+    let v = raw.trim();
+    let (lo, hi) = match v.split_once('-') {
+        Some((a, b)) => (a.trim().parse::<u16>().ok()?, b.trim().parse::<u16>().ok()?),
+        None => {
+            let p = v.parse::<u16>().ok()?;
+            (p, p)
+        }
+    };
+    if lo == 0 || hi < lo {
+        return None;
+    }
+    Some((lo, hi))
 }
 
 impl DomainMatcher {
@@ -131,42 +152,69 @@ impl DomainMatcher {
         if s.is_empty() {
             return None;
         }
-        if let Some(v) = s.strip_prefix("full:") {
-            return Some(Self::Exact(v.to_ascii_lowercase()));
+        if let Some((kind, val)) = s.split_once(':') {
+            let v = val.trim();
+            match kind.trim().to_ascii_lowercase().as_str() {
+                "port" => return parse_port_range(v).map(|(a, b)| Self::PortRange(a, b)),
+                "ip" | "cidr" => return IpPrefix::parse(v).map(Self::Prefix),
+                "full" => {
+                    let d = v.trim_end_matches('.').to_ascii_lowercase();
+                    return (!d.is_empty()).then_some(Self::Exact(d));
+                }
+                "domain" => return Self::suffix(v),
+                "regexp" => {
+                    return RegexBuilder::new(v)
+                        .case_insensitive(true)
+                        .build()
+                        .ok()
+                        .map(Self::Regex);
+                }
+                "keyword" => {
+                    let k = v.to_ascii_lowercase();
+                    return (!k.is_empty()).then_some(Self::Keyword(k));
+                }
+                _ => {
+                    if let Some(p) = IpPrefix::parse(s) {
+                        return Some(Self::Prefix(p));
+                    }
+                    return Self::suffix(s);
+                }
+            }
         }
-        if let Some(v) = s.strip_prefix("domain:") {
-            return Some(Self::suffix(v));
+        if let Some(p) = IpPrefix::parse(s) {
+            return Some(Self::Prefix(p));
         }
-        if let Some(v) = s.strip_prefix("regexp:") {
-            return Regex::new(v).ok().map(Self::Regex);
-        }
-        if let Some(v) = s.strip_prefix("keyword:") {
-            return Some(Self::Keyword(v.to_ascii_lowercase()));
-        }
-        if let Some(v) = s.strip_prefix("*.") {
-            return Some(Self::suffix(v));
-        }
-        Some(Self::suffix(s))
+        Self::suffix(s)
     }
 
-    fn suffix(v: &str) -> Self {
-        let d = v.to_ascii_lowercase();
+    fn suffix(v: &str) -> Option<Self> {
+        let d = v.trim().to_ascii_lowercase();
+        let d = d.strip_prefix("*.").unwrap_or(&d).trim_matches('.').to_string();
+        if d.is_empty() {
+            return None;
+        }
         let dotted = format!(".{d}");
-        Self::Suffix(d, dotted)
+        Some(Self::Suffix(d, dotted))
     }
 
     pub fn matches(&self, target: &str) -> bool {
-        self.matches_lower(&target.to_ascii_lowercase())
+        let lower = target.trim_end_matches('.').to_ascii_lowercase();
+        let ip = lower.parse::<IpAddr>().ok();
+        self.matches_target(&lower, ip, 0)
     }
 
-    /// `target` must already be ASCII-lowercased (lowercase once, match many).
+    /// Match against `(lowercased_host, optional_ip, dest_port)` without allocating.
     #[inline]
-    pub fn matches_lower(&self, lower: &str) -> bool {
+    pub fn matches_target(&self, lower_host: &str, ip: Option<IpAddr>, port: u16) -> bool {
         match self {
-            Self::Exact(e) => lower == e,
-            Self::Suffix(d, dotted) => lower == d || lower.ends_with(dotted.as_str()),
-            Self::Keyword(k) => lower.contains(k.as_str()),
-            Self::Regex(re) => re.is_match(lower),
+            Self::PortRange(lo, hi) => port >= *lo && port <= *hi,
+            Self::Prefix(p) => ip.is_some_and(|addr| p.contains(addr)),
+            Self::Exact(e) => !lower_host.is_empty() && lower_host == e,
+            Self::Suffix(d, dotted) => {
+                !lower_host.is_empty() && (lower_host == d || lower_host.ends_with(dotted.as_str()))
+            }
+            Self::Keyword(k) => !lower_host.is_empty() && lower_host.contains(k.as_str()),
+            Self::Regex(re) => !lower_host.is_empty() && re.is_match(lower_host),
         }
     }
 }
@@ -225,6 +273,7 @@ pub struct NodeLimiter {
 
     rules: ArcSwap<RulesSnapshot>,
     egress: ArcSwap<Option<EgressTable>>,
+    ip_watch: ArcSwap<Option<IpWatchMonitor>>,
     dynamic_cfg: RwLock<Option<DynamicSpeedLimit>>,
     local_dyn_traffic: Mutex<FxHashMap<i64, (i64, u64)>>, // uid -> (window_start_unix, bytes)
     violations: Mutex<Vec<ViolationItem>>,
@@ -263,6 +312,7 @@ impl NodeLimiter {
             conns: Mutex::new(FxHashMap::default()),
             rules: ArcSwap::from_pointee(RulesSnapshot::default()),
             egress: ArcSwap::from_pointee(None),
+            ip_watch: ArcSwap::from_pointee(None),
             dynamic_cfg: RwLock::new(None),
             local_dyn_traffic: Mutex::new(FxHashMap::default()),
             violations: Mutex::new(Vec::new()),
@@ -307,18 +357,51 @@ impl NodeLimiter {
         *self.dynamic_cfg.write() = cfg;
     }
 
+    pub fn update_ip_watch(&self, cfg: Option<&IPWatch>) {
+        let monitor = cfg.and_then(IpWatchMonitor::from_config);
+        self.ip_watch.store(Arc::new(monitor));
+    }
+
+    #[inline]
+    pub fn has_ip_watch(&self) -> bool {
+        self.ip_watch.load().is_some()
+    }
+
+    /// Record a connection to `(dest_host, sniffed_domain)` against `ip_watch` targets.
+    /// When the 10-minute sliding counter hits the configured threshold, queues a
+    /// `kind: "ipquery"` violation for panel reporting (matching Xboard-pro `UserViolation::KIND_IPQUERY`).
+    pub fn check_ip_watch(&self, uid: i64, client_ip: &str, dest_host: &str, sniffed_domain: &str) {
+        let guard = self.ip_watch.load();
+        let Some(mon) = guard.as_ref() else {
+            return;
+        };
+        if let Some((target, count)) = mon.check(uid, dest_host, sniffed_domain) {
+            self.push_violation(ViolationItem {
+                uid,
+                kind: "ipquery".to_string(),
+                ip: client_ip.to_string(),
+                target: target.clone(),
+                detail: format!("10 分钟内访问监控目标 {target} 达到 {count} 次"),
+                at: now_unix(),
+            });
+        }
+    }
+
     pub fn update_rules(&self, rules: &NodeRules) {
         self.set_allow_bt(rules.allow_bt);
-        // Keep only patterns that compile on their own (same tolerance as before).
+        // Compile case-insensitively so uppercase domains (e.g. WWW.PORNHUB.COM) never bypass block rules.
         let valid: Vec<&String> = rules
             .regexp
             .iter()
-            .filter(|p| Regex::new(p).is_ok())
+            .filter(|p| RegexBuilder::new(p).case_insensitive(true).build().is_ok())
             .collect();
         let domain_rules = if valid.is_empty() {
             None
         } else {
-            regex::RegexSet::new(valid).ok()
+            RegexSetBuilder::new(valid)
+                .case_insensitive(true)
+                .build()
+                .ok()
         };
         let protocol_rules = rules
             .protocol
@@ -711,9 +794,9 @@ impl NodeLimiter {
                 }
                 self.push_violation(ViolationItem {
                     uid,
-                    kind: "conn_limit".to_string(),
+                    kind: "conn".to_string(),
                     ip: ip_str,
-                    dest: String::new(),
+                    target: String::new(),
                     detail: format!("并发连接数达到上限 {eff_conn_limit}"),
                     at: now,
                 });
@@ -763,9 +846,9 @@ impl NodeLimiter {
         if res.report {
             self.push_violation(ViolationItem {
                 uid,
-                kind: "ssh_scan".to_string(),
+                kind: "ssh".to_string(),
                 ip: client_ip.to_string(),
-                dest: format!("{dest_host}:22"),
+                target: format!("{dest_host}:22"),
                 detail: res.reason.to_string(),
                 at: now_unix(),
             });
@@ -839,7 +922,7 @@ impl NodeLimiter {
             uid,
             kind: "bt".to_string(),
             ip: ip.to_string(),
-            dest: dest.to_string(),
+            target: dest.to_string(),
             detail: "检测到 BitTorrent 协议".to_string(),
             at: now,
         });
@@ -872,18 +955,49 @@ impl NodeLimiter {
             .any(|p| p.eq_ignore_ascii_case(proto))
     }
 
-    pub fn match_relay_outbound(&self, target: &str) -> Option<ParsedOutbound> {
+    #[inline]
+    pub fn has_relay_rules(&self) -> bool {
+        !self.rules.load().relay_rules.is_empty()
+    }
+
+    /// Match a target `(host_or_domain, optional_ip, port)` against panel `proxy` relay rules.
+    /// Private / loopback / localhost destinations are never forwarded to a relay server.
+    pub fn match_relay_outbound(
+        &self,
+        host: &str,
+        ip: Option<IpAddr>,
+        port: u16,
+    ) -> Option<ParsedOutbound> {
         let rules = self.rules.load();
         if rules.relay_rules.is_empty() {
             return None;
         }
-        let lower = target.to_ascii_lowercase();
+        let lower = host.trim().trim_end_matches('.').to_ascii_lowercase();
+        if lower == "localhost" || lower.ends_with(".localhost") {
+            return None;
+        }
+        let parsed_ip = ip.or_else(|| lower.parse::<IpAddr>().ok());
+        if parsed_ip.is_some_and(is_non_public_ip) {
+            return None;
+        }
         for r in &rules.relay_rules {
-            if r.matchers.iter().any(|m| m.matches_lower(&lower)) {
+            if r.matchers
+                .iter()
+                .any(|m| m.matches_target(&lower, parsed_ip, port))
+            {
                 return Some(r.outbound.clone());
             }
         }
         None
+    }
+
+    /// Snapshot current active connection counts per UID (for panel `online` report field).
+    pub fn snapshot_online_conns(&self) -> HashMap<i64, usize> {
+        let conns = self.conns.lock();
+        conns
+            .iter()
+            .filter_map(|(&uid, t)| (!t.conns.is_empty()).then_some((uid, t.conns.len())))
+            .collect()
     }
 
     /// Resolve per-user assigned egress outbound.
@@ -1088,8 +1202,112 @@ mod tests {
             ..Default::default()
         });
         assert!(l.check_domain_rule("x.blocked.com"));
+        assert!(l.check_domain_rule("X.BLOCKED.COM"));
         assert!(l.check_domain_rule("mytorrent.site"));
         assert!(!l.check_domain_rule("example.com"));
+    }
+
+    #[test]
+    fn relay_port_ip_cidr_and_production_audit_rules() {
+        use crate::types::RelayRule;
+
+        let l = NodeLimiter::new(&LimitConfig::default());
+        let audit_patterns: Vec<String> = vec![
+            r"(api|ps|sv|offnavi|newvector|ulog\.imap|newloc)(\.map|)\.(baidu|n\.shifen)\.com",
+            r"(\.|^)(360|so)\.(cn|com)",
+            r"(torrent|xunlei|sandai|xlliveud|bt_key|ed2k)",
+            r"(\.|^)(thunder|xunlei)\.(com|cn|net)",
+            r"(\.|^)(tracker|trackers|announce|opentrackr|btdig|thepiratebay|1337x|rarbg|nyaa|dmhy|btbtt|bitcomet|utorrent|qbittorrent|transmissionbt)\.",
+            r"(@)(guerrillamail|guerrillamailblock|sharklasers|grr|pokemail|spam4|bccto|chacuo|027168)\.(info|biz|com|de|net|org|me|la)",
+            r"(\.|^)(10minutemail|temp-mail|tempmail|mailinator|yopmail|throwawaymail|maildrop|getnada|dispostable|mohmal|emailondeck|mail\.tm|tempmail\.plus)\.",
+            r"(\.|^)(sms-activate|receive-smss|receive-sms|smsreceivefree|sms24|5sim|textnow|freephonenum|onlinesim)\.",
+            r"(dafahao|mingjinglive|botanwang|minghui|dongtaiwang|falunaz|epochtimes|ntdtv|falundafa|falungong|wujieliulan|zhengjian)\.(org|com|net)",
+            r"(\.|^)(guanjia\.qq\.com|qqpcmgr)",
+            r"(\.|^)(rising|kingsoft|duba|xindubawukong|jinshanduba)\.(com|net|org)",
+            r"(\.|^)(huorong|360safe|qihoo)\.(com|cn|net)",
+            r"(\.|^)(netvigator|torproject)\.(com|cn|net|org)",
+            r"(\.|^)(12377|12315|zhuichaguoji|efcc\.org|cyberpolice|aboluowang|tuidang|zhengjian|110\.qq|mingjingnews|inmediahk|breakgfw|chengmingmag|jinpianwang|qi-gong|mhradio|edoors|renminbao|soundofhope|xizang-zhiye|bannedbook|12321|dajiyuan|boxun|dwnews|huaglad|oneplusnews|epochweekly)\.(cn|com|org|net|club|fr|tw|hk|eu|info|me)",
+            r"(\.|^)gov\.cn$",
+            r"(\.|^)mil\.cn$",
+            r"(\.|^)(12389|beian\.miit|cnnic|cert\.org|cncert|anva\.org|isc\.org)\.(cn|net\.cn|gov\.cn|org\.cn)",
+            r"(\.|^)(miaozhen|cnzz|talkingdata|umeng)\.(cn|com)",
+            r"(\.|^)(getui|jpush|igexin|growingio|sensorsdata)\.(com|cn)",
+            r"(\.|^)bugly\.qq\.com",
+            r"(\.|^)(pincong)\.(rocks)",
+            r"(\.|^)(worldinsport)\.(com)",
+            r"(\.|^)(dns\.google|cloudflare-dns\.com|dns\.adguard\.com|doh\.pub|dns\.alidns\.com)",
+            r"(\.|^)(speedtest\.net|speedtest\.cn|fast\.com|speed\.cloudflare\.com|librespeed\.org|ookla\.com)",
+            r"(\.|^)(pornhub|xvideos|xhamster|xnxx|redtube|youporn|spankbang|brazzers)\.(com|net|org)",
+            r"(\.|^)(bet365|188bet|pinnacle|sbobet|betway|1xbet|fun88|bwin)\.(com|net|org)",
+            r"(\.|^)(dafabet|vwin|manbetx|12bet|w88|m88|stake|betfair|williamhill|ladbrokes|unibet|888casino|pokerstars|ggpoker)\.(com|net|org|cc|io)",
+            r"(casino|baccarat|bocai|caipiao)",
+            r"(\.|^)(f2pool|antpool|viabtc|poolin|nanopool|2miners|ethermine|supportxmr|hashvault|herominers|minergate|nicehash|unmineable|c3pool|moneroocean|minexmr|kryptex)\.(com|org|net|io|pro)",
+            r"(\.|^)(coinhive|cryptoloot|minero\.cc|coin-hive)",
+            r"(\.|^)(localbitcoins|paxful|tornado\.cash|chipmixer|wasabiwallet)\.",
+            r"(\.|^)(stresser|booter|ipstresser|stressthem|instant-stresser)\.",
+            r"(\.|^)(joker|briansclub|carding|cardingmafia|validcc)\.",
+            r"(\.|^)(silkroad|alphabay|darkfox|abacus)\.",
+            r"(\.|^)smtp\.",
+            r"\.onion$",
+            r"(\.|^)(tor2web|onion\.ws|onion\.ly)",
+            r"(\.|^)(doubleclick\.net|googlesyndication\.com|adservice\.google\.|pagead2\.googlesyndication)",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+
+        l.update_rules(&NodeRules {
+            allow_bt: false,
+            regexp: audit_patterns,
+            protocol: Vec::new(),
+            relay: vec![
+                RelayRule {
+                    id: 3,
+                    matches: vec!["port:22".into()],
+                    outbound: "socks5://relay:pass@23.94.192.22:31080".into(),
+                },
+                RelayRule {
+                    id: 4,
+                    matches: vec!["abacus.ai".into(), "ai.azure.com".into(), "ip:8.8.8.0/24".into()],
+                    outbound: "socks5://relay:pass@23.94.192.22:31080".into(),
+                },
+            ],
+        });
+
+        // Audit rules (case-insensitive)
+        assert!(l.check_domain_rule("WWW.PORNHUB.COM"));
+        assert!(l.check_domain_rule("smtp.gmail.com"));
+        assert!(l.check_domain_rule("foo.gov.cn"));
+        assert!(l.check_domain_rule("speed.cloudflare.com"));
+        assert!(!l.check_domain_rule("api.openai.com"));
+
+        // port:22 relay rule
+        assert!(l.match_relay_outbound("github.com", None, 22).is_some());
+        assert!(l.match_relay_outbound("1.2.3.4", Some("1.2.3.4".parse().unwrap()), 22).is_some());
+        assert!(l.match_relay_outbound("github.com", None, 443).is_none());
+        // Private / loopback targets must NEVER be relayed even on port 22
+        assert!(l.match_relay_outbound("127.0.0.1", Some("127.0.0.1".parse().unwrap()), 22).is_none());
+        assert!(l.match_relay_outbound("localhost", None, 22).is_none());
+
+        // Domain & CIDR relay rules
+        assert!(l.match_relay_outbound("chat.abacus.ai", None, 443).is_some());
+        assert!(l.match_relay_outbound("8.8.8.8", Some("8.8.8.8".parse().unwrap()), 53).is_some());
+
+        // IPWatch access monitoring (threshold=1 & threshold=2)
+        l.update_ip_watch(Some(&IPWatch {
+            enable: true,
+            targets: vec!["8.138.80.41".into(), "ip.sb".into(), "203.0.113.0/24".into()],
+            threshold: 1,
+        }));
+        l.check_ip_watch(99, "1.2.3.4", "8.138.80.41", "");
+        l.check_ip_watch(99, "1.2.3.4", "203.0.113.55", "");
+        l.check_ip_watch(99, "1.2.3.4", "1.1.1.1", "api.ip.sb");
+        let v = l.drain_violations();
+        assert_eq!(v.len(), 3);
+        assert!(v.iter().all(|item| item.kind == "ipquery"));
+        assert_eq!(v[0].target, "8.138.80.41");
+        assert_eq!(v[1].target, "203.0.113.55");
+        assert_eq!(v[2].target, "api.ip.sb");
     }
 
     #[test]
