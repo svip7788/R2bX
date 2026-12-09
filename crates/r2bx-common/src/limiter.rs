@@ -462,13 +462,12 @@ impl NodeLimiter {
         }
         let mut relay_rules = Vec::new();
         for r in &rules.relay {
-            let outbound = match parse_outbound(&r.outbound) {
-                Ok(o) => o,
-                Err(e) => {
-                    tracing::warn!(route = r.id, "Skip relay rule with unusable outbound: {e:#}");
-                    continue;
-                }
-            };
+            // An outbound we can't honour keeps its rule (as `Invalid`) so matching
+            // traffic is refused instead of silently going out direct.
+            let outbound = parse_outbound(&r.outbound).unwrap_or_else(|e| {
+                tracing::warn!(route = r.id, "Relay rule outbound is unusable, its traffic will be refused: {e:#}");
+                ParsedOutbound::Invalid(e.to_string())
+            });
             let mut matchers = Vec::with_capacity(r.matches.len());
             for m in &r.matches {
                 match DomainMatcher::compile(m) {
