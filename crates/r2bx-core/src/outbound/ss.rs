@@ -15,21 +15,24 @@
 
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::pin::Pin;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
+use std::task::{self, ready, Poll};
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Result};
-use bytes::BytesMut;
+use bytes::{BufMut, BytesMut};
+use rand::{Rng, RngCore};
 use shadowsocks::config::{ServerConfig, ServerType};
 use shadowsocks::context::{Context, SharedContext};
 use shadowsocks::crypto::{CipherCategory, CipherKind};
-use shadowsocks::relay::tcprelay::proxy_stream::ProxyClientStream;
+use shadowsocks::relay::tcprelay::crypto_io::{CryptoRead, CryptoStream, CryptoWrite, StreamType};
 use shadowsocks::relay::udprelay::crypto_io::{decrypt_server_payload, encrypt_client_payload};
 use shadowsocks::relay::udprelay::options::UdpSocketControlData;
 use shadowsocks::relay::Address;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 
 use r2bx_common::addr::{is_internal_ip, normalize_ip, Destination, Host};
@@ -104,6 +107,75 @@ fn refuse_internal(dest: &Destination, cfg: &DialConfig) -> Result<()> {
     Ok(())
 }
 
+/// Encrypted Shadowsocks client stream wrapping `CryptoStream` directly so we
+/// build the request header ourselves: `shadowsocks` 1.25's `ProxyClientStream`
+/// rolls AEAD-2022 padding in `0..=900` on an empty first write, causing strict
+/// SS2022 servers to reject 1/901 connections ("padding is 0").
+struct SsTcpStream {
+    stream: CryptoStream<TcpStream>,
+    check_request_nonce: bool,
+}
+
+impl AsyncRead for SsTcpStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut task::Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let before = buf.filled().len();
+        ready!(Pin::new(&mut self.stream).poll_read_decrypted(cx, &CONTEXT, buf))
+            .map_err(io::Error::from)?;
+        if self.check_request_nonce {
+            if let Some(got) = self.stream.received_request_nonce() {
+                if got != self.stream.sent_nonce() {
+                    return Poll::Ready(Err(io::Error::other(
+                        "received TCP response header with unmatched salt",
+                    )));
+                }
+                self.check_request_nonce = false;
+            } else if buf.filled().len() > before {
+                return Poll::Ready(Err(io::Error::other("missing TCP response header salt")));
+            }
+        }
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl AsyncWrite for SsTcpStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut task::Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.stream)
+            .poll_write_encrypted(cx, buf)
+            .map_err(io::Error::from)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut task::Context<'_>) -> Poll<io::Result<()>> {
+        self.stream.poll_flush(cx).map_err(io::Error::from)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut task::Context<'_>) -> Poll<io::Result<()>> {
+        self.stream.poll_shutdown(cx).map_err(io::Error::from)
+    }
+}
+
+fn request_header(method: CipherKind, addr: &Address) -> BytesMut {
+    let mut buf = BytesMut::new();
+    addr.write_to_buf(&mut buf);
+    if method.is_aead_2022() {
+        // SIP022 requires 1..=900 bytes of random padding when the first chunk has no payload.
+        let mut rng = rand::thread_rng();
+        let pad_len: u16 = rng.gen_range(1..=900);
+        buf.put_u16(pad_len);
+        let start = buf.len();
+        buf.resize(start + pad_len as usize, 0);
+        rng.fill_bytes(&mut buf[start..]);
+    }
+    buf
+}
+
 /// Connect to `dest` through the shadowsocks server and return the local end of
 /// a loopback pair whose other end is pumped to / from the encrypted stream.
 /// The caller bounds this with the proxy handshake timeout.
@@ -118,13 +190,23 @@ pub(super) async fn dial_tcp(
     refuse_internal(dest, cfg)?;
     let svr_cfg = server_config(method, password)?;
     let upstream = dial_direct_tcp(&server_dest(server, port), cfg.send_ip, DnsStrategy::AsIs).await?;
-    let mut ss = ProxyClientStream::from_stream(CONTEXT.clone(), upstream, &svr_cfg, to_ss_address(dest));
+    let mut ss = SsTcpStream {
+        stream: CryptoStream::from_stream_with_identity(
+            &CONTEXT,
+            upstream,
+            StreamType::Client,
+            svr_cfg.method(),
+            svr_cfg.key(),
+            svr_cfg.identity_keys(),
+            None,
+        ),
+        check_request_nonce: svr_cfg.method().is_aead_2022(),
+    };
     // Send the request header (target address) now instead of with the first
     // payload: server-speaks-first protocols (SSH, SMTP, FTP) would otherwise
     // wait forever for a banner the server never asked the target for.
-    // (An empty `write` emits exactly the header; `write_all(&[])` would be a no-op.)
-    let written = ss.write(&[]).await?;
-    debug_assert_eq!(written, 0);
+    let header = request_header(svr_cfg.method(), &to_ss_address(dest));
+    ss.write_all(&header).await?;
     ss.flush().await?;
     let (outer, inner) = loopback_pair().await?;
     tokio::spawn(bridge(inner, ss, BRIDGE_IDLE));
@@ -154,7 +236,7 @@ async fn loopback_pair() -> io::Result<(TcpStream, TcpStream)> {
 /// Pump `inner` <-> `ss` until both directions finished (EOF is propagated as a
 /// half-close), either side errors, or the pair is idle for `idle`. Dropping
 /// both streams on return closes the loopback end and the upstream connection.
-async fn bridge(inner: TcpStream, ss: ProxyClientStream<TcpStream>, idle: Duration) {
+async fn bridge(inner: TcpStream, ss: SsTcpStream, idle: Duration) {
     let (ir, mut iw) = inner.into_split();
     let (mut sr, mut sw) = tokio::io::split(ss);
     let act = Activity::new();
@@ -184,13 +266,30 @@ async fn bridge(inner: TcpStream, ss: ProxyClientStream<TcpStream>, idle: Durati
     }
 }
 
+/// `shadowsocks` 1.25 keys its 30 s thread-local AEAD-2022 UDP `CIPHER_CACHE`
+/// by raw pointer (`key.as_ptr() as usize`), assuming keys live in a long-lived
+/// `ServerConfig`. A per-session `Box<[u8]>` gets freed and its address reused
+/// for a different key, silently poisoning decryption. Intern each distinct key
+/// at a stable address so a pointer always maps to the same bytes.
+fn stable_key(key: &[u8]) -> &'static [u8] {
+    static KEYS: LazyLock<parking_lot::Mutex<rustc_hash::FxHashSet<&'static [u8]>>> =
+        LazyLock::new(Default::default);
+    let mut set = KEYS.lock();
+    if let Some(&existing) = set.get(key) {
+        return existing;
+    }
+    let leaked: &'static [u8] = Box::leak(key.to_vec().into_boxed_slice());
+    set.insert(leaked);
+    leaked
+}
+
 /// Shadowsocks UDP association: one local socket talking to the server, one
 /// AEAD-2022 client session per transport.
 pub struct ShadowsocksUdpRelay {
     udp: OutUdp,
     server: SocketAddr,
     method: CipherKind,
-    key: Box<[u8]>,
+    key: &'static [u8],
     identity_keys: Arc<Vec<bytes::Bytes>>,
     session_id: u64,
     packet_id: AtomicU64,
@@ -214,7 +313,7 @@ impl ShadowsocksUdpRelay {
             udp,
             server: server_addr,
             method: svr_cfg.method(),
-            key: svr_cfg.key().to_vec().into_boxed_slice(),
+            key: stable_key(svr_cfg.key()),
             identity_keys: svr_cfg.clone_identity_keys(),
             session_id: rand::random::<u64>(),
             packet_id: AtomicU64::new(1),
@@ -236,7 +335,7 @@ impl ShadowsocksUdpRelay {
         encrypt_client_payload(
             &CONTEXT,
             self.method,
-            &self.key,
+            self.key,
             &to_ss_address(dest),
             &control,
             &self.identity_keys,
@@ -261,7 +360,7 @@ impl ShadowsocksUdpRelay {
                 continue;
             }
             let Ok((len, addr, control)) =
-                decrypt_server_payload(&CONTEXT, self.method, &self.key, &mut buf[..n])
+                decrypt_server_payload(&CONTEXT, self.method, self.key, &mut buf[..n])
             else {
                 continue;
             };
@@ -321,15 +420,28 @@ mod tests {
     async fn spawn_server(method: &str, password: &str, user: Option<&str>) -> u16 {
         let kind = CipherKind::from_str(method).unwrap();
         let ctx = Context::new_shared(ServerType::Server);
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
+        let (listener, udp, addr) = {
+            let mut last_err = None;
+            let mut bound = None;
+            for _ in 0..64 {
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = listener.local_addr().unwrap();
+                match UdpSocket::bind(addr).await {
+                    Ok(udp) => {
+                        bound = Some((listener, udp, addr));
+                        break;
+                    }
+                    Err(e) => last_err = Some(e),
+                }
+            }
+            bound.unwrap_or_else(|| panic!("bind matching TCP/UDP port: {last_err:?}"))
+        };
         let mut svr = ServerConfig::new(addr, password, kind).unwrap();
         if let Some(upsk) = user {
             let mut um = ServerUserManager::new();
             um.add_user(ServerUser::with_encoded_key("user", upsk).unwrap());
             svr.set_user_manager(um);
         }
-        let udp = UdpSocket::bind(addr).await.unwrap();
 
         let listener = shadowsocks::net::TcpListener::from_listener(listener, Default::default()).unwrap();
         let tcp = ProxyListener::from_listener(ctx.clone(), listener, &svr);
@@ -352,6 +464,7 @@ mod tests {
             let mut buf = vec![0u8; 65536];
             let mut reply = vec![0u8; 65536];
             let mut packet_id = 0u64;
+            let server_session_id = rand::random::<u64>();
             loop {
                 let Ok((n, peer, target, _, ctrl)) = udp.recv_from_with_ctrl(&mut buf).await else {
                     continue;
@@ -367,7 +480,7 @@ mod tests {
                     rc.client_session_id = c.client_session_id;
                     rc.user = c.user;
                 }
-                rc.server_session_id = 0x5eed;
+                rc.server_session_id = server_session_id;
                 rc.packet_id = packet_id;
                 let _ = udp
                     .send_to_with_ctrl(peer, &Address::SocketAddress(from), &rc, &reply[..m])
@@ -590,5 +703,19 @@ mod tests {
         let block = DialConfig { block_private: true, ..cfg() };
         let ok_cfg = outbound(9, "aes-128-gcm", "pw");
         assert!(dial_tcp(&dest, &block, Some(&ok_cfg)).await.is_err());
+    }
+
+    #[test]
+    fn aead_2022_request_header_padding_is_never_zero() {
+        let addr = Address::SocketAddress("127.0.0.1:443".parse().unwrap());
+        let addr_len = addr.serialized_len();
+        for _ in 0..5_000 {
+            let h = request_header(CipherKind::AEAD2022_BLAKE3_AES_128_GCM, &addr);
+            let pad_len = u16::from_be_bytes([h[addr_len], h[addr_len + 1]]) as usize;
+            assert!((1..=900).contains(&pad_len), "invalid SS2022 padding {pad_len}");
+            assert_eq!(h.len(), addr_len + 2 + pad_len);
+        }
+        let legacy = request_header(CipherKind::AES_256_GCM, &addr);
+        assert_eq!(legacy.len(), addr_len);
     }
 }
