@@ -2,8 +2,9 @@ use std::cell::RefCell;
 use std::collections::HashSet;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::OnceLock;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::hash::{Hash, Hasher};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, bail, Result};
 use aws_lc_rs::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_128_GCM, AES_256_GCM, CHACHA20_POLY1305};
@@ -16,6 +17,9 @@ use aws_lc_rs::kem::{EncapsulationKey, ML_KEM_768};
 use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair as _};
 use base64::Engine as _;
+use bytes::BufMut as _;
+use parking_lot::Mutex;
+use rustc_hash::{FxHashMap, FxHasher};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::TcpStream;
@@ -338,8 +342,14 @@ pub async fn accept_reality(
     .await
     {
         Ok(Ok(ch)) => ch,
-        _ => {
-            if !raw_wire.is_empty() && !cfg.dest_host.is_empty() {
+        res => {
+            // Anything that is not a ClientHello belongs to `dest`, a client that
+            // connects and stays silent included: closing it ourselves after a
+            // fixed timeout is something `dest` would not do. `raw_wire` holds
+            // every byte taken off the socket, so nothing is lost. Only a peer
+            // that hung up before sending a byte has nothing left to forward.
+            let gone = raw_wire.is_empty() && matches!(res, Ok(Err(_)));
+            if !gone && !cfg.dest_host.is_empty() {
                 let _ = forward_fallback(tcp, peer, &raw_wire, cfg, dial_cfg).await;
                 return Ok(RealityAccept::FallbackDone);
             }
@@ -465,7 +475,15 @@ pub async fn accept_reality(
     hs_plain.extend_from_slice(&cert_msg);
     hs_plain.extend_from_slice(&cert_verify_msg);
     hs_plain.extend_from_slice(&finished_msg);
-    hs_writer.encrypt_record(TLS_REC_HANDSHAKE, &hs_plain, &mut flight)?;
+    // Same record sizes as `dest` answers this ClientHello with, when known.
+    let shape = dest_flight_shape(&tcp, peer, &raw_wire, &parsed, selected_group, cfg, dial_cfg);
+    let shaped = match shape {
+        Some(shape) => encrypt_shaped_flight(&mut hs_writer, &hs_plain, &shape, &mut flight)?,
+        None => false,
+    };
+    if !shaped {
+        hs_writer.encrypt_record(TLS_REC_HANDSHAKE, &hs_plain, &mut flight)?;
+    }
 
     tcp.write_all(&flight).await?;
 
@@ -807,6 +825,17 @@ struct ParsedClientHello {
     x25519_mlkem768_share: Option<Vec<u8>>,
 }
 
+/// Append socket bytes to `raw` until it is `upto` long, never reading past it.
+async fn read_wire_to(tcp: &mut TcpStream, raw: &mut Vec<u8>, upto: usize) -> io::Result<()> {
+    while raw.len() < upto {
+        let want = upto - raw.len();
+        if tcp.read_buf(&mut (&mut *raw).limit(want)).await? == 0 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+    }
+    Ok(())
+}
+
 async fn read_client_hello_records(
     tcp: &mut TcpStream,
     raw_wire: &mut Vec<u8>,
@@ -815,9 +844,11 @@ async fn read_client_hello_records(
     let mut expected_total: Option<usize> = None;
 
     loop {
-        let mut hdr = [0u8; 5];
-        tcp.read_exact(&mut hdr).await?;
-        raw_wire.extend_from_slice(&hdr);
+        // Straight into `raw_wire`, and cancel-safe: when the caller's timeout
+        // fires mid-record, the bytes read so far are still there to forward.
+        let hdr_start = raw_wire.len();
+        read_wire_to(tcp, raw_wire, hdr_start + 5).await?;
+        let hdr: [u8; 5] = raw_wire[hdr_start..].try_into().unwrap();
 
         if hdr[0] != TLS_REC_HANDSHAKE || hdr[1] != 0x03 {
             return Err(io::Error::new(
@@ -833,8 +864,7 @@ async fn read_client_hello_records(
             ));
         }
         let start = raw_wire.len();
-        raw_wire.resize(start + rlen, 0);
-        tcp.read_exact(&mut raw_wire[start..]).await?;
+        read_wire_to(tcp, raw_wire, start + rlen).await?;
         handshake_buf.extend_from_slice(&raw_wire[start..]);
 
         if expected_total.is_none() && handshake_buf.len() >= 4 {
@@ -1315,7 +1345,18 @@ impl RecordCipher {
     }
 
     fn encrypt_record(&mut self, inner_type: u8, plain: &[u8], out: &mut Vec<u8>) -> io::Result<()> {
-        let ct_len = plain.len() + 1 + 16;
+        self.encrypt_record_padded(inner_type, plain, 0, out)
+    }
+
+    /// As `encrypt_record`, followed by `pad` bytes of RFC 8446 §5.4 record padding.
+    fn encrypt_record_padded(
+        &mut self,
+        inner_type: u8,
+        plain: &[u8],
+        pad: usize,
+        out: &mut Vec<u8>,
+    ) -> io::Result<()> {
+        let ct_len = plain.len() + 1 + pad + 16;
         let hdr = [
             TLS_REC_APPLICATION_DATA,
             0x03,
@@ -1327,6 +1368,7 @@ impl RecordCipher {
         let body_start = out.len();
         out.extend_from_slice(plain);
         out.push(inner_type);
+        out.resize(out.len() + pad, 0);
         let nonce = self.next_nonce()?;
         let tag = self
             .key
@@ -1458,61 +1500,322 @@ async fn forward_fallback(
     if cfg.dest_host.is_empty() {
         return Ok(());
     }
-    let host = if let Ok(ip) = cfg.dest_host.parse::<IpAddr>() {
-        Host::Ip(ip)
-    } else {
-        Host::Domain(cfg.dest_host.clone())
-    };
-    let dest = Destination::tcp(host, cfg.dest_port);
-    // Operator-configured REALITY dest: may legitimately be a local web server.
-    let mut target = dial_direct_tcp(&dest, dial_cfg.send_ip, dial_cfg.dns_strategy)
-        .await
-        .map_err(|e| io::Error::other(e.to_string()))?;
+    let link = DestLink::new(&client, peer, cfg, dial_cfg);
+    let mut target = link.connect().await?;
+    target.write_all(raw_wire).await?;
+    relay_tcp_fallback(client, target, DEFAULT_CONN_IDLE).await
+}
 
-    if cfg.xver == 1 {
-        if let Ok(local) = client.local_addr() {
-            let fam = if peer.is_ipv4() { "TCP4" } else { "TCP6" };
-            let line = format!(
-                "PROXY {fam} {} {} {} {}\r\n",
-                peer.ip(),
-                local.ip(),
-                peer.port(),
-                local.port()
-            );
-            target.write_all(line.as_bytes()).await?;
-        }
-    } else if cfg.xver == 2 {
-        if let Ok(local) = client.local_addr() {
-            let mut hdr = Vec::with_capacity(52);
-            hdr.extend_from_slice(&[
-                0x0d, 0x0a, 0x0d, 0x0a, 0x00, 0x0d, 0x0a, 0x51, 0x55, 0x49, 0x54, 0x0a, 0x21,
-            ]);
-            match (peer.ip(), local.ip()) {
-                (IpAddr::V4(s), IpAddr::V4(d)) => {
-                    hdr.push(0x11); // AF_INET + STREAM
-                    hdr.extend_from_slice(&12u16.to_be_bytes());
-                    hdr.extend_from_slice(&s.octets());
-                    hdr.extend_from_slice(&d.octets());
-                    hdr.extend_from_slice(&peer.port().to_be_bytes());
-                    hdr.extend_from_slice(&local.port().to_be_bytes());
-                    target.write_all(&hdr).await?;
-                }
-                (IpAddr::V6(s), IpAddr::V6(d)) => {
-                    hdr.push(0x21); // AF_INET6 + STREAM
-                    hdr.extend_from_slice(&36u16.to_be_bytes());
-                    hdr.extend_from_slice(&s.octets());
-                    hdr.extend_from_slice(&d.octets());
-                    hdr.extend_from_slice(&peer.port().to_be_bytes());
-                    hdr.extend_from_slice(&local.port().to_be_bytes());
-                    target.write_all(&hdr).await?;
-                }
-                _ => {}
-            }
+/// Everything needed to open a connection to `dest` on behalf of one client.
+struct DestLink {
+    host: String,
+    port: u16,
+    xver: u64,
+    peer: SocketAddr,
+    local: Option<SocketAddr>,
+    send_ip: Option<IpAddr>,
+    dns_strategy: crate::outbound::DnsStrategy,
+}
+
+impl DestLink {
+    fn new(client: &TcpStream, peer: SocketAddr, cfg: &RealityConfig, dial_cfg: &DialConfig) -> Self {
+        Self {
+            host: cfg.dest_host.clone(),
+            port: cfg.dest_port,
+            xver: cfg.xver,
+            peer,
+            local: client.local_addr().ok(),
+            send_ip: dial_cfg.send_ip,
+            dns_strategy: dial_cfg.dns_strategy,
         }
     }
 
-    target.write_all(raw_wire).await?;
-    relay_tcp_fallback(client, target, DEFAULT_CONN_IDLE).await
+    /// Dial `dest` and send the PROXY protocol header it is configured to expect.
+    async fn connect(&self) -> io::Result<TcpStream> {
+        let host = if let Ok(ip) = self.host.parse::<IpAddr>() {
+            Host::Ip(ip)
+        } else {
+            Host::Domain(self.host.clone())
+        };
+        let dest = Destination::tcp(host, self.port);
+        // Operator-configured REALITY dest: may legitimately be a local web server.
+        let mut target = dial_direct_tcp(&dest, self.send_ip, self.dns_strategy)
+            .await
+            .map_err(|e| io::Error::other(e.to_string()))?;
+        self.write_proxy_header(&mut target).await?;
+        Ok(target)
+    }
+
+    async fn write_proxy_header(&self, target: &mut TcpStream) -> io::Result<()> {
+        let (peer, xver) = (self.peer, self.xver);
+        if xver == 1 {
+            if let Some(local) = self.local {
+                let fam = if peer.is_ipv4() { "TCP4" } else { "TCP6" };
+                let line = format!(
+                    "PROXY {fam} {} {} {} {}\r\n",
+                    peer.ip(),
+                    local.ip(),
+                    peer.port(),
+                    local.port()
+                );
+                target.write_all(line.as_bytes()).await?;
+            }
+        } else if xver == 2 {
+            if let Some(local) = self.local {
+                let mut hdr = Vec::with_capacity(52);
+                hdr.extend_from_slice(&[
+                    0x0d, 0x0a, 0x0d, 0x0a, 0x00, 0x0d, 0x0a, 0x51, 0x55, 0x49, 0x54, 0x0a, 0x21,
+                ]);
+                match (peer.ip(), local.ip()) {
+                    (IpAddr::V4(s), IpAddr::V4(d)) => {
+                        hdr.push(0x11); // AF_INET + STREAM
+                        hdr.extend_from_slice(&12u16.to_be_bytes());
+                        hdr.extend_from_slice(&s.octets());
+                        hdr.extend_from_slice(&d.octets());
+                        hdr.extend_from_slice(&peer.port().to_be_bytes());
+                        hdr.extend_from_slice(&local.port().to_be_bytes());
+                        target.write_all(&hdr).await?;
+                    }
+                    (IpAddr::V6(s), IpAddr::V6(d)) => {
+                        hdr.push(0x21); // AF_INET6 + STREAM
+                        hdr.extend_from_slice(&36u16.to_be_bytes());
+                        hdr.extend_from_slice(&s.octets());
+                        hdr.extend_from_slice(&d.octets());
+                        hdr.extend_from_slice(&peer.port().to_be_bytes());
+                        hdr.extend_from_slice(&local.port().to_be_bytes());
+                        target.write_all(&hdr).await?;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+// ============================================================================
+// Handshake shaping: answer with the record sizes `dest` uses
+// ============================================================================
+//
+// Our own flight is one small record (a ~200 B certificate), where a real site
+// sends several KB in its own record layout. Anyone who can make us answer (a
+// replayed ClientHello passes auth) could tell the two apart by size alone. So
+// the encrypted handshake records are padded and split to the ciphertext
+// lengths `dest` itself sends for the same ClientHello.
+//
+// The lengths are learned off the hot path: the first authenticated handshake
+// for an SNI forwards its ClientHello to `dest` in the background, and later
+// handshakes use the cached result. No connection waits on `dest`.
+
+/// How long learned record lengths are used before being measured again.
+const SHAPE_TTL: Duration = Duration::from_secs(30 * 60);
+/// How long to wait before asking a `dest` that gave no usable answer again.
+const SHAPE_RETRY: Duration = Duration::from_secs(2 * 60);
+const SHAPE_PROBE_TIMEOUT: Duration = Duration::from_secs(4);
+/// The flight is complete once `dest` has been quiet this long: it now waits
+/// for the client's Finished.
+const SHAPE_QUIET: Duration = Duration::from_millis(300);
+const SHAPE_MAX_RECORDS: usize = 8;
+const SHAPE_MAX_BYTES: usize = 64 * 1024;
+/// Inner content type + AEAD tag.
+const RECORD_OVERHEAD: usize = 17;
+const HELLO_RETRY_RANDOM: [u8; 32] = [
+    0xCF, 0x21, 0xAD, 0x74, 0xE5, 0x9A, 0x61, 0x11, 0xBE, 0x1D, 0x8C, 0x02, 0x1E, 0x65, 0xB8, 0x91,
+    0xC2, 0xA2, 0x11, 0x16, 0x7A, 0xBB, 0x8C, 0x5E, 0x07, 0x9E, 0x09, 0xE2, 0xC8, 0xA8, 0x33, 0x9C,
+];
+
+struct ShapeEntry {
+    /// Ciphertext length of each encrypted record in `dest`'s first flight.
+    shape: Option<Arc<[usize]>>,
+    refresh_at: Instant,
+}
+
+fn shape_cache() -> &'static Mutex<FxHashMap<u64, ShapeEntry>> {
+    static CACHE: OnceLock<Mutex<FxHashMap<u64, ShapeEntry>>> = OnceLock::new();
+    CACHE.get_or_init(Default::default)
+}
+
+/// Known record lengths of `dest`'s flight for this kind of ClientHello. Starts
+/// a background measurement when there are none yet or they are due a refresh.
+#[allow(clippy::too_many_arguments)]
+fn dest_flight_shape(
+    client: &TcpStream,
+    peer: SocketAddr,
+    raw_wire: &[u8],
+    parsed: &ParsedClientHello,
+    group: u16,
+    cfg: &RealityConfig,
+    dial_cfg: &DialConfig,
+) -> Option<Arc<[usize]>> {
+    if cfg.dest_host.is_empty() {
+        return None;
+    }
+    // The certificate chain follows the SNI and the ServerHello size follows
+    // the key-share group; those are what move the record lengths.
+    let mut h = FxHasher::default();
+    (&cfg.dest_host, cfg.dest_port, &parsed.server_name, group).hash(&mut h);
+    let key = h.finish();
+
+    let now = Instant::now();
+    let shape = {
+        let mut cache = shape_cache().lock();
+        // Keyed by values the operator configures (SNIs must be listed to pass
+        // auth), so this only guards against an open `server_names`.
+        if cache.len() >= 1024 {
+            cache.retain(|_, e| e.refresh_at > now);
+        }
+        match cache.get_mut(&key) {
+            Some(e) if e.refresh_at > now => return e.shape.clone(),
+            // Due: keep serving the old lengths, and push the deadline out so
+            // only this handshake measures.
+            Some(e) => {
+                e.refresh_at = now + SHAPE_RETRY;
+                e.shape.clone()
+            }
+            None => {
+                cache.insert(key, ShapeEntry { shape: None, refresh_at: now + SHAPE_RETRY });
+                None
+            }
+        }
+    };
+
+    let link = DestLink::new(client, peer, cfg, dial_cfg);
+    let client_hello = raw_wire.to_vec();
+    tokio::spawn(async move {
+        let measured = tokio::time::timeout(SHAPE_PROBE_TIMEOUT, measure_dest_flight(&link, &client_hello))
+            .await
+            .ok()
+            .flatten();
+        let mut cache = shape_cache().lock();
+        if let Some(e) = cache.get_mut(&key) {
+            if let Some(m) = measured {
+                e.shape = Some(m.into());
+                e.refresh_at = Instant::now() + SHAPE_TTL;
+            }
+            // Otherwise keep what we had and try again after SHAPE_RETRY.
+        }
+    });
+    shape
+}
+
+/// Send `client_hello` to `dest` and record the lengths of the encrypted
+/// records it answers with. `None` when `dest` does not complete a plain
+/// TLS 1.3 ServerHello flight for it.
+async fn measure_dest_flight(link: &DestLink, client_hello: &[u8]) -> Option<Vec<usize>> {
+    let mut dest = link.connect().await.ok()?;
+    dest.write_all(client_hello).await.ok()?;
+    let mut buf = Vec::with_capacity(8192);
+    loop {
+        // `Some(true)`: every record so far is whole and at least one is encrypted.
+        let whole = parse_dest_flight(&buf)?.1;
+        if buf.len() >= SHAPE_MAX_BYTES {
+            return None;
+        }
+        let read = dest.read_buf(&mut buf);
+        let n = if whole {
+            match tokio::time::timeout(SHAPE_QUIET, read).await {
+                Ok(r) => r.ok()?,
+                Err(_) => break,
+            }
+        } else {
+            read.await.ok()?
+        };
+        if n == 0 {
+            break;
+        }
+    }
+    match parse_dest_flight(&buf)? {
+        (shape, true) => Some(shape),
+        _ => None,
+    }
+}
+
+/// Parse what `dest` has sent so far: `ServerHello`, optional CCS, then
+/// encrypted records. Returns their ciphertext lengths and whether the bytes
+/// end on a record boundary with at least one of them seen. `None` as soon as
+/// this cannot be a TLS 1.3 flight we could imitate.
+fn parse_dest_flight(buf: &[u8]) -> Option<(Vec<usize>, bool)> {
+    let mut shape = Vec::new();
+    let mut i = 0usize;
+    let mut first = true;
+    while i + 5 <= buf.len() {
+        let rtype = buf[i];
+        let rlen = u16::from_be_bytes([buf[i + 3], buf[i + 4]]) as usize;
+        if buf[i + 1] != 0x03 || rlen == 0 || rlen > MAX_TLS_RECORD_CIPHERTEXT {
+            return None;
+        }
+        let whole = i + 5 + rlen <= buf.len();
+        if first {
+            // A ServerHello that is not a HelloRetryRequest. (TLS 1.2 is caught
+            // below: its next record is another plaintext handshake record.)
+            if rtype != TLS_REC_HANDSHAKE {
+                return None;
+            }
+            let body = &buf[i + 5..buf.len().min(i + 5 + rlen)];
+            if body.first().is_some_and(|t| *t != 0x02) {
+                return None;
+            }
+            if body.len() >= 38 && body[6..38] == HELLO_RETRY_RANDOM {
+                return None;
+            }
+        } else {
+            match rtype {
+                TLS_REC_CHANGE_CIPHER_SPEC => {}
+                TLS_REC_APPLICATION_DATA => {
+                    // Room for at least one content byte, and no more plaintext
+                    // than a record may carry.
+                    if rlen <= RECORD_OVERHEAD
+                        || rlen > MAX_TLS_RECORD_PLAINTEXT + RECORD_OVERHEAD
+                        || shape.len() == SHAPE_MAX_RECORDS
+                    {
+                        return None;
+                    }
+                    if whole {
+                        shape.push(rlen);
+                    }
+                }
+                _ => return None,
+            }
+        }
+        if !whole {
+            return Some((shape, false));
+        }
+        first = false;
+        i += 5 + rlen;
+    }
+    let done = i == buf.len() && !shape.is_empty();
+    Some((shape, done))
+}
+
+/// Encrypt the handshake flight `plain` as records of exactly the ciphertext
+/// lengths in `shape`, padding the remainder. Returns `false`, writing nothing,
+/// when `plain` does not fit that layout.
+fn encrypt_shaped_flight(
+    cipher: &mut RecordCipher,
+    plain: &[u8],
+    shape: &[usize],
+    out: &mut Vec<u8>,
+) -> io::Result<bool> {
+    let room: usize = shape.iter().map(|l| l.saturating_sub(RECORD_OVERHEAD)).sum();
+    if shape.is_empty()
+        || plain.len() > room
+        || plain.len() < shape.len()
+        || shape.iter().any(|l| *l <= RECORD_OVERHEAD)
+    {
+        return Ok(false);
+    }
+    let mut rest = plain;
+    for (i, len) in shape.iter().enumerate() {
+        let cap = len - RECORD_OVERHEAD;
+        // A handshake record may not be empty: leave a byte for each later one.
+        let later = shape.len() - 1 - i;
+        let take = cap.min(rest.len() - later);
+        let (chunk, tail) = rest.split_at(take);
+        cipher.encrypt_record_padded(TLS_REC_HANDSHAKE, chunk, cap - take, out)?;
+        rest = tail;
+    }
+    debug_assert!(rest.is_empty());
+    Ok(true)
 }
 
 /// Build a valid REALITY ClientHello + complete client TLS 1.3 handshake (for E2E testing).
@@ -1810,5 +2113,244 @@ mod unit_tests {
         assert_eq!(parse_go_duration(""), Duration::ZERO);
         assert_eq!(parse_client_ver("1.8.4"), Some([1, 8, 4]));
         assert_eq!(parse_client_ver("25.1"), Some([25, 1, 0]));
+    }
+
+    const FAKE_SHAPE: [usize; 3] = [1200, 900, 60];
+
+    /// What a TLS 1.3 server puts on the wire before the client's Finished.
+    fn fake_dest_flight() -> Vec<u8> {
+        let mut sh = vec![0x02, 0x00, 0x00, 0x46, 0x03, 0x03];
+        sh.resize(4 + 0x46, 0xAA);
+        let mut out = Vec::new();
+        append_plaintext_record(TLS_REC_HANDSHAKE, &sh, &mut out);
+        append_plaintext_record(TLS_REC_CHANGE_CIPHER_SPEC, &[0x01], &mut out);
+        for len in FAKE_SHAPE {
+            append_plaintext_record(TLS_REC_APPLICATION_DATA, &vec![0x5A; len], &mut out);
+        }
+        out
+    }
+
+    #[test]
+    fn dest_flight_is_parsed_only_when_it_is_tls13() {
+        let wire = fake_dest_flight();
+        assert_eq!(parse_dest_flight(&wire), Some((FAKE_SHAPE.to_vec(), true)));
+        // Cut inside the last record: not complete yet, but still plausible.
+        assert_eq!(
+            parse_dest_flight(&wire[..wire.len() - 10]),
+            Some((FAKE_SHAPE[..2].to_vec(), false))
+        );
+        assert_eq!(parse_dest_flight(&[]), Some((vec![], false)));
+        // Not TLS at all.
+        assert_eq!(parse_dest_flight(b"HTTP/1.1 400 Bad Request\r\n\r\n"), None);
+        // TLS 1.2: the ServerHello is followed by a plaintext Certificate record.
+        let mut tls12 = Vec::new();
+        append_plaintext_record(TLS_REC_HANDSHAKE, &[0x02, 0, 0, 2, 3, 3], &mut tls12);
+        append_plaintext_record(TLS_REC_HANDSHAKE, &[0x0b, 0, 0, 0], &mut tls12);
+        assert_eq!(parse_dest_flight(&tls12), None);
+        // HelloRetryRequest.
+        let mut hrr_body = vec![0x02, 0, 0, 0x46, 3, 3];
+        hrr_body.extend_from_slice(&HELLO_RETRY_RANDOM);
+        let mut hrr = Vec::new();
+        append_plaintext_record(TLS_REC_HANDSHAKE, &hrr_body, &mut hrr);
+        assert_eq!(parse_dest_flight(&hrr), None);
+    }
+
+    #[test]
+    fn shaped_flight_has_the_given_record_lengths_and_decrypts() {
+        let suite = Tls13Suite::Aes128GcmSha256;
+        let secret = [7u8; 32];
+        let plain: Vec<u8> = (0..700u32).map(|i| i as u8).collect();
+
+        let read_back = |shape: &[usize]| {
+            let mut wire = Vec::new();
+            let mut enc = RecordCipher::new(suite, &secret);
+            assert!(encrypt_shaped_flight(&mut enc, &plain, shape, &mut wire).unwrap());
+            let mut dec = RecordCipher::new(suite, &secret);
+            let (mut lens, mut got, mut i) = (Vec::new(), Vec::new(), 0);
+            while i < wire.len() {
+                let hdr: [u8; 5] = wire[i..i + 5].try_into().unwrap();
+                let rlen = u16::from_be_bytes([hdr[3], hdr[4]]) as usize;
+                let mut body = wire[i + 5..i + 5 + rlen].to_vec();
+                let (ty, n) = dec.decrypt_record_in_place(&hdr, &mut body).unwrap();
+                assert_eq!(ty, TLS_REC_HANDSHAKE);
+                assert!(n > 0, "empty handshake record");
+                got.extend_from_slice(&body[..n]);
+                lens.push(rlen);
+                i += 5 + rlen;
+            }
+            assert_eq!(got, plain);
+            lens
+        };
+        // Roomy, spilling over a record boundary, and with a small first record.
+        assert_eq!(read_back(&[4096]), [4096]);
+        assert_eq!(read_back(&[400, 400, 60]), [400, 400, 60]);
+        assert_eq!(read_back(&[40, 2500, 300]), [40, 2500, 300]);
+        // Filled by the first record: the later ones still carry a byte each.
+        assert_eq!(read_back(&[1200, 900, 60]), [1200, 900, 60]);
+
+        // Does not fit, or would need an empty record: left to the caller.
+        let mut enc = RecordCipher::new(suite, &secret);
+        let mut wire = Vec::new();
+        assert!(!encrypt_shaped_flight(&mut enc, &plain, &[300, 300], &mut wire).unwrap());
+        assert!(!encrypt_shaped_flight(&mut enc, &plain, &[], &mut wire).unwrap());
+        assert!(!encrypt_shaped_flight(&mut enc, &plain, &[4096, 17], &mut wire).unwrap());
+        assert!(wire.is_empty());
+        assert_eq!(enc.seq, 0);
+    }
+
+    fn test_reality_cfg(sni: &str, dest: SocketAddr) -> (RealityConfig, [u8; 32], [u8; 8]) {
+        let rng = SystemRandom::new();
+        let mut priv_bytes = [0u8; 32];
+        rng.fill(&mut priv_bytes).unwrap();
+        let key = PrivateKey::from_private_key(&X25519, &priv_bytes).unwrap();
+        let pub_key: [u8; 32] = key.compute_public_key().unwrap().as_ref().try_into().unwrap();
+        let short_id = [1, 2, 3, 4, 5, 6, 7, 8];
+        let cfg = RealityConfig {
+            private_key: priv_bytes,
+            server_names: HashSet::from([sni.to_string()]),
+            short_ids: HashSet::from([short_id]),
+            dest_host: dest.ip().to_string(),
+            dest_port: dest.port(),
+            xver: 0,
+            max_time_diff: Duration::ZERO,
+            min_client_ver: None,
+            max_client_ver: None,
+        };
+        (cfg, pub_key, short_id)
+    }
+
+    /// Run `accept_reality` for every connection to the returned address.
+    async fn spawn_reality_server(cfg: RealityConfig) -> SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((tcp, peer)) = listener.accept().await {
+                let cfg = cfg.clone();
+                tokio::spawn(async move {
+                    let dial = DialConfig::default();
+                    if let Ok(RealityAccept::Authenticated(s)) = accept_reality(tcp, peer, &cfg, &dial).await {
+                        tokio::time::sleep(Duration::from_secs(2)).await;
+                        drop(s);
+                    }
+                });
+            }
+        });
+        addr
+    }
+
+    #[tokio::test]
+    async fn handshake_takes_the_shape_of_dests_flight() {
+        // A `dest` that answers a ClientHello like a TLS 1.3 server.
+        let dest = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dest_addr = dest.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = dest.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = s.read(&mut buf).await;
+                    let _ = s.write_all(&fake_dest_flight()).await;
+                    let _ = s.read(&mut buf).await;
+                });
+            }
+        });
+        let sni = "shape.test.example";
+        let (cfg, pub_key, short_id) = test_reality_cfg(sni, dest_addr);
+        let srv = spawn_reality_server(cfg).await;
+        let learned = || {
+            shape_cache()
+                .lock()
+                .values()
+                .any(|e| e.shape.as_deref() == Some(&FAKE_SHAPE[..]))
+        };
+
+        // First handshake: nothing known yet, answered at once in the plain layout.
+        let tcp = TcpStream::connect(srv).await.unwrap();
+        test_client::connect_reality_client(tcp, pub_key, sni, short_id, false).await.unwrap();
+        for _ in 0..100 {
+            if learned() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(learned(), "dest's flight was not measured");
+
+        // Later handshakes come out in dest's record sizes, and a client still
+        // reassembles them and verifies Finished.
+        let mut tcp = TcpStream::connect(srv).await.unwrap();
+        let (mut tap_rd, tap_srv) = {
+            // Tap the server's bytes on their way to the client.
+            let front = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let front_addr = front.local_addr().unwrap();
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+            tokio::spawn(async move {
+                let (mut c, _) = front.accept().await.unwrap();
+                let (mut sr, mut sw) = tcp.split();
+                let (mut cr, mut cw) = c.split();
+                let up = tokio::io::copy(&mut cr, &mut sw);
+                let down = async {
+                    let mut buf = [0u8; 8192];
+                    loop {
+                        let n = sr.read(&mut buf).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        let _ = tx.send(buf[..n].to_vec());
+                        if cw.write_all(&buf[..n]).await.is_err() {
+                            break;
+                        }
+                    }
+                };
+                tokio::join!(up, down).0.ok();
+            });
+            (rx, front_addr)
+        };
+        let tcp2 = TcpStream::connect(tap_srv).await.unwrap();
+        test_client::connect_reality_client(tcp2, pub_key, sni, short_id, false).await.unwrap();
+        let mut seen = Vec::new();
+        while let Ok(Some(chunk)) =
+            tokio::time::timeout(Duration::from_millis(200), tap_rd.recv()).await
+        {
+            seen.extend_from_slice(&chunk);
+        }
+        assert_eq!(parse_dest_flight(&seen), Some((FAKE_SHAPE.to_vec(), true)));
+    }
+
+    #[tokio::test]
+    async fn clients_that_send_no_client_hello_reach_dest() {
+        // Greets on accept, then echoes: shows both that the connection arrived
+        // and that no byte the client did send went missing.
+        let dest = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dest_addr = dest.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = dest.accept().await {
+                tokio::spawn(async move {
+                    let _ = s.write_all(b"HI").await;
+                    let (mut r, mut w) = s.split();
+                    let _ = tokio::io::copy(&mut r, &mut w).await;
+                });
+            }
+        });
+        let (cfg, _, _) = test_reality_cfg("probe.test.example", dest_addr);
+        let srv = spawn_reality_server(cfg).await;
+        let limit = REALITY_HANDSHAKE_TIMEOUT + Duration::from_secs(4);
+
+        let silent = async {
+            let mut c = TcpStream::connect(srv).await.unwrap();
+            let mut got = [0u8; 2];
+            c.read_exact(&mut got).await.unwrap();
+            assert_eq!(&got, b"HI");
+        };
+        // Three bytes of a record header, then nothing.
+        let stalled = async {
+            let mut c = TcpStream::connect(srv).await.unwrap();
+            c.write_all(&[0x16, 0x03, 0x01]).await.unwrap();
+            let mut got = [0u8; 5];
+            c.read_exact(&mut got).await.unwrap();
+            assert_eq!(&got[..2], b"HI");
+            assert_eq!(&got[2..], &[0x16, 0x03, 0x01]);
+        };
+        tokio::time::timeout(limit, async { tokio::join!(silent, stalled) })
+            .await
+            .expect("probe was not forwarded to dest");
     }
 }

@@ -366,6 +366,37 @@ mod tests {
         assert!(unpadder.switch_to_direct);
     }
 
+    /// A read holding full-size TLS records (16406 B each, more than the default
+    /// I/O buffer) still ends padding and switches to direct copy.
+    #[test]
+    fn full_size_records_switch_to_direct() {
+        let uuid = [0x42u8; 16];
+        let filter = VisionTlsFilter {
+            is_tls: true,
+            is_tls12_or_above: true,
+            enable_xtls: true,
+            ..Default::default()
+        };
+        let mut read = Vec::new();
+        for fill in [0xA1u8, 0xB2, 0xC3] {
+            read.extend_from_slice(&[0x17, 0x03, 0x03, 0x40, 0x11]); // 16401 B body
+            read.resize(read.len() + 0x4011, fill);
+        }
+        assert_eq!(read.len(), 3 * 16406);
+        assert!(is_complete_tls_app_records(&read));
+
+        let mut padder = VisionPadder::new(uuid);
+        let padded = padder.pad(&read, &filter);
+        assert!(padder.switch_to_direct_after_write);
+        assert!(!padder.is_padding);
+
+        let mut unpadder = VisionUnpadder::new(uuid);
+        let (unpadded, leftover) = unpadder.unpad(&padded);
+        assert_eq!(unpadded, read);
+        assert!(leftover.is_empty());
+        assert!(unpadder.switch_to_direct);
+    }
+
     #[test]
     fn vision_unpad_fragmented_initial_uuid_and_header() {
         let uuid = [0x42u8; 16];

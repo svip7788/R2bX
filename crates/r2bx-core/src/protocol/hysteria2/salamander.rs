@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::fmt;
 use std::io::{self, IoSliceMut};
 use std::net::SocketAddr;
@@ -9,7 +10,7 @@ use anyhow::{bail, Result};
 use blake2::digest::{consts::U32, Digest};
 use blake2::Blake2b;
 use quinn::{AsyncUdpSocket, UdpPoller};
-use quinn_udp::{RecvMeta, Transmit};
+use quinn_udp::{RecvMeta, Transmit, UdpSocketState};
 use rand::RngCore;
 use tokio::io::Interest;
 use tokio::net::UdpSocket;
@@ -47,9 +48,9 @@ impl Salamander {
         let total = input.len() + SALAMANDER_SALT_LEN;
         rand::thread_rng().fill_bytes(&mut out[..SALAMANDER_SALT_LEN]);
         let key = self.derive_key(&out[..SALAMANDER_SALT_LEN]);
-        for (i, &b) in input.iter().enumerate() {
-            out[SALAMANDER_SALT_LEN + i] = b ^ key[i & 31];
-        }
+        let body = &mut out[SALAMANDER_SALT_LEN..total];
+        body.copy_from_slice(input);
+        xor_key(body, &key);
         total
     }
 
@@ -65,25 +66,87 @@ impl Salamander {
         }
         let key = self.derive_key(&buf[..SALAMANDER_SALT_LEN]);
         let payload_len = len - SALAMANDER_SALT_LEN;
-        for i in 0..payload_len {
-            buf[i] = buf[SALAMANDER_SALT_LEN + i] ^ key[i & 31];
-        }
+        buf.copy_within(SALAMANDER_SALT_LEN..len, 0);
+        xor_key(&mut buf[..payload_len], &key);
         Some(payload_len)
+    }
+
+    /// Obfuscate a GSO batch: `contents` holds datagrams of `seg` bytes (the last
+    /// may be shorter); `out` receives them with a stride of `seg + 8`.
+    fn obfuscate_segments(&self, contents: &[u8], seg: usize, out: &mut Vec<u8>) {
+        let segs = contents.len().div_ceil(seg);
+        out.clear();
+        out.resize(contents.len() + segs * SALAMANDER_SALT_LEN, 0);
+        let mut w = 0;
+        for chunk in contents.chunks(seg) {
+            w += self.obfuscate_into_slice(chunk, &mut out[w..]);
+        }
+    }
+
+    /// Deobfuscate a GRO batch in place: `buf[..len]` holds datagrams `stride`
+    /// apart (the last may be shorter). Returns the new `(len, stride)`, each
+    /// datagram 8 bytes shorter and packed at the new stride. A trailing
+    /// datagram too short to carry a salt is dropped; `(0, _)` if none is valid.
+    fn deobfuscate_segments(&self, buf: &mut [u8], len: usize, stride: usize) -> (usize, usize) {
+        if stride <= SALAMANDER_SALT_LEN || len <= SALAMANDER_SALT_LEN {
+            return (0, 1);
+        }
+        let (mut r, mut w) = (0, 0);
+        while len - r > SALAMANDER_SALT_LEN {
+            let seg = stride.min(len - r);
+            let key = self.derive_key(&buf[r..r + SALAMANDER_SALT_LEN]);
+            let n = seg - SALAMANDER_SALT_LEN;
+            buf.copy_within(r + SALAMANDER_SALT_LEN..r + seg, w);
+            xor_key(&mut buf[w..w + n], &key);
+            r += seg;
+            w += n;
+            if r >= len {
+                break;
+            }
+        }
+        (w, stride - SALAMANDER_SALT_LEN)
     }
 }
 
+/// `data[i] ^= key[i % 32]`, a key-sized block at a time so it vectorises.
+#[inline]
+fn xor_key(data: &mut [u8], key: &[u8; 32]) {
+    let mut blocks = data.chunks_exact_mut(32);
+    for block in &mut blocks {
+        for (d, k) in block.iter_mut().zip(key) {
+            *d ^= k;
+        }
+    }
+    for (d, k) in blocks.into_remainder().iter_mut().zip(key) {
+        *d ^= k;
+    }
+}
+
+thread_local! {
+    /// Obfuscated copy of the batch being sent; a full GSO batch is ~100 KiB.
+    static SEND_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
+
 /// `quinn::AsyncUdpSocket` wrapper applying Salamander obfuscation transparently to every QUIC packet.
+///
+/// Built on `quinn_udp::UdpSocketState` like quinn's own socket, so the
+/// obfuscated path keeps segmentation offload (one syscall per batch of
+/// datagrams, both ways), ECN, the don't-fragment bit that MTU discovery needs,
+/// and replies from the address the client actually sent to.
 pub struct SalamanderUdpSocket {
     io: Arc<UdpSocket>,
+    state: UdpSocketState,
     obfs: Salamander,
 }
 
 impl SalamanderUdpSocket {
-    pub fn new(io: UdpSocket, obfs: Salamander) -> Self {
-        Self {
+    pub fn new(io: UdpSocket, obfs: Salamander) -> io::Result<Self> {
+        let state = UdpSocketState::new((&io).into())?;
+        Ok(Self {
             io: Arc::new(io),
+            state,
             obfs,
-        }
+        })
     }
 }
 
@@ -119,20 +182,25 @@ impl AsyncUdpSocket for SalamanderUdpSocket {
     }
 
     fn try_send(&self, transmit: &Transmit<'_>) -> io::Result<()> {
-        let seg_size = transmit.segment_size.unwrap_or(transmit.contents.len()).max(1);
-        let mut stack_buf = [0u8; 2048];
-        let mut heap_buf = Vec::new();
-        for chunk in transmit.contents.chunks(seg_size) {
-            let wire: &[u8] = if chunk.len() + SALAMANDER_SALT_LEN <= stack_buf.len() {
-                let n = self.obfs.obfuscate_into_slice(chunk, &mut stack_buf);
-                &stack_buf[..n]
-            } else {
-                self.obfs.obfuscate(chunk, &mut heap_buf);
-                &heap_buf
-            };
-            self.io.try_send_to(wire, transmit.destination)?;
+        if transmit.contents.is_empty() {
+            return Ok(());
         }
-        Ok(())
+        let seg = transmit.segment_size.unwrap_or(transmit.contents.len()).max(1);
+        SEND_SCRATCH.with(|scratch| {
+            let mut wire = scratch.borrow_mut();
+            self.obfs.obfuscate_segments(transmit.contents, seg, &mut wire);
+            let obfuscated = Transmit {
+                destination: transmit.destination,
+                ecn: transmit.ecn,
+                contents: &wire,
+                // Every datagram grew by its salt, so the batch keeps a uniform stride.
+                segment_size: transmit.segment_size.map(|s| s + SALAMANDER_SALT_LEN),
+                src_ip: transmit.src_ip,
+            };
+            self.io.try_io(Interest::WRITABLE, || {
+                self.state.send((&*self.io).into(), &obfuscated)
+            })
+        })
     }
 
     fn poll_recv(
@@ -141,72 +209,25 @@ impl AsyncUdpSocket for SalamanderUdpSocket {
         bufs: &mut [IoSliceMut<'_>],
         meta: &mut [RecvMeta],
     ) -> Poll<io::Result<usize>> {
-        let cap = bufs.len().min(meta.len());
-        if cap == 0 {
-            return Poll::Ready(Ok(0));
-        }
-        let mut junk_rounds = 0u8;
-        loop {
+        let n = loop {
             match self.io.poll_recv_ready(cx) {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
                 Poll::Ready(Ok(())) => {}
             }
-            match self.io.try_io(Interest::READABLE, || {
-                let mut count = 0usize;
-                // quinn pairs `meta[k]` with `bufs[k]`, so a datagram must always land in
-                // the slot its metadata will describe. A rejected (malformed) datagram
-                // leaves `count` alone and the next one overwrites the same buffer; the
-                // attempt budget keeps a junk flood from pinning this loop.
-                let mut attempts = cap * 2;
-                while count < cap && attempts > 0 {
-                    attempts -= 1;
-                    match self.io.try_recv_from(&mut bufs[count]) {
-                        Ok((n, addr)) => {
-                            if let Some(plain_len) =
-                                self.obfs.deobfuscate_in_place(&mut bufs[count], n)
-                            {
-                                meta[count] = RecvMeta {
-                                    addr,
-                                    len: plain_len,
-                                    stride: plain_len,
-                                    ecn: None,
-                                    dst_ip: None,
-                                };
-                                count += 1;
-                            }
-                        }
-                        Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
-                            if count == 0 {
-                                return Err(io::Error::from(io::ErrorKind::WouldBlock));
-                            }
-                            break;
-                        }
-                        Err(e) => {
-                            if count == 0 {
-                                return Err(e);
-                            }
-                            break;
-                        }
-                    }
-                }
-                Ok(count)
+            if let Ok(n) = self.io.try_io(Interest::READABLE, || {
+                self.state.recv((&*self.io).into(), bufs, meta)
             }) {
-                Ok(0) => {
-                    // Only malformed datagrams so far. Keep draining, but hand the worker
-                    // back periodically so a junk flood cannot starve other tasks.
-                    junk_rounds += 1;
-                    if junk_rounds >= 4 {
-                        cx.waker().wake_by_ref();
-                        return Poll::Pending;
-                    }
-                    continue;
-                }
-                Ok(n) => return Poll::Ready(Ok(n)),
-                Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => continue,
-                Err(e) => return Poll::Ready(Err(e)),
+                break n;
             }
+        };
+        // quinn pairs `meta[k]` with `bufs[k]`, so a malformed datagram keeps its
+        // slot and is reported as empty (quinn skips a zero-length buffer) rather
+        // than shifting later ones away from their metadata.
+        for (buf, m) in bufs.iter_mut().zip(meta.iter_mut()).take(n) {
+            (m.len, m.stride) = self.obfs.deobfuscate_segments(buf, m.len, m.stride);
         }
+        Poll::Ready(Ok(n))
     }
 
     fn local_addr(&self) -> io::Result<SocketAddr> {
@@ -214,16 +235,15 @@ impl AsyncUdpSocket for SalamanderUdpSocket {
     }
 
     fn max_transmit_segments(&self) -> usize {
-        // Each obfuscated datagram needs its own 8-byte random salt.
-        1
+        self.state.max_gso_segments()
     }
 
     fn max_receive_segments(&self) -> usize {
-        1
+        self.state.gro_segments()
     }
 
     fn may_fragment(&self) -> bool {
-        true
+        self.state.may_fragment()
     }
 }
 
@@ -244,13 +264,43 @@ mod tests {
         assert_eq!(&wire[..dec_len], plain);
     }
 
+    #[test]
+    fn segment_batches_roundtrip() {
+        let s = Salamander::new(b"secret-password").unwrap();
+        // Three datagrams of 100 bytes and a short last one, as GSO hands them over.
+        let plain: Vec<u8> = (0..337u32).map(|i| (i * 7) as u8).collect();
+        let mut wire = Vec::new();
+        s.obfuscate_segments(&plain, 100, &mut wire);
+        assert_eq!(wire.len(), 337 + 4 * 8);
+        // Each datagram decodes on its own, as a peer without GRO sees them.
+        for (i, dgram) in wire.chunks(108).enumerate() {
+            let mut d = dgram.to_vec();
+            let n = s.deobfuscate_in_place(&mut d, dgram.len()).unwrap();
+            assert_eq!(&d[..n], &plain[i * 100..(i * 100 + n)]);
+        }
+        // And as one GRO buffer.
+        let len = wire.len();
+        assert_eq!(s.deobfuscate_segments(&mut wire, len, 108), (337, 100));
+        assert_eq!(&wire[..337], &plain[..]);
+
+        // A trailing runt is dropped; a buffer of nothing but runts is empty.
+        let mut wire = Vec::new();
+        s.obfuscate_segments(&plain[..200], 100, &mut wire);
+        wire.extend_from_slice(b"junk");
+        let len = wire.len();
+        assert_eq!(s.deobfuscate_segments(&mut wire, len, 108), (200, 100));
+        assert_eq!(&wire[..200], &plain[..200]);
+        assert_eq!(s.deobfuscate_segments(&mut [1, 2, 3, 4], 4, 4).0, 0);
+        assert_eq!(s.deobfuscate_segments(&mut [0u8; 8], 8, 8).0, 0);
+    }
+
     /// Malformed datagrams mixed into a batch must not shift later packets away
     /// from the metadata slot quinn reads them through (`meta[k]` <-> `bufs[k]`).
     #[tokio::test]
     async fn junk_datagrams_do_not_misalign_batch() {
         let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let addr = server.local_addr().unwrap();
-        let sock = SalamanderUdpSocket::new(server, Salamander::new(b"secret-password").unwrap());
+        let sock = SalamanderUdpSocket::new(server, Salamander::new(b"secret-password").unwrap()).unwrap();
         let obfs = Salamander::new(b"secret-password").unwrap();
         let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
 
@@ -281,7 +331,10 @@ mod tests {
                 .unwrap()
             };
             for k in 0..n {
-                got.push(storage[k][..meta[k].len].to_vec());
+                // Junk comes back as an empty slot, which quinn skips.
+                if meta[k].len > 0 {
+                    got.push(storage[k][..meta[k].len].to_vec());
+                }
             }
         }
         assert_eq!(got, vec![first, second]);

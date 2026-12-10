@@ -158,8 +158,12 @@ impl Controller for AdaptiveBrutalController {
         is_persistent_congestion: bool,
         lost_bytes: u64,
     ) {
-        let pkts = (lost_bytes / self.mtu.max(1)).max(1);
-        self.record_slot(now, 0, pkts);
+        // `lost_bytes` is one aggregate per loss-detection pass, so round up: two
+        // lost packets just under the MTU are two losses. It is 0 for an ECN-CE
+        // mark, which is not a loss and which Brutal ignores.
+        if lost_bytes > 0 {
+            self.record_slot(now, 0, lost_bytes.div_ceil(self.mtu.max(1)));
+        }
         if self.bps() == 0 {
             self.bbr
                 .on_congestion_event(now, sent, is_persistent_congestion, lost_bytes);
@@ -204,6 +208,26 @@ impl Controller for AdaptiveBrutalController {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn loss_rounds_up_and_ecn_marks_are_not_loss() {
+        let now = Instant::now();
+        let mut ctrl = AdaptiveBrutalController {
+            target_bps: Arc::new(AtomicU64::new(10_000_000)),
+            bbr: Arc::new(BbrConfig::default()).build(now, 1452),
+            epoch: now,
+            mtu: 1452,
+            slots: [PktSlot::default(); PKT_INFO_SLOTS],
+            ack_rate: 1.0,
+            last_rtt: Duration::from_millis(100),
+        };
+        // An ECN-CE mark arrives as a congestion event with no lost bytes.
+        ctrl.on_congestion_event(now, now, false, 0);
+        assert_eq!(ctrl.slots.iter().map(|s| s.loss).sum::<u64>(), 0);
+        // Two lost 1400-byte packets at MTU 1452 are two losses, not one.
+        ctrl.on_congestion_event(now, now, false, 2800);
+        assert_eq!(ctrl.slots.iter().map(|s| s.loss).sum::<u64>(), 2);
+    }
 
     #[test]
     fn brutal_window_scales_with_loss_and_clamps() {

@@ -35,6 +35,9 @@ pub fn build_tls_server_config(
     if !alpn_protocols.is_empty() {
         cfg.alpn_protocols = alpn_protocols;
     }
+    // Stateless tickets: every returning client can resume, instead of only the
+    // last ~128 held by the default in-memory session cache.
+    cfg.ticketer = rustls::crypto::aws_lc_rs::Ticketer::new().context("create TLS ticketer")?;
     Ok(Arc::new(cfg))
 }
 

@@ -167,14 +167,17 @@ where
 }
 
 /// Buffer-on-read downlink pump from a `TcpStream` into a channel/writer callback.
-/// Drops its `PooledBuf` while waiting for socket readability, so idle streams
-/// hold no I/O buffer. `act` is the connection's shared activity tracker: the
-/// caller's uplink must `touch()` it too, and the pump returns once both
-/// directions were idle for `idle`.
+/// A chunk's buffer is allocated only once the socket is readable, so idle
+/// streams hold no I/O buffer, and the socket is read straight into it: the
+/// chunk handed to `on_chunk` is the buffer the kernel filled, not a copy.
+/// `act` is the connection's shared activity tracker: the caller's uplink must
+/// `touch()` it too, and the pump returns once both directions were idle for
+/// `idle`.
 /// `stop` resolves when the stream must end (kick, session close, ...); it is
 /// polled in place, so no forwarding task is needed to combine several signals.
 /// `max_chunk` caps one read, for callers that frame each chunk and want
-/// header + chunk to fill exactly one TLS record.
+/// header + chunk to fill exactly one TLS record. Each chunk starts with
+/// `headroom` zero bytes for that header, so framing needs no second buffer.
 #[allow(clippy::too_many_arguments)]
 pub async fn pump_tcp_readable<F, Fut, S>(
     reader: tokio::net::tcp::OwnedReadHalf,
@@ -183,6 +186,7 @@ pub async fn pump_tcp_readable<F, Fut, S>(
     stop: S,
     idle: Duration,
     act: Arc<Activity>,
+    headroom: usize,
     max_chunk: usize,
     mut on_chunk: F,
 ) -> io::Result<()>
@@ -191,6 +195,8 @@ where
     Fut: std::future::Future<Output = io::Result<()>>,
     S: std::future::Future<Output = ()>,
 {
+    use bytes::BufMut as _;
+
     let idle_fut = act.idle(idle);
     tokio::pin!(idle_fut);
     tokio::pin!(stop);
@@ -202,20 +208,16 @@ where
             ready = reader.readable() => ready?,
         }
 
-        // Borrow buffer ONLY while actually reading from the kernel.
-        let chunk = {
-            let mut buf = PooledBuf::acquire();
-            let cap = buf.len().min(max_chunk);
-            match reader.try_read(&mut buf[..cap]) {
-                Ok(0) => return Ok(()),
-                Ok(n) => buf[..n].to_vec(),
-                Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => continue,
-                Err(e) => return Err(e),
-            }
+        let mut chunk = Vec::with_capacity(headroom + max_chunk);
+        chunk.resize(headroom, 0);
+        let n = match reader.try_read_buf(&mut (&mut chunk).limit(max_chunk)) {
+            Ok(0) => return Ok(()),
+            Ok(n) => n,
+            Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+            Err(e) => return Err(e),
         };
 
         act.touch();
-        let n = chunk.len();
         user.add_down(n as u64);
         if let Some(bh) = &bucket {
             bh.wait(n).await;

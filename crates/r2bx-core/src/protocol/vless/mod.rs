@@ -573,7 +573,13 @@ async fn handle_reality_vless(
                 up_err_tx.cancel();
                 break;
             }
-            let mut buf = PooledBuf::acquire();
+            // Past the Vision switch this is a raw TCP-to-TCP copy with no TLS
+            // record bounding a read, so take bigger bites: fewer syscalls per byte.
+            let mut buf = if r_rd.is_direct() {
+                PooledBuf::acquire_large()
+            } else {
+                PooledBuf::acquire()
+            };
             let res = tokio::select! {
                 biased;
                 _ = up_cancel.cancelled() => break,
@@ -655,7 +661,15 @@ async fn handle_reality_vless(
                 }
             }
         }
-        let mut buf = PooledBuf::acquire();
+        // Vision reads big from the start. After the switch it is a raw copy
+        // (see the uplink). Before it, the switch needs one read holding only
+        // whole TLS records, and a full-size record (16406 B) never fits the
+        // 16 KiB default: a target that kept the socket full was never switched.
+        let mut buf = if is_vision {
+            PooledBuf::acquire_large()
+        } else {
+            PooledBuf::acquire()
+        };
         let n = match tcp_rd.try_read(&mut buf) {
             Ok(0) => break,
             Ok(n) => n,

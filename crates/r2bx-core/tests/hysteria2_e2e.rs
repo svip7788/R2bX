@@ -443,7 +443,7 @@ async fn hysteria2_salamander_obfs_e2e() {
     let client_sock = Arc::new(SalamanderUdpSocket::new(
         client_raw,
         Salamander::new(obfs_pw.as_bytes()).unwrap(),
-    ));
+    ).unwrap());
     let mut client_ep = Endpoint::new_with_abstract_socket(
         EndpointConfig::default(),
         None,

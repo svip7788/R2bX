@@ -13,7 +13,9 @@ use anyhow::{Context, Result};
 use bytes::Bytes;
 use parking_lot::Mutex;
 use quinn::crypto::rustls::QuicServerConfig;
-use quinn::{Connection, Endpoint, EndpointConfig, ServerConfig, TransportConfig, VarInt};
+use quinn::{
+    Connection, Endpoint, EndpointConfig, MtuDiscoveryConfig, ServerConfig, TransportConfig, VarInt,
+};
 use rustc_hash::FxHashMap;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{mpsc, RwLock};
@@ -45,7 +47,7 @@ use self::h3_qpack::{
     encode_h3_response_headers, H3_FRAME_HEADERS, H3_STREAM_CONTROL, H3_STREAM_QPACK_DECODER,
     H3_STREAM_QPACK_ENCODER,
 };
-use self::salamander::{Salamander, SalamanderUdpSocket};
+use self::salamander::{Salamander, SalamanderUdpSocket, SALAMANDER_SALT_LEN};
 use self::wire::{
     encode_udp_datagrams, random_padding, read_tcp_request, read_varint, write_tcp_response,
     Defragger, UdpMessage,
@@ -79,8 +81,23 @@ struct SharedCfg {
     limiter: Arc<NodeLimiter>,
 }
 
-fn build_transport_config(target_bps: Arc<AtomicU64>) -> Arc<TransportConfig> {
+/// How much unacknowledged data quinn may buffer per connection once the send
+/// rate is fixed: one second of it. quinn's default is a flat 10 MB, which a
+/// slow client's fast downloads fill and hold in server memory, and which caps
+/// a fast link at 10 MB per RTT. In BBR mode (rate unknown) the default stays.
+fn brutal_send_window(bps: u64) -> u64 {
+    bps.clamp(1024 * 1024, 32 * 1024 * 1024)
+}
+
+fn build_transport_config(target_bps: Arc<AtomicU64>, salamander: bool) -> Arc<TransportConfig> {
     let mut tc = TransportConfig::default();
+    if salamander {
+        // The 8-byte salt rides outside the QUIC packet: probe 8 bytes lower so
+        // the datagram on the wire tops out at the same 1452 as without obfs.
+        let mut mtud = MtuDiscoveryConfig::default();
+        mtud.upper_bound(1452 - SALAMANDER_SALT_LEN as u16);
+        tc.mtu_discovery_config(Some(mtud));
+    }
     tc.max_idle_timeout(Some(VarInt::from_u32(60_000).into()));
     tc.keep_alive_interval(Some(Duration::from_secs(20)));
     tc.max_concurrent_bidi_streams(VarInt::from_u32(PRE_AUTH_BIDI_STREAMS));
@@ -123,13 +140,15 @@ pub async fn spawn_server(
     let std_udp = bind_quic_udp_socket(listen_addr)
         .with_context(|| format!("bind Hysteria2 UDP socket {listen_addr}"))?;
 
-    let endpoint = if cfg.obfs_type.eq_ignore_ascii_case("salamander")
-        && !cfg.obfs_password.is_empty()
-    {
+    let salamander =
+        cfg.obfs_type.eq_ignore_ascii_case("salamander") && !cfg.obfs_password.is_empty();
+    let endpoint = if salamander {
         let obfs = Salamander::new(cfg.obfs_password.as_bytes())?;
         let raw_udp = tokio::net::UdpSocket::from_std(std_udp)
             .context("convert Salamander UDP socket to tokio")?;
-        let wrapped = Arc::new(SalamanderUdpSocket::new(raw_udp, obfs));
+        let wrapped = Arc::new(
+            SalamanderUdpSocket::new(raw_udp, obfs).context("set up Salamander UDP socket")?,
+        );
         Endpoint::new_with_abstract_socket(
             EndpointConfig::default(),
             Some(base_srv),
@@ -174,7 +193,7 @@ pub async fn spawn_server(
                     let Some(incoming) = incoming else { break };
                     let target_bps = Arc::new(AtomicU64::new(0));
                     let mut conn_srv = ServerConfig::with_crypto(quic_crypto.clone());
-                    conn_srv.transport_config(build_transport_config(target_bps.clone()));
+                    conn_srv.transport_config(build_transport_config(target_bps.clone(), salamander));
 
                     let shared = shared.clone();
                     tokio::spawn(async move {
@@ -256,7 +275,7 @@ async fn handle_quic_conn(
                 _ = conn.closed() => {}
                 _ = tokio::time::sleep(AUTH_TIMEOUT) => {
                     if auth_state.read().await.user.is_none() {
-                        conn.close(VarInt::from_u32(H3_ERR_NO_ERROR), b"auth timeout");
+                        conn.close(VarInt::from_u32(H3_ERR_NO_ERROR), b"");
                     }
                 }
             }
@@ -292,7 +311,7 @@ async fn handle_quic_conn(
                     let Some(user) = user else {
                         let _ = send.finish();
                         if unauth_c.fetch_add(1, Ordering::Relaxed) >= MAX_UNAUTH_STREAMS {
-                            conn_c.close(VarInt::from_u32(H3_ERR_NO_ERROR), b"unauthenticated");
+                            conn_c.close(VarInt::from_u32(H3_ERR_NO_ERROR), b"");
                         }
                         return;
                     };
@@ -302,7 +321,7 @@ async fn handle_quic_conn(
                     if auth_c.read().await.user.is_none()
                         && unauth_c.fetch_add(1, Ordering::Relaxed) >= MAX_UNAUTH_STREAMS
                     {
-                        conn_c.close(VarInt::from_u32(H3_ERR_NO_ERROR), b"invalid frame");
+                        conn_c.close(VarInt::from_u32(H3_ERR_NO_ERROR), b"");
                     }
                 }
             }
@@ -379,6 +398,7 @@ async fn handle_h3_request(
                 };
                 if negotiated > 0 {
                     target_bps.store(negotiated, Ordering::Release);
+                    conn.set_send_window(brutal_send_window(negotiated));
                 }
 
                 st.user = Some(user.clone());
@@ -422,7 +442,7 @@ async fn handle_h3_request(
     if auth_state.read().await.user.is_none()
         && unauth_attempts.fetch_add(1, Ordering::Relaxed) >= MAX_UNAUTH_STREAMS
     {
-        conn.close(VarInt::from_u32(H3_ERR_NO_ERROR), b"too many failed auth");
+        conn.close(VarInt::from_u32(H3_ERR_NO_ERROR), b"");
     }
 }
 
@@ -946,13 +966,11 @@ async fn run_udp_session_worker(
                 last_from = Some((from.host, from.port, s));
             }
             let addr = last_from.as_ref().map(|(_, _, s)| s.as_str()).unwrap_or_default();
-            // Leave 32B headroom below max_datagram_size so QUIC can coalesce ACK/PN bytes
-            // and Salamander's 8B salt without dropping full-size first fragments.
-            let max_dgram = down_conn
-                .max_datagram_size()
-                .unwrap_or(1200)
-                .saturating_sub(32)
-                .clamp(256, 1150);
+            // quinn's limit already excludes the packet header, AEAD tag and frame
+            // overhead, and Salamander's salt sits outside the QUIC packet, so no
+            // extra headroom: shaving it split every full-size proxied QUIC packet
+            // (~1250-1350 B) in two.
+            let max_dgram = down_conn.max_datagram_size().unwrap_or(1200);
             // Straight from the receive buffer into wire datagrams: one copy.
             let mut conn_gone = false;
             encode_udp_datagrams(session_id, pkt_id, addr, &payload, max_dgram, |dgram| {

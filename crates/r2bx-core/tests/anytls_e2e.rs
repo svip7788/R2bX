@@ -411,12 +411,114 @@ async fn anytls_v2_proxy_and_fallback_e2e() {
         let tcp = TcpStream::connect(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), anytls_port))
             .await
             .unwrap();
-        let mut tls = connector.connect(server_name, tcp).await.unwrap();
+        let mut tls = connector.connect(server_name.clone(), tcp).await.unwrap();
         tls.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
             .await
             .unwrap();
         let mut resp = vec![0u8; 128];
         let n = tls.read(&mut resp).await.unwrap();
+        let text = String::from_utf8_lossy(&resp[..n]);
+        assert!(text.contains("FALLBACK"), "expected fallback response, got: {text}");
+    }
+
+    // 6b. Bulk download: many full frames back to back, so the writer batches
+    //     them. Every byte must arrive, in order. Prints the throughput
+    //     (R2BX_BULK_MIB sets the size; compare runs with --release).
+    {
+        let total: usize = std::env::var("R2BX_BULK_MIB")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(8)
+            * 1024
+            * 1024;
+        let pattern = |i: usize| (i.wrapping_mul(31) ^ (i >> 8)) as u8;
+        let src = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let src_addr = src.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut s, _) = src.accept().await.unwrap();
+            let mut sent = 0usize;
+            let mut buf = vec![0u8; 256 * 1024];
+            while sent < total {
+                let n = buf.len().min(total - sent);
+                for (k, b) in buf[..n].iter_mut().enumerate() {
+                    *b = pattern(sent + k);
+                }
+                s.write_all(&buf[..n]).await.unwrap();
+                sent += n;
+            }
+            let _ = s.shutdown().await;
+        });
+
+        let tcp = TcpStream::connect(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), anytls_port))
+            .await
+            .unwrap();
+        let mut tls = connector.connect(server_name.clone(), tcp).await.unwrap();
+        let mut out = Vec::new();
+        out.extend_from_slice(&Sha256::digest(user_uuid.as_bytes()));
+        out.extend_from_slice(&0u16.to_be_bytes());
+        let settings = b"v=2\npadding-md5=deadbeef";
+        out.push(4);
+        out.extend_from_slice(&0u32.to_be_bytes());
+        out.extend_from_slice(&(settings.len() as u16).to_be_bytes());
+        out.extend_from_slice(settings);
+        out.push(1); // SYN sid=1
+        out.extend_from_slice(&1u32.to_be_bytes());
+        out.extend_from_slice(&0u16.to_be_bytes());
+        let mut addr = Vec::new();
+        write_socksaddr(&Host::Ip(src_addr.ip()), src_addr.port(), &mut addr).unwrap();
+        out.push(2); // PSH sid=1: destination
+        out.extend_from_slice(&1u32.to_be_bytes());
+        out.extend_from_slice(&(addr.len() as u16).to_be_bytes());
+        out.extend_from_slice(&addr);
+        tls.write_all(&out).await.unwrap();
+
+        let started = std::time::Instant::now();
+        let mut got = 0usize;
+        let mut hdr = [0u8; 7];
+        let mut body = vec![0u8; 65535];
+        let read_all = async {
+            loop {
+                tls.read_exact(&mut hdr).await.unwrap();
+                let len = u16::from_be_bytes([hdr[5], hdr[6]]) as usize;
+                tls.read_exact(&mut body[..len]).await.unwrap();
+                match hdr[0] {
+                    2 => {
+                        for (k, b) in body[..len].iter().enumerate() {
+                            assert_eq!(*b, pattern(got + k), "corrupt byte at {}", got + k);
+                        }
+                        got += len;
+                    }
+                    3 => break, // FIN
+                    _ => {}
+                }
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(60), read_all)
+            .await
+            .expect("bulk download stalled");
+        assert_eq!(got, total);
+        let secs = started.elapsed().as_secs_f64();
+        println!(
+            "anytls bulk download: {} MiB in {:.2}s = {:.0} MiB/s",
+            total >> 20,
+            secs,
+            (total >> 20) as f64 / secs
+        );
+    }
+
+    // 7. A probe shorter than the 34-byte auth header is forwarded as soon as it
+    //    arrives, not after the handshake timeout.
+    {
+        let tcp = TcpStream::connect(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), anytls_port))
+            .await
+            .unwrap();
+        let mut tls = connector.connect(server_name, tcp).await.unwrap();
+        tls.write_all(b"GET / HTTP/1.0\r\n\r\n").await.unwrap();
+        let mut resp = vec![0u8; 128];
+        let n = tokio::time::timeout(Duration::from_secs(2), tls.read(&mut resp))
+            .await
+            .expect("short probe waited for the handshake timeout")
+            .unwrap();
         let text = String::from_utf8_lossy(&resp[..n]);
         assert!(text.contains("FALLBACK"), "expected fallback response, got: {text}");
     }

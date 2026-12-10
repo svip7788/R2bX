@@ -1,12 +1,13 @@
 use std::io;
 use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use md5::{Digest as Md5Digest, Md5};
 use rustc_hash::FxHashMap;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, BufWriter};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use r2bx_common::cancel::Cancel;
@@ -75,6 +76,24 @@ struct OutFrame {
     cmd: u8,
     sid: u32,
     data: Vec<u8>,
+}
+
+/// Not a wire command: marks an `OutFrame` whose `data` is already a complete
+/// frame, header included (see `psh_frame`). The writer sends it as is.
+const FRAME_PREBUILT: u8 = 0xff;
+const FRAME_HEADER_LEN: usize = 7;
+/// Queued frames are written to TLS together up to this size: four full
+/// records, encrypted and sent in a single syscall.
+const WRITE_BATCH: usize = 4 * 16 * 1024;
+
+/// Turn a downlink chunk read with `FRAME_HEADER_LEN` bytes of headroom into a
+/// PSH frame by filling the header in place.
+fn psh_frame(sid: u32, mut chunk: Vec<u8>) -> OutFrame {
+    let len = (chunk.len() - FRAME_HEADER_LEN) as u16;
+    chunk[0] = CMD_PSH;
+    chunk[1..5].copy_from_slice(&sid.to_be_bytes());
+    chunk[5..7].copy_from_slice(&len.to_be_bytes());
+    OutFrame { cmd: FRAME_PREBUILT, sid, data: chunk }
 }
 
 struct SharedCfg {
@@ -194,30 +213,31 @@ async fn handle_session<S>(stream: S, peer: SocketAddr, cfg: Arc<SharedCfg>) -> 
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let (rd, wr) = tokio::io::split(stream);
+    let (rd, mut wr) = tokio::io::split(stream);
     let mut reader = BufReader::with_capacity(8192, rd);
 
-    // 1. Read 34-byte auth header: 32B SHA-256(password) + 2B BE padlen
+    // 1. Read 34-byte auth header: 32B SHA-256(password) + 2B BE padlen.
+    //    Decided on the first read, like the reference: a client writes the
+    //    header and its padding at once, so it arrives in one TLS record. Waiting
+    //    for 34 bytes instead made anything shorter (a 31-byte HTTP request) sit
+    //    for the whole handshake timeout before reaching the fallback site.
     let mut head = [0u8; 34];
-    let mut read_n = 0usize;
-    let auth_res = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
-        while read_n < 34 {
-            let n = reader.read(&mut head[read_n..]).await?;
-            if n == 0 {
-                break;
-            }
-            read_n += n;
-        }
-        Ok::<(), io::Error>(())
-    })
-    .await;
+    let first = tokio::time::timeout(HANDSHAKE_TIMEOUT, reader.read(&mut head)).await;
+    let (read_n, silent) = match first {
+        Ok(res) => (res?, false),
+        Err(_) => (0, true),
+    };
 
-    if auth_res.is_err() || read_n < 34 {
-        if read_n > 0 {
+    if read_n < 34 {
+        // A client that connects and says nothing goes to the fallback site too,
+        // which applies its own idle timeout. EOF with nothing sent has no one
+        // left to answer.
+        if read_n > 0 || silent {
             if let Some(fb) = &cfg.fallback_dest {
                 return run_fallback(reader, wr, &head[..read_n], fb).await;
             }
         }
+        close_tls(&mut wr).await;
         return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "short auth header"));
     }
 
@@ -226,6 +246,7 @@ where
         if let Some(fb) = &cfg.fallback_dest {
             return run_fallback(reader, wr, &head, fb).await;
         }
+        close_tls(&mut wr).await;
         return Err(io::Error::new(io::ErrorKind::PermissionDenied, "invalid user"));
     };
 
@@ -238,9 +259,17 @@ where
     let (frame_tx, mut frame_rx) = mpsc::channel::<OutFrame>(SESSION_QUEUE_FRAMES);
     let session_closed = Arc::new(Cancel::new());
     let writer_closed = session_closed.clone();
+    // Downlink progress, in ms since `session_start`. The read loop counts it as
+    // liveness: a one-way download sends no client frames at all, and must not
+    // look idle while the client is still taking data.
+    let session_start = Instant::now();
+    let last_write_ms = Arc::new(AtomicU64::new(0));
+    let writer_last_write = last_write_ms.clone();
     let writer_task = tokio::spawn(async move {
-        let mut bw = BufWriter::with_capacity(16 * 1024, wr);
-        let mut hdr = [0u8; 7];
+        let mut wr = wr;
+        // Frames waiting to go out together. Empty, with no allocation, whenever
+        // the queue is drained: an idle session holds no write buffer.
+        let mut batch: Vec<u8> = Vec::new();
         // Every write is bounded: a client that vanished or stopped reading would
         // otherwise park this task (and, through the full queue, every stream and
         // the heartbeat) until the kernel gives up retransmitting, or forever on a
@@ -249,18 +278,32 @@ where
         'session: while let Some(frame) = frame_rx.recv().await {
             let mut next = Some(frame);
             while let Some(f) = next.take() {
-                let res =
-                    tokio::time::timeout(DEFAULT_CONN_IDLE, write_single_frame(&mut bw, &mut hdr, &f)).await;
+                next = frame_rx.try_recv().ok();
+                let res = if batch.is_empty() && next.is_none() && f.cmd == FRAME_PREBUILT {
+                    // Nothing else queued and already in wire form: the buffer the
+                    // target socket was read into goes to TLS as is, one record.
+                    tokio::time::timeout(DEFAULT_CONN_IDLE, wr.write_all(&f.data)).await
+                } else {
+                    append_frame(&mut batch, &f);
+                    if next.is_some() && batch.len() < WRITE_BATCH {
+                        continue;
+                    }
+                    let res = tokio::time::timeout(DEFAULT_CONN_IDLE, wr.write_all(&batch)).await;
+                    batch.clear();
+                    res
+                };
                 if !matches!(res, Ok(Ok(()))) {
                     break 'session;
                 }
-                next = frame_rx.try_recv().ok();
+                writer_last_write
+                    .store(session_start.elapsed().as_millis() as u64, Ordering::Relaxed);
             }
-            if !matches!(tokio::time::timeout(DEFAULT_CONN_IDLE, bw.flush()).await, Ok(Ok(()))) {
+            batch = Vec::new();
+            if !matches!(tokio::time::timeout(DEFAULT_CONN_IDLE, wr.flush()).await, Ok(Ok(()))) {
                 break;
             }
         }
-        let _ = tokio::time::timeout(Duration::from_secs(5), bw.shutdown()).await;
+        let _ = tokio::time::timeout(Duration::from_secs(5), wr.shutdown()).await;
         writer_closed.cancel();
     });
 
@@ -313,7 +356,11 @@ where
                 _ = idle.as_mut() => {
                     let deadline = match heartbeat_sent_at {
                         Some(hb) => hb + HEARTBEAT_TIMEOUT,
-                        None => last_read + DEFAULT_CONN_IDLE,
+                        None => {
+                            let last_write = session_start
+                                + Duration::from_millis(last_write_ms.load(Ordering::Relaxed));
+                            last_read.max(last_write) + DEFAULT_CONN_IDLE
+                        }
                     };
                     if Instant::now() < deadline {
                         idle.as_mut().reset(tokio::time::Instant::from_std(deadline));
@@ -327,6 +374,11 @@ where
         if !got_hdr {
             if heartbeat_sent_at.is_some() {
                 break Err(io::Error::new(io::ErrorKind::TimedOut, "anytls heartbeat timeout"));
+            }
+            // Heartbeats are a v2 command; a v1 peer ignores them, so probing one
+            // only delays closing a session that is idle in both directions.
+            if peer_version < 2 {
+                break Err(io::Error::new(io::ErrorKind::TimedOut, "anytls session idle"));
             }
             heartbeat_sent_at = Some(Instant::now());
             // Bounded: with the downlink queue full (client not reading) the probe
@@ -493,11 +545,9 @@ where
                 }
             }
             CMD_PSH => {
+                // An empty PSH carries nothing; the reference ignores it.
                 if len == 0 {
-                    if let Some(e) = streams.remove(&sid) {
-                        e.cancel.cancel();
-                    }
-                    break Err(io::Error::new(io::ErrorKind::InvalidData, "empty PSH frame"));
+                    continue;
                 }
                 let mut payload = vec![0u8; len];
                 read_body(&mut reader, &mut payload, &mut idle).await?;
@@ -861,22 +911,15 @@ async fn run_stream_task(
         stop,
         DEFAULT_CONN_IDLE,
         act,
+        FRAME_HEADER_LEN,
         DOWNLINK_CHUNK,
         |chunk: Vec<u8>| {
-            let tx = frame_tx.clone();
+            // The chunk was read with room for the frame header in front of it,
+            // so it becomes the frame, and later the TLS record, without a copy.
+            let send = frame_tx.send(psh_frame(sid, chunk));
             async move {
-                // Reads are at most one pooled buffer (16 KiB) < MAX_FRAME_PAYLOAD,
-                // so the chunk is moved into the frame without another copy.
-                let closed = |_| io::Error::new(io::ErrorKind::BrokenPipe, "session closed");
-                if chunk.len() <= MAX_FRAME_PAYLOAD {
-                    return tx.send(OutFrame { cmd: CMD_PSH, sid, data: chunk }).await.map_err(closed);
-                }
-                for part in chunk.chunks(MAX_FRAME_PAYLOAD) {
-                    tx.send(OutFrame { cmd: CMD_PSH, sid, data: part.to_vec() })
-                        .await
-                        .map_err(closed)?;
-                }
-                Ok(())
+                send.await
+                    .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "session closed"))
             }
         },
     )
@@ -1276,19 +1319,14 @@ async fn reject_stream(tx: &mpsc::Sender<OutFrame>, peer_version: u8, sid: u32, 
     }
 }
 
-async fn write_single_frame<W: AsyncWrite + Unpin>(
-    w: &mut BufWriter<W>,
-    hdr: &mut [u8; 7],
-    frame: &OutFrame,
-) -> io::Result<()> {
-    hdr[0] = frame.cmd;
-    hdr[1..5].copy_from_slice(&frame.sid.to_be_bytes());
-    hdr[5..7].copy_from_slice(&(frame.data.len() as u16).to_be_bytes());
-    w.write_all(hdr).await?;
-    if !frame.data.is_empty() {
-        w.write_all(&frame.data).await?;
+/// Append `frame` in wire form to `out`.
+fn append_frame(out: &mut Vec<u8>, frame: &OutFrame) {
+    if frame.cmd != FRAME_PREBUILT {
+        out.push(frame.cmd);
+        out.extend_from_slice(&frame.sid.to_be_bytes());
+        out.extend_from_slice(&(frame.data.len() as u16).to_be_bytes());
     }
-    Ok(())
+    out.extend_from_slice(&frame.data);
 }
 
 /// A frame body that makes no progress for this long kills the session (a peer
@@ -1351,6 +1389,12 @@ async fn discard_exact<R: AsyncRead + Unpin>(r: &mut R, mut remaining: usize) ->
         remaining -= take;
     }
     Ok(())
+}
+
+/// End a rejected connection the way a TLS server does, with close_notify,
+/// rather than dropping the socket mid-stream.
+async fn close_tls<W: AsyncWrite + Unpin>(wr: &mut W) {
+    let _ = tokio::time::timeout(Duration::from_secs(2), wr.shutdown()).await;
 }
 
 /// Forward an unauthenticated probe (including already-read head bytes) to the local fallback site.
