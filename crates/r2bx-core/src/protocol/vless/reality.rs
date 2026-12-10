@@ -478,7 +478,10 @@ pub async fn accept_reality(
     // Same record sizes as `dest` answers this ClientHello with, when known.
     let shape = dest_flight_shape(&tcp, peer, &raw_wire, &parsed, selected_group, cfg, dial_cfg);
     let shaped = match shape {
-        Some(shape) => encrypt_shaped_flight(&mut hs_writer, &hs_plain, &shape, &mut flight)?,
+        Some(shape) => {
+            let msgs = [&enc_ext[..], &cert_msg[..], &cert_verify_msg[..], &finished_msg[..]];
+            encrypt_shaped_flight(&mut hs_writer, &msgs, &shape, &mut flight)?
+        }
         None => false,
     };
     if !shaped {
@@ -1600,7 +1603,7 @@ impl DestLink {
 // Our own flight is one small record (a ~200 B certificate), where a real site
 // sends several KB in its own record layout. Anyone who can make us answer (a
 // replayed ClientHello passes auth) could tell the two apart by size alone. So
-// the encrypted handshake records are padded and split to the ciphertext
+// the encrypted handshake records are laid out and padded to the ciphertext
 // lengths `dest` itself sends for the same ClientHello.
 //
 // The lengths are learned off the hot path: the first authenticated handshake
@@ -1787,35 +1790,32 @@ fn parse_dest_flight(buf: &[u8]) -> Option<(Vec<usize>, bool)> {
     Some((shape, done))
 }
 
-/// Encrypt the handshake flight `plain` as records of exactly the ciphertext
-/// lengths in `shape`, padding the remainder. Returns `false`, writing nothing,
-/// when `plain` does not fit that layout.
+/// Encrypt the handshake flight in `dest`'s record layout, padding each record
+/// to the ciphertext length `dest` used. Two layouts are imitated, the ones
+/// xtls/reality imitates: one handshake message per record (EncryptedExtensions,
+/// Certificate, CertificateVerify, Finished), or the whole flight in a single
+/// record. A message is never split across records. Returns `false`, writing
+/// nothing, when the flight does not fit `shape` that way.
 fn encrypt_shaped_flight(
     cipher: &mut RecordCipher,
-    plain: &[u8],
+    msgs: &[&[u8]; 4],
     shape: &[usize],
     out: &mut Vec<u8>,
 ) -> io::Result<bool> {
-    let room: usize = shape.iter().map(|l| l.saturating_sub(RECORD_OVERHEAD)).sum();
-    if shape.is_empty()
-        || plain.len() > room
-        || plain.len() < shape.len()
-        || shape.iter().any(|l| *l <= RECORD_OVERHEAD)
-    {
-        return Ok(false);
+    let room = |len: usize| len.saturating_sub(RECORD_OVERHEAD);
+    if shape.len() >= msgs.len() && msgs.iter().zip(shape).all(|(m, l)| m.len() <= room(*l)) {
+        for (m, l) in msgs.iter().zip(shape) {
+            cipher.encrypt_record_padded(TLS_REC_HANDSHAKE, m, room(*l) - m.len(), out)?;
+        }
+        return Ok(true);
     }
-    let mut rest = plain;
-    for (i, len) in shape.iter().enumerate() {
-        let cap = len - RECORD_OVERHEAD;
-        // A handshake record may not be empty: leave a byte for each later one.
-        let later = shape.len() - 1 - i;
-        let take = cap.min(rest.len() - later);
-        let (chunk, tail) = rest.split_at(take);
-        cipher.encrypt_record_padded(TLS_REC_HANDSHAKE, chunk, cap - take, out)?;
-        rest = tail;
+    let total: usize = msgs.iter().map(|m| m.len()).sum();
+    if shape.len() == 1 && total <= room(shape[0]) {
+        let plain = msgs.concat();
+        cipher.encrypt_record_padded(TLS_REC_HANDSHAKE, &plain, room(shape[0]) - total, out)?;
+        return Ok(true);
     }
-    debug_assert!(rest.is_empty());
-    Ok(true)
+    Ok(false)
 }
 
 /// Build a valid REALITY ClientHello + complete client TLS 1.3 handshake (for E2E testing).
@@ -2115,7 +2115,7 @@ mod unit_tests {
         assert_eq!(parse_client_ver("25.1"), Some([25, 1, 0]));
     }
 
-    const FAKE_SHAPE: [usize; 3] = [1200, 900, 60];
+    const FAKE_SHAPE: [usize; 4] = [80, 1200, 300, 90];
 
     /// What a TLS 1.3 server puts on the wire before the client's Finished.
     fn fake_dest_flight() -> Vec<u8> {
@@ -2137,7 +2137,7 @@ mod unit_tests {
         // Cut inside the last record: not complete yet, but still plausible.
         assert_eq!(
             parse_dest_flight(&wire[..wire.len() - 10]),
-            Some((FAKE_SHAPE[..2].to_vec(), false))
+            Some((FAKE_SHAPE[..3].to_vec(), false))
         );
         assert_eq!(parse_dest_flight(&[]), Some((vec![], false)));
         // Not TLS at all.
@@ -2156,46 +2156,51 @@ mod unit_tests {
     }
 
     #[test]
-    fn shaped_flight_has_the_given_record_lengths_and_decrypts() {
+    fn shaped_flight_keeps_messages_whole_and_matches_record_lengths() {
         let suite = Tls13Suite::Aes128GcmSha256;
         let secret = [7u8; 32];
-        let plain: Vec<u8> = (0..700u32).map(|i| i as u8).collect();
+        let (ee, cert, cv, fin) = (vec![1u8; 6], vec![2u8; 230], vec![3u8; 72], vec![4u8; 36]);
+        let msgs = [&ee[..], &cert[..], &cv[..], &fin[..]];
 
-        let read_back = |shape: &[usize]| {
-            let mut wire = Vec::new();
-            let mut enc = RecordCipher::new(suite, &secret);
-            assert!(encrypt_shaped_flight(&mut enc, &plain, shape, &mut wire).unwrap());
+        // Decrypt `wire` and return each record's (ciphertext length, plaintext).
+        let read_back = |wire: &[u8]| {
             let mut dec = RecordCipher::new(suite, &secret);
-            let (mut lens, mut got, mut i) = (Vec::new(), Vec::new(), 0);
+            let (mut recs, mut i) = (Vec::new(), 0);
             while i < wire.len() {
                 let hdr: [u8; 5] = wire[i..i + 5].try_into().unwrap();
                 let rlen = u16::from_be_bytes([hdr[3], hdr[4]]) as usize;
                 let mut body = wire[i + 5..i + 5 + rlen].to_vec();
                 let (ty, n) = dec.decrypt_record_in_place(&hdr, &mut body).unwrap();
                 assert_eq!(ty, TLS_REC_HANDSHAKE);
-                assert!(n > 0, "empty handshake record");
-                got.extend_from_slice(&body[..n]);
-                lens.push(rlen);
+                recs.push((rlen, body[..n].to_vec()));
                 i += 5 + rlen;
             }
-            assert_eq!(got, plain);
-            lens
+            recs
         };
-        // Roomy, spilling over a record boundary, and with a small first record.
-        assert_eq!(read_back(&[4096]), [4096]);
-        assert_eq!(read_back(&[400, 400, 60]), [400, 400, 60]);
-        assert_eq!(read_back(&[40, 2500, 300]), [40, 2500, 300]);
-        // Filled by the first record: the later ones still carry a byte each.
-        assert_eq!(read_back(&[1200, 900, 60]), [1200, 900, 60]);
+        let shaped = |shape: &[usize]| {
+            let mut enc = RecordCipher::new(suite, &secret);
+            let mut wire = Vec::new();
+            let ok = encrypt_shaped_flight(&mut enc, &msgs, shape, &mut wire).unwrap();
+            assert_eq!(ok, !wire.is_empty());
+            assert_eq!(ok, enc.seq > 0);
+            ok.then(|| read_back(&wire))
+        };
 
-        // Does not fit, or would need an empty record: left to the caller.
-        let mut enc = RecordCipher::new(suite, &secret);
-        let mut wire = Vec::new();
-        assert!(!encrypt_shaped_flight(&mut enc, &plain, &[300, 300], &mut wire).unwrap());
-        assert!(!encrypt_shaped_flight(&mut enc, &plain, &[], &mut wire).unwrap());
-        assert!(!encrypt_shaped_flight(&mut enc, &plain, &[4096, 17], &mut wire).unwrap());
-        assert!(wire.is_empty());
-        assert_eq!(enc.seq, 0);
+        // One message per record, each padded to dest's length for that record.
+        let recs = shaped(&[36, 8268, 281, 69]).unwrap();
+        assert_eq!(recs, vec![(36, ee.clone()), (8268, cert.clone()), (281, cv.clone()), (69, fin.clone())]);
+        // Records dest sends after its Finished are not imitated.
+        assert_eq!(shaped(&[36, 8268, 281, 69, 300]).unwrap().len(), 4);
+        // Dest sends the whole flight as one record: so do we.
+        assert_eq!(shaped(&[4096]).unwrap(), vec![(4096, msgs.concat())]);
+
+        // Anything else is left to the caller rather than splitting a message:
+        // a record too small for its message, too few records, no room at all.
+        assert!(shaped(&[36, 200, 281, 69]).is_none());
+        assert!(shaped(&[400, 400, 60]).is_none());
+        assert!(shaped(&[300]).is_none());
+        assert!(shaped(&[]).is_none());
+        assert!(shaped(&[17, 8268, 281, 69]).is_none());
     }
 
     fn test_reality_cfg(sni: &str, dest: SocketAddr) -> (RealityConfig, [u8; 32], [u8; 8]) {
