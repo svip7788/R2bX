@@ -506,6 +506,31 @@ async fn anytls_v2_proxy_and_fallback_e2e() {
         );
     }
 
+    // 6c. A client that sends the password hash and the padding length as two
+    //     separate TLS records is still authenticated, not treated as a probe.
+    {
+        let tcp = TcpStream::connect(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), anytls_port))
+            .await
+            .unwrap();
+        let mut tls = connector.connect(server_name.clone(), tcp).await.unwrap();
+        tls.write_all(&Sha256::digest(user_uuid.as_bytes())).await.unwrap();
+        tls.flush().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let mut rest = 0u16.to_be_bytes().to_vec();
+        let settings = b"v=2\npadding-md5=deadbeef";
+        rest.push(4);
+        rest.extend_from_slice(&0u32.to_be_bytes());
+        rest.extend_from_slice(&(settings.len() as u16).to_be_bytes());
+        rest.extend_from_slice(settings);
+        tls.write_all(&rest).await.unwrap();
+        let mut hdr = [0u8; 7];
+        tokio::time::timeout(Duration::from_secs(3), tls.read_exact(&mut hdr))
+            .await
+            .expect("split auth header was not accepted")
+            .unwrap();
+        assert_eq!(hdr[0], 10, "expected cmdServerSettings");
+    }
+
     // 7. A probe shorter than the 34-byte auth header is forwarded as soon as it
     //    arrives, not after the handshake timeout.
     {

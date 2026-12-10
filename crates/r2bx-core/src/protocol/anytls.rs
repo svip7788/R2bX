@@ -223,10 +223,26 @@ where
     //    for the whole handshake timeout before reaching the fallback site.
     let mut head = [0u8; 34];
     let first = tokio::time::timeout(HANDSHAKE_TIMEOUT, reader.read(&mut head)).await;
-    let (read_n, silent) = match first {
+    let (mut read_n, silent) = match first {
         Ok(res) => (res?, false),
         Err(_) => (0, true),
     };
+
+    // The password alone decides, as in the reference, which reads the padding
+    // length separately afterwards. A client that writes the 32-byte hash and
+    // the rest as two records is a real client, not a short probe: wait for the
+    // two length bytes instead of sending it to the fallback site.
+    if (32..34).contains(&read_n) {
+        let hash: [u8; 32] = head[..32].try_into().unwrap();
+        if cfg.users.get_by_sha256(&hash).is_some() {
+            let rest = tokio::time::timeout(HANDSHAKE_TIMEOUT, reader.read_exact(&mut head[read_n..])).await;
+            if !matches!(rest, Ok(Ok(_))) {
+                close_tls(&mut wr).await;
+                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "short auth header"));
+            }
+            read_n = 34;
+        }
+    }
 
     if read_n < 34 {
         // A client that connects and says nothing goes to the fallback site too,
