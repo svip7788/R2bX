@@ -175,9 +175,12 @@ where
 /// `idle`.
 /// `stop` resolves when the stream must end (kick, session close, ...); it is
 /// polled in place, so no forwarding task is needed to combine several signals.
-/// `max_chunk` caps one read, for callers that frame each chunk and want
-/// header + chunk to fill exactly one TLS record. Each chunk starts with
-/// `headroom` zero bytes for that header, so framing needs no second buffer.
+/// Reads start at `min_chunk` bytes and grow to `max_chunk` once a read fills
+/// its buffer (a bulk transfer), dropping back when a read is small again: few
+/// large chunks for downloads, small buffers for interactive streams. Callers
+/// that frame each chunk pick sizes for which header + chunk fill whole TLS
+/// records. Each chunk starts with `headroom` zero bytes for that header, so
+/// framing needs no second buffer.
 #[allow(clippy::too_many_arguments)]
 pub async fn pump_tcp_readable<F, Fut, S>(
     reader: tokio::net::tcp::OwnedReadHalf,
@@ -187,6 +190,7 @@ pub async fn pump_tcp_readable<F, Fut, S>(
     idle: Duration,
     act: Arc<Activity>,
     headroom: usize,
+    min_chunk: usize,
     max_chunk: usize,
     mut on_chunk: F,
 ) -> io::Result<()>
@@ -200,6 +204,7 @@ where
     let idle_fut = act.idle(idle);
     tokio::pin!(idle_fut);
     tokio::pin!(stop);
+    let mut cur = min_chunk.min(max_chunk);
     loop {
         tokio::select! {
             biased;
@@ -208,13 +213,20 @@ where
             ready = reader.readable() => ready?,
         }
 
-        let mut chunk = Vec::with_capacity(headroom + max_chunk);
+        let mut chunk = Vec::with_capacity(headroom + cur);
         chunk.resize(headroom, 0);
-        let n = match reader.try_read_buf(&mut (&mut chunk).limit(max_chunk)) {
+        let n = match reader.try_read_buf(&mut (&mut chunk).limit(cur)) {
             Ok(0) => return Ok(()),
             Ok(n) => n,
             Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => continue,
             Err(e) => return Err(e),
+        };
+        cur = if n == cur {
+            max_chunk
+        } else if n <= min_chunk {
+            min_chunk.min(max_chunk)
+        } else {
+            cur
         };
 
         act.touch();

@@ -53,15 +53,19 @@ const MAX_FRAME_PAYLOAD: usize = 0xffff;
 /// 8 × ≤64 KiB (typically 8 × 16 KiB) instead of 64 × 64 KiB = 4 MiB, which with
 /// 1024 streams/session allowed ~4 GiB per session.
 const STREAM_QUEUE_FRAMES: usize = 8;
-/// Session downlink queue depth (frames). Every stream of a session feeds this
+/// Session downlink queue depth (frames; up to 64 KiB each in bulk). Every stream of a session feeds this
 /// one queue; 256 let a client slower than its targets park 4 MiB per session
 /// (16 MiB with 64 KiB UoT frames). The writer drains in batches, so a short
 /// queue costs no throughput, it only applies backpressure sooner.
 const SESSION_QUEUE_FRAMES: usize = 32;
-/// Downlink read size: frame header + payload fill exactly one TLS record. A full
-/// 16 KiB payload pushed the 7-byte header into a TLS record and syscall of its
-/// own, a fixed 29-byte record in front of every full-size one.
-const DOWNLINK_CHUNK: usize = 16 * 1024 - 7;
+/// Downlink read sizes: frame header + payload fill exactly one TLS record
+/// (interactive streams) or four (bulk transfers, once a read fills the small
+/// buffer). A 16 KiB payload would push the 7-byte header into a record of its
+/// own. Bulk frames match the reference's 64 KiB limit: with 16 KiB frames the
+/// client handled four times as many frames, and a client short of CPU (as
+/// phones often are) downloaded ~20% slower than from V2bX-pro.
+const DOWNLINK_CHUNK: usize = 16 * 1024 - FRAME_HEADER_LEN;
+const DOWNLINK_CHUNK_BULK: usize = 4 * 16 * 1024 - FRAME_HEADER_LEN;
 /// A stream whose queue stays full this long (target not reading) is reset so it
 /// can't freeze the shared session reader for every other stream.
 const STREAM_SEND_STALL: Duration = Duration::from_secs(30);
@@ -295,9 +299,13 @@ where
             let mut next = Some(frame);
             while let Some(f) = next.take() {
                 next = frame_rx.try_recv().ok();
-                let res = if batch.is_empty() && next.is_none() && f.cmd == FRAME_PREBUILT {
-                    // Nothing else queued and already in wire form: the buffer the
-                    // target socket was read into goes to TLS as is, one record.
+                let res = if batch.is_empty()
+                    && f.cmd == FRAME_PREBUILT
+                    && (next.is_none() || f.data.len() >= WRITE_BATCH)
+                {
+                    // Already in wire form, and nothing to batch it with (or a
+                    // full bulk frame): the buffer the target socket was read
+                    // into goes to TLS as is.
                     tokio::time::timeout(DEFAULT_CONN_IDLE, wr.write_all(&f.data)).await
                 } else {
                     append_frame(&mut batch, &f);
@@ -946,6 +954,7 @@ async fn run_stream_task(
         act,
         FRAME_HEADER_LEN,
         DOWNLINK_CHUNK,
+        DOWNLINK_CHUNK_BULK,
         |chunk: Vec<u8>| {
             // The chunk was read with room for the frame header in front of it,
             // so it becomes the frame, and later the TLS record, without a copy.
