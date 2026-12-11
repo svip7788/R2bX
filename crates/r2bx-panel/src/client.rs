@@ -513,6 +513,19 @@ impl PanelClient {
 pub fn parse_node_info(node_id: i64, node_type: &str, body: &[u8]) -> Result<NodeInfo> {
     let v: Value = serde_json::from_slice(body).context("parse node config json")?;
 
+    // VLESS and AnyTLS are served over plain TCP only. A ws / grpc / xhttp /
+    // httpupgrade node used to start as raw TCP anyway: up, but every client
+    // failed. Refuse it so the mistake shows in the log.
+    if matches!(node_type, "vless" | "anytls") {
+        let network = v.get("network").and_then(Value::as_str).unwrap_or("").trim();
+        if !matches!(network.to_ascii_lowercase().as_str(), "" | "tcp" | "raw") {
+            bail!(
+                "{node_type} node {node_id} uses transport {network:?}, which R2bX does not \
+                 support (only tcp); set the node's transport to tcp in the panel"
+            );
+        }
+    }
+
     let server_port = v
         .get("server_port")
         .and_then(|x| x.as_u64())
@@ -805,6 +818,20 @@ pub fn to_fx_map<V>(m: HashMap<i64, V>) -> FxHashMap<i64, V> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_tcp_transport_is_accepted_for_vless_and_anytls() {
+        let body = |net: &str| format!(r#"{{"server_port": 443, "network": {net}}}"#);
+        for ok in ["\"tcp\"", "\"raw\"", "null", "\"\""] {
+            assert!(parse_node_info(1, "vless", body(ok).as_bytes()).is_ok(), "{ok}");
+        }
+        for bad in ["\"ws\"", "\"grpc\"", "\"xhttp\""] {
+            let e = parse_node_info(1, "vless", body(bad).as_bytes()).unwrap_err();
+            assert!(e.to_string().contains("only tcp"), "{e}");
+            assert!(parse_node_info(1, "anytls", body(bad).as_bytes()).is_err());
+        }
+        assert!(parse_node_info(1, "hysteria2", body("\"ws\"").as_bytes()).is_ok());
+    }
 
     #[test]
     fn err_body_is_short_and_hides_the_token() {

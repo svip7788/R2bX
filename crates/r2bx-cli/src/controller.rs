@@ -196,7 +196,10 @@ async fn run_node_loop(
             *tick = tokio::time::interval_at(tokio::time::Instant::now() + new, new);
         }
     }
-    let mut report = ReportState::default();
+    let mut report = ReportState {
+        device_online_min_bytes: (cfg.options.device_online_min_traffic.max(0) as u64) * 1000,
+        ..ReportState::default()
+    };
     // The initial user list was fetched just before this loop started.
     let mut user_sync = UserSync { last_poll: Some(Instant::now()), ..UserSync::default() };
     let min_report_bytes = (cfg.options.min_report_traffic.max(0) as u64) * 1024;
@@ -269,10 +272,16 @@ async fn run_node_loop(
                 // their own timeouts would otherwise delay the final traffic flush
                 // past the stop timeout. (Dropping a GET mid-flight changes nothing.)
                 let Some(info_res) = or_shutdown(&shutdown, client.get_node_info()).await else { break };
-                if let Ok(Some(new_info)) = info_res {
-                    apply_node_update(&tag, &mut cfg, &mut cur_info, new_info, &engine, &limiter, &resync).await;
-                    retime(&mut push_interval, &mut push_tick, normalize_interval(cur_info.push_interval, 60));
-                    retime(&mut pull_interval, &mut pull_tick, normalize_interval(cur_info.pull_interval, 60));
+                match info_res {
+                    Ok(Some(new_info)) => {
+                        apply_node_update(&tag, &mut cfg, &mut cur_info, new_info, &engine, &limiter, &resync).await;
+                        retime(&mut push_interval, &mut push_tick, normalize_interval(cur_info.push_interval, 60));
+                        retime(&mut pull_interval, &mut pull_tick, normalize_interval(cur_info.pull_interval, 60));
+                    }
+                    Ok(None) => {}
+                    // E.g. the node was switched to a transport R2bX cannot serve:
+                    // it keeps running as before, and says why it ignores the change.
+                    Err(e) => warn!(tag, "node config not applied: {e:#}"),
                 }
                 // The WebSocket is fire-and-forget, and the panel pushes nothing for
                 // changes made by bulk SQL (a plan edit applied to all its users), so
@@ -510,6 +519,9 @@ async fn handle_ws_event(
         "speed.limit" => {
             if let Ok(d) = serde_json::from_value::<WSSpeedLimitData>(evt.data) {
                 for u in d.users {
+                    if limiter.is_dynamic_whitelisted(u.id) {
+                        continue;
+                    }
                     limiter.apply_dynamic_speed_limit(u.id, u.limit_speed, u.limit_time);
                 }
             }
@@ -569,7 +581,12 @@ async fn apply_node_update(
 
 fn apply_node_policies(limiter: &NodeLimiter, info: &NodeInfo, cfg: &NodeConfig) {
     limiter.update_rules(&info.rules);
-    limiter.update_dynamic_config(info.dynamic_speed_limit.clone());
+    // The panel's setting wins when it sends one; otherwise the local config's.
+    let dynamic = info
+        .dynamic_speed_limit
+        .clone()
+        .or_else(|| cfg.options.limit_config.local_dynamic());
+    limiter.update_dynamic_config(dynamic);
     limiter.update_egress(info.user_egress.as_ref());
     limiter.update_ip_watch(info.ip_watch.as_ref());
     if let Some(cl) = info.conn_limit {
@@ -595,6 +612,18 @@ fn apply_panel_cert_override(cfg: &mut NodeConfig, info: &NodeInfo) {
     }
 }
 
+/// `DeviceOnlineMinTraffic`: users that moved some traffic this cycle, but less
+/// than `min_bytes`, are left out of the online report (V2bX-pro: background
+/// keep-alives of an idle phone should not take a device slot). Users with no
+/// traffic at all this cycle are kept, as V2bX-pro does.
+fn drop_light_users(online: &mut HashMap<i64, Vec<String>>, traffic: &[UserTraffic], min_bytes: u64) {
+    for t in traffic {
+        if t.upload.saturating_add(t.download) < min_bytes {
+            online.remove(&t.uid);
+        }
+    }
+}
+
 /// What one node's report loop carries from cycle to cycle.
 struct ReportState {
     v2_supported: bool,
@@ -604,6 +633,9 @@ struct ReportState {
     /// The panel still holds a device list from this node that has not been
     /// replaced by an empty one.
     devices_on_panel: bool,
+    /// `DeviceOnlineMinTraffic` in bytes: a user whose traffic this cycle is
+    /// above zero but below it is not reported online (V2bX-pro semantics).
+    device_online_min_bytes: u64,
 }
 
 impl Default for ReportState {
@@ -612,6 +644,7 @@ impl Default for ReportState {
             v2_supported: true,
             restored: HashMap::new(),
             devices_on_panel: false,
+            device_online_min_bytes: 0,
         }
     }
 }
@@ -714,7 +747,10 @@ async fn report_cycle(
             );
         }
     };
-    let online: HashMap<i64, Vec<String>> = limiter.take_online_users();
+    let mut online: HashMap<i64, Vec<String>> = limiter.take_online_users();
+    if state.device_online_min_bytes > 0 && !online.is_empty() {
+        drop_light_users(&mut online, &traffic, state.device_online_min_bytes);
+    }
     let online_conns: HashMap<i64, usize> = limiter.snapshot_online_conns();
     if limiter.has_violations() {
         flush_violations(tag, client, limiter, deadline).await;
@@ -941,6 +977,20 @@ fn normalize_interval(d: Duration, fallback_secs: u64) -> Duration {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn light_users_are_not_reported_online() {
+        let mut online: HashMap<i64, Vec<String>> =
+            [(1, vec!["a".into()]), (2, vec!["b".into()]), (3, vec!["c".into()])].into();
+        let traffic = [
+            UserTraffic { uid: 1, upload: 100, download: 50 },
+            UserTraffic { uid: 2, upload: 150_000, download: 100_000 },
+        ];
+        drop_light_users(&mut online, &traffic, 200_000);
+        let mut kept: Vec<_> = online.keys().copied().collect();
+        kept.sort();
+        assert_eq!(kept, [2, 3]);
+    }
     use serde_json::json;
 
     fn ev(event: &str, data: serde_json::Value) -> WSEvent {

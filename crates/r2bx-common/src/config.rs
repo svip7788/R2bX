@@ -197,7 +197,8 @@ pub struct NodeOptions {
     pub send_ip: String,
     #[serde(rename = "DeviceOnlineMinTraffic", default = "default_device_online_min")]
     pub device_online_min_traffic: i64,
-    #[serde(rename = "MinReportTraffic", default)]
+    /// V2bX-pro spells it `ReportMinTraffic`.
+    #[serde(rename = "MinReportTraffic", alias = "ReportMinTraffic", default)]
     pub min_report_traffic: i64,
     #[serde(rename = "EnableProxyProtocol", default)]
     pub enable_proxy_protocol: bool,
@@ -271,16 +272,45 @@ pub struct LimitConfig {
     pub bt_ban_minutes: u64,
 }
 
+/// Node-local dynamic speed limit, used when the panel sends none (V2bX-pro
+/// `DynamicSpeedLimitConfig`; zero fields take its defaults).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct DynamicSpeedLimitConfig {
-    #[serde(rename = "Periodic", default)]
-    pub periodic: u64,
-    #[serde(rename = "Traffic", default)]
-    pub traffic: u64,
-    #[serde(rename = "SpeedLimit", default)]
-    pub speed_limit: u64,
-    #[serde(rename = "ExpireTime", default)]
-    pub expire_time: u64,
+    /// Time periods (UTC+8), e.g. `"20:00-24:00,00:00-02:00"`; empty = all day.
+    #[serde(rename = "DyLimitDuration", default)]
+    pub duration: String,
+    /// Averaging window in seconds (default 60).
+    #[serde(rename = "DyLimitTriggerTime", default)]
+    pub trigger_time: u64,
+    /// Trigger threshold in Mbps (default 100).
+    #[serde(rename = "DyLimitTriggerSpeed", default)]
+    pub trigger_speed: u64,
+    /// Limit applied once triggered, in Mbps (default 30).
+    #[serde(rename = "DyLimitSpeed", default)]
+    pub limit_speed: u64,
+    /// How long the limit lasts, in seconds (default 600).
+    #[serde(rename = "DyLimitTime", default)]
+    pub limit_time: u64,
+    /// Whitelisted user IDs, comma separated.
+    #[serde(rename = "DyLimitWhiteUserID", default)]
+    pub white_user_ids: String,
+}
+
+impl LimitConfig {
+    /// The local dynamic speed limit in the panel's shape, if turned on.
+    pub fn local_dynamic(&self) -> Option<crate::types::DynamicSpeedLimit> {
+        let c = &self.dynamic_speed_limit_config;
+        self.enable_dynamic_speed_limit.then(|| crate::types::DynamicSpeedLimit {
+            enable: true,
+            periods: c.duration.clone(),
+            trigger_time: c.trigger_time,
+            trigger_speed: c.trigger_speed,
+            limit_speed: c.limit_speed,
+            limit_time: c.limit_time,
+            white_user_ids: c.white_user_ids.clone(),
+            global: false,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -313,10 +343,22 @@ impl Conf {
     pub fn load_from_path(path: impl AsRef<Path>) -> Result<Self> {
         let raw = fs::read_to_string(path.as_ref())
             .with_context(|| format!("read config file {}", path.as_ref().display()))?;
-        let cleaned = strip_json_comments(&raw);
-        let conf: Conf = serde_json::from_str(&cleaned)
-            .with_context(|| format!("parse config file {}", path.as_ref().display()))?;
-        Ok(conf)
+        Self::parse(&raw).with_context(|| format!("parse config file {}", path.as_ref().display()))
+    }
+
+    /// Parse a config file's text, accepting V2bX-pro's node layouts too:
+    /// `Include` (a local file holding the node), nested `ApiConfig` / `Options`
+    /// blocks, and `NodeID` as a list or a `"1,2"` string (one node per ID).
+    pub fn parse(raw: &str) -> Result<Self> {
+        let mut v: serde_json::Value = serde_json::from_str(&strip_json_comments(raw))?;
+        if let Some(nodes) = v.get_mut("Nodes").and_then(|n| n.as_array_mut()) {
+            let mut out = Vec::with_capacity(nodes.len());
+            for (i, node) in std::mem::take(nodes).into_iter().enumerate() {
+                out.extend(expand_legacy_node(node).with_context(|| format!("Nodes[{i}]"))?);
+            }
+            *nodes = out;
+        }
+        Ok(serde_json::from_value(v)?)
     }
 
     /// Return all enabled machine configs, deduplicated by normalized APIHost.
@@ -347,6 +389,77 @@ impl Conf {
     }
 }
 
+/// One V2bX-pro style node entry → R2bX's flat node entries.
+fn expand_legacy_node(mut node: serde_json::Value) -> Result<Vec<serde_json::Value>> {
+    use serde_json::Value;
+    if let Some(inc) = node.get("Include").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
+        let inc = inc.trim().to_string();
+        anyhow::ensure!(
+            !inc.starts_with("http://") && !inc.starts_with("https://"),
+            "Include from a URL is not supported; download {inc} and include the local file"
+        );
+        let raw = fs::read_to_string(&inc).with_context(|| format!("read Include file {inc}"))?;
+        node = serde_json::from_str(&strip_json_comments(&raw))
+            .with_context(|| format!("parse Include file {inc}"))?;
+    }
+    let Value::Object(mut map) = node else {
+        anyhow::bail!("a node must be a JSON object");
+    };
+    // V2bX-pro: a nested block, when present, is used instead of the top level.
+    for block in ["ApiConfig", "Options"] {
+        if let Some(Value::Object(inner)) = map.remove(block) {
+            map.extend(inner);
+        }
+    }
+    let ids = match map.get("NodeID") {
+        None | Some(Value::Null) => return Ok(vec![Value::Object(map)]),
+        Some(id) => node_ids(id)?,
+    };
+    if ids.len() == 1 {
+        map.insert("NodeID".into(), ids[0].into());
+        return Ok(vec![Value::Object(map)]);
+    }
+    Ok(ids
+        .into_iter()
+        .map(|id| {
+            let mut m = map.clone();
+            m.insert("NodeID".into(), id.into());
+            Value::Object(m)
+        })
+        .collect())
+}
+
+/// `NodeID` as a number, a `"1,2"` string or a list of either.
+fn node_ids(v: &serde_json::Value) -> Result<Vec<i64>> {
+    use serde_json::Value;
+    let mut ids = Vec::new();
+    fn collect(v: &Value, ids: &mut Vec<i64>) -> Result<()> {
+        match v {
+            Value::Number(n) => ids.push(n.as_i64().with_context(|| format!("bad NodeID {n}"))?),
+            Value::String(s) => {
+                for part in s.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+                    ids.push(part.parse().with_context(|| format!("bad NodeID {part:?}"))?);
+                }
+            }
+            Value::Array(a) => {
+                for x in a {
+                    collect(x, ids)?;
+                }
+            }
+            other => anyhow::bail!("unsupported NodeID {other}"),
+        }
+        Ok(())
+    }
+    collect(v, &mut ids)?;
+    let mut seen = HashSet::new();
+    for &id in &ids {
+        anyhow::ensure!(id > 0, "invalid NodeID {id}");
+        anyhow::ensure!(seen.insert(id), "duplicate NodeID {id}");
+    }
+    anyhow::ensure!(!ids.is_empty(), "empty NodeID");
+    Ok(ids)
+}
+
 /// Supported Rust-engine protocols (strictly AnyTLS, Hysteria2, VLESS).
 pub fn normalize_supported_node_type(t: &str) -> Option<&'static str> {
     match t.trim().to_ascii_lowercase().as_str() {
@@ -373,82 +486,72 @@ fn merge_json(dst: &mut serde_json::Value, src: &serde_json::Value) {
 }
 
 /// Strip `//` and `/* */` comments and trailing commas for JSON5 compatibility.
+///
+/// Works on bytes and only ever drops ASCII, so multi-byte UTF-8 inside strings
+/// (Chinese remarks, node names) passes through intact.
 pub fn strip_json_comments(input: &str) -> String {
     let bytes = input.as_bytes();
-    let mut out = String::with_capacity(input.len());
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
     let mut i = 0;
     let mut in_str = false;
     while i < bytes.len() {
+        let b = bytes[i];
         if in_str {
-            let c = bytes[i] as char;
-            out.push(c);
-            if c == '\\' && i + 1 < bytes.len() {
+            out.push(b);
+            if b == b'\\' && i + 1 < bytes.len() {
                 i += 1;
-                out.push(bytes[i] as char);
-            } else if c == '"' {
+                out.push(bytes[i]);
+            } else if b == b'"' {
                 in_str = false;
             }
             i += 1;
-            continue;
-        }
-        if bytes[i] == b'"' {
+        } else if b == b'"' {
             in_str = true;
-            out.push('"');
+            out.push(b);
             i += 1;
-        } else if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
-            i += 2;
+        } else if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
             while i < bytes.len() && bytes[i] != b'\n' {
                 i += 1;
             }
-        } else if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+        } else if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
             i += 2;
             while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
                 i += 1;
             }
             i = (i + 2).min(bytes.len());
+        } else if b == b',' {
+            // Trailing comma before `}` / `]` (comments already gone to the left;
+            // look past whitespace and comments to the right).
+            let mut k = i + 1;
+            loop {
+                while k < bytes.len() && bytes[k].is_ascii_whitespace() {
+                    k += 1;
+                }
+                if bytes.get(k) == Some(&b'/') && bytes.get(k + 1) == Some(&b'/') {
+                    while k < bytes.len() && bytes[k] != b'\n' {
+                        k += 1;
+                    }
+                } else if bytes.get(k) == Some(&b'/') && bytes.get(k + 1) == Some(&b'*') {
+                    k += 2;
+                    while k + 1 < bytes.len() && !(bytes[k] == b'*' && bytes[k + 1] == b'/') {
+                        k += 1;
+                    }
+                    k = (k + 2).min(bytes.len());
+                } else {
+                    break;
+                }
+            }
+            if !matches!(bytes.get(k), Some(b'}') | Some(b']')) {
+                out.push(b',');
+            }
+            i += 1;
         } else {
-            out.push(bytes[i] as char);
+            out.push(b);
             i += 1;
         }
     }
-    // Strip trailing commas before `}` or `]`.
-    let ob = out.as_bytes();
-    let mut clean = String::with_capacity(out.len());
-    let mut j = 0;
-    in_str = false;
-    while j < ob.len() {
-        if in_str {
-            clean.push(ob[j] as char);
-            if ob[j] == b'\\' && j + 1 < ob.len() {
-                j += 1;
-                clean.push(ob[j] as char);
-            } else if ob[j] == b'"' {
-                in_str = false;
-            }
-            j += 1;
-            continue;
-        }
-        if ob[j] == b'"' {
-            in_str = true;
-            clean.push('"');
-            j += 1;
-        } else if ob[j] == b',' {
-            let mut k = j + 1;
-            while k < ob.len() && ob[k].is_ascii_whitespace() {
-                k += 1;
-            }
-            if k < ob.len() && (ob[k] == b'}' || ob[k] == b']') {
-                j += 1;
-                continue;
-            }
-            clean.push(',');
-            j += 1;
-        } else {
-            clean.push(ob[j] as char);
-            j += 1;
-        }
-    }
-    clean
+    // Only ASCII bytes outside strings were dropped, so this stays valid UTF-8.
+    String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
 }
 
 #[cfg(test)]
@@ -462,6 +565,49 @@ mod tests {
         assert!(NodeOptions::default().allow_quic);
         let o: NodeOptions = serde_json::from_str(r#"{"AllowQUIC": false}"#).unwrap();
         assert!(!o.allow_quic);
+    }
+
+    #[test]
+    fn v2bx_pro_node_layouts_are_accepted() {
+        let raw = r#"{"Nodes": [
+            {"ApiHost": "http://p", "ApiKey": "k", "NodeType": "vless", "NodeID": "3, 5",
+             "ReportMinTraffic": 7},
+            {"ApiConfig": {"ApiHost": "http://p", "ApiKey": "k", "NodeType": "anytls", "NodeID": [8]},
+             "Options": {"ListenIP": "::", "DeviceOnlineMinTraffic": 50}},
+            {"ApiHost": "http://p", "ApiKey": "k", "NodeType": "hysteria2", "NodeID": 9},
+        ]}"#;
+        let c = Conf::parse(raw).unwrap();
+        let ids: Vec<_> = c.nodes.iter().map(|n| (n.api.node_id, n.api.node_type.as_str())).collect();
+        assert_eq!(ids, [(3, "vless"), (5, "vless"), (8, "anytls"), (9, "hysteria2")]);
+        assert_eq!(c.nodes[1].options.min_report_traffic, 7);
+        assert_eq!(c.nodes[2].options.listen_ip, "::");
+        assert_eq!(c.nodes[2].options.device_online_min_traffic, 50);
+        assert!(Conf::parse(r#"{"Nodes": [{"NodeID": "1,1"}]}"#).is_err());
+        assert!(Conf::parse(r#"{"Nodes": [{"NodeID": [0]}]}"#).is_err());
+    }
+
+    #[test]
+    fn local_dynamic_speed_limit_uses_v2bx_pro_keys() {
+        let l: LimitConfig = serde_json::from_str(
+            r#"{"EnableDynamicSpeedLimit": true, "DynamicSpeedLimitConfig": {
+                "DyLimitDuration": "20:00-24:00", "DyLimitTriggerSpeed": 80,
+                "DyLimitSpeed": 20, "DyLimitWhiteUserID": "1,2"}}"#,
+        )
+        .unwrap();
+        let d = l.local_dynamic().unwrap();
+        assert!(d.enable && !d.global);
+        assert_eq!((d.periods.as_str(), d.trigger_speed, d.limit_speed), ("20:00-24:00", 80, 20));
+        assert_eq!(d.white_user_ids, "1,2");
+        assert!(LimitConfig::default().local_dynamic().is_none());
+    }
+
+    #[test]
+    fn comment_stripping_keeps_utf8_and_slashes_in_strings() {
+        let raw = "{\"Name\": \"香港节点 // 不是注释\", /* c */ \"Url\": \"http://a/b\", // x\n \"E\": \"\\\"q\\\"\",\n // tail\n}";
+        let v: serde_json::Value = serde_json::from_str(&strip_json_comments(raw)).unwrap();
+        assert_eq!(v["Name"], "香港节点 // 不是注释");
+        assert_eq!(v["Url"], "http://a/b");
+        assert_eq!(v["E"], "\"q\"");
     }
 
     #[test]

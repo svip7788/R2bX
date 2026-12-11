@@ -393,6 +393,16 @@ impl NodeLimiter {
         self.allow_bt.load(Ordering::Relaxed)
     }
 
+    /// On the dynamic speed limit's whitelist (`white_user_ids`): such users are
+    /// never throttled by it, whether the node or the panel (`speed.limit`) judges.
+    pub fn is_dynamic_whitelisted(&self, uid: i64) -> bool {
+        self.dynamic_cfg.read().as_ref().is_some_and(|c| {
+            c.white_user_ids
+                .split(',')
+                .any(|s| s.trim().parse::<i64>().ok() == Some(uid))
+        })
+    }
+
     pub fn update_dynamic_config(&self, cfg: Option<DynamicSpeedLimit>) {
         *self.dynamic_cfg.write() = cfg;
     }
@@ -1676,6 +1686,24 @@ mod tests {
         assert!(seat.1.is_cancelled());
         // User 6 is refused under strict both times: nothing changed for it.
         assert!(!other.1.is_cancelled());
+    }
+
+    #[test]
+    fn dynamic_whitelist_lookup() {
+        let l = NodeLimiter::new(&LimitConfig::default());
+        assert!(!l.is_dynamic_whitelisted(7));
+        l.update_dynamic_config(Some(DynamicSpeedLimit {
+            enable: true,
+            periods: String::new(),
+            trigger_time: 0,
+            trigger_speed: 0,
+            limit_speed: 0,
+            limit_time: 0,
+            white_user_ids: "3, 7,x".into(),
+            global: true,
+        }));
+        assert!(l.is_dynamic_whitelisted(7) && l.is_dynamic_whitelisted(3));
+        assert!(!l.is_dynamic_whitelisted(4));
     }
 
     #[test]
