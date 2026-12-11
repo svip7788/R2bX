@@ -1082,42 +1082,14 @@ pub(crate) async fn quic_sni_route(
             QuicSniRoute::To(addr)
         }
     };
-    if !crate::quic_probe::checked_port(client_addr.port()) {
-        return node.map_or(QuicSniRoute::AsIs, route);
-    }
-    let src = dial_cfg.send_ip;
-    // The node's answer first: an unlock that carries QUIC keeps it.
-    if let Some(addr) = node
-        && crate::quic_probe::answers_quic(addr, src).await
-    {
-        return route(addr);
-    }
-    // Unlock DNS points the name at an SNI proxy that relays TCP only (and
-    // client DNS is answered by it too). QUIC sent there is lost, and apps such
-    // as YouTube keep waiting on it rather than moving to TCP. Send it where the
-    // name really is instead, as V2bX-pro's clients (public DNS) do; TCP still
-    // goes through the unlock.
-    if node.is_none_or(|a| normalize_ip(a.ip()) != normalize_ip(client_addr.ip()))
-        && crate::quic_probe::answers_quic(client_addr, src).await
-    {
-        return QuicSniRoute::AsIs;
-    }
-    for server in PUBLIC_DNS {
-        let Ok(public) = resolve_dest_via(&named, dial_cfg, Some(server)).await else { continue };
-        if Some(public) != node && crate::quic_probe::answers_quic(public, src).await {
-            tracing::debug!("QUIC for {sni} sent to {public}: {node:?} does not answer QUIC");
-            return route(public);
-        }
-        break;
-    }
-    // Nowhere answers: as resolved; the client is told to use TCP (see `quic_probe`).
+    // Always the node's answer, even when an unlock SNI proxy there takes no
+    // QUIC: sent anywhere else, QUIC leaves from the node's own IP and loses
+    // the unlock (Google rates some node IPs as China: Gemini / Antigravity
+    // refuse them). A dead address gets the client a Version Negotiation
+    // instead ([`OutUdp::send_direct`]), so it moves to TCP, which the proxy
+    // carries.
     node.map_or(QuicSniRoute::AsIs, route)
 }
-
-/// Resolvers that give a name's real address when the node's (unlock) DNS
-/// points it at a proxy. DoH first: plain port 53 may itself be redirected to
-/// the datacenter's resolver.
-const PUBLIC_DNS: [&str; 2] = ["https://8.8.8.8/dns-query", "1.1.1.1"];
 
 /// QUIC sniffing for a single-destination UDP session (plain VLESS UDP): the
 /// first packets wait until the SNI is read, then the session goes on to the
@@ -1716,6 +1688,7 @@ mod tests {
                 });
             }
         });
+        let _lock = crate::dns_hijack::TEST_NAMESERVER_LOCK.lock().await;
         crate::dns_hijack::set_test_nameserver(Some(ns));
         // Used once it has answered a health check.
         assert!(crate::dns_hijack::check(ns, crate::dns_hijack::Proto::Udp).await);
@@ -1953,6 +1926,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn quic_stays_on_the_unlock_and_moves_to_tcp_when_it_takes_no_quic() {
+        use r2bx_common::config::LimitConfig;
+        // The node resolves the SNI to an unlock SNI proxy that takes no QUIC.
+        // The client resolved it elsewhere (its own DNS): sending QUIC there
+        // would leave from the node's IP and lose the unlock, so the client is
+        // told to use TCP instead.
+        let (mut router, mut rx, flight, server) = quic_setup("localhost").await;
+        let port = server.local_addr().unwrap().port();
+        crate::quic_probe::check_port_in_tests(port);
+        let limiter = NodeLimiter::new(&LimitConfig::default());
+        let cfg = DialConfig::default();
+        let (done, cancel, act) = (Arc::new(Cancel::new()), Arc::new(Cancel::new()), Activity::new());
+        let client_dest = Destination::udp(Host::Ip("203.0.113.9".parse().unwrap()), port);
+        let initial = &flight[0];
+        let dl = initial[5] as usize;
+        let scid = initial[7 + dl..7 + dl + initial[6 + dl] as usize].to_vec();
+        for d in &flight {
+            router.send(&client_dest, d, &limiter, &cfg, &done, &cancel, &act).await;
+        }
+        let (src, vn) = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+            .await
+            .expect("client told to drop QUIC")
+            .unwrap();
+        assert_eq!(src, client_dest, "from the address the client used");
+        assert_eq!(&vn[1..5], &[0, 0, 0, 0], "Version Negotiation");
+        assert_eq!(&vn[6..6 + scid.len()], scid.as_slice());
+        router.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn quic_whose_sni_is_proxied_falls_back_to_tcp() {
         use r2bx_common::config::LimitConfig;
         use r2bx_common::types::{NodeRules, RelayRule};
@@ -2061,46 +2064,6 @@ mod tests {
         tr.send_dest(&dest, b"\x40short-header").await.unwrap();
         let (n, _) = tokio::time::timeout(Duration::from_secs(1), silent.recv_from(&mut seen)).await.unwrap().unwrap();
         assert_eq!(&seen[..n], b"\x40short-header");
-    }
-
-    #[tokio::test]
-    async fn quic_skips_an_unlock_address_that_does_not_answer_it() {
-        use r2bx_common::config::LimitConfig;
-        // The node resolves "localhost" to 127.0.0.1 (ForceIPv4): an SNI proxy
-        // there takes UDP and answers nothing. The client sent to [::1], a real
-        // QUIC server on the same port.
-        let (silent, server) = loop {
-            let silent = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-            let port = silent.local_addr().unwrap().port();
-            if let Ok(s) = std::net::UdpSocket::bind(("::1", port)) {
-                drop(s);
-                break (silent, quic_server_on(SocketAddr::new("::1".parse().unwrap(), port)).await);
-            }
-        };
-        let limiter = NodeLimiter::new(&LimitConfig::default());
-        let cfg = DialConfig::default();
-        let client_addr = server.0;
-        match quic_sni_route("localhost", client_addr, &limiter, &cfg).await {
-            QuicSniRoute::AsIs => {}
-            QuicSniRoute::To(a) => panic!("sent to {a}, which does not answer QUIC"),
-            QuicSniRoute::Drop => panic!("not proxied"),
-        }
-        // A node answer that does answer QUIC still wins (unlocks carrying QUIC).
-        drop(silent);
-        let (alive, _rx) = loop {
-            let probe = UdpSocket::bind("[::1]:0").await.unwrap();
-            let port = probe.local_addr().unwrap().port();
-            drop(probe);
-            if std::net::UdpSocket::bind(("127.0.0.1", port)).is_ok() {
-                break quic_server_on(SocketAddr::new("127.0.0.1".parse().unwrap(), port)).await;
-            }
-        };
-        let client = SocketAddr::new("::1".parse().unwrap(), alive.port());
-        crate::quic_probe::check_port_in_tests(alive.port());
-        assert!(matches!(
-            quic_sni_route("localhost", client, &limiter, &cfg).await,
-            QuicSniRoute::To(a) if a == alive
-        ));
     }
 
     #[tokio::test]

@@ -41,6 +41,10 @@ static NAMESERVER: LazyLock<Mutex<Cached>> = LazyLock::new(Mutex::default);
 #[cfg(test)]
 static TEST_NAMESERVER: Mutex<Option<SocketAddr>> = Mutex::new(None);
 
+/// Held by tests that set the nameserver, which is shared.
+#[cfg(test)]
+pub(crate) static TEST_NAMESERVER_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// Point hijacked queries at `ns` instead of `/etc/resolv.conf` (tests).
 #[cfg(test)]
 pub(crate) fn set_test_nameserver(ns: Option<SocketAddr>) {
@@ -230,15 +234,110 @@ async fn probe_tcp(ns: SocketAddr) -> bool {
     matches!(tokio::time::timeout(PROBE_TIMEOUT, exchange).await, Ok(Some(true)))
 }
 
-/// A TCP connection to the node's resolver for a client's DNS over TCP, or
-/// `None` when that should go where the client sent it ([`usable_nameserver`]).
+/// A connection that answers a client's DNS over TCP from the node's resolver,
+/// or `None` when the query should go where the client sent it.
+///
+/// Unlocks need the node's answers, for AI services and streaming above all.
+/// A resolver that takes TCP is dialed. One that answers UDP only (common for
+/// unlock DNS) is reached through [`bridge`]: the client's TCP queries are
+/// carried to it over UDP. Only a resolver that answers neither is bypassed.
 pub async fn dial_tcp() -> Option<tokio::net::TcpStream> {
-    let ns = usable_nameserver(Proto::Tcp)?;
-    match tokio::time::timeout(PROBE_TIMEOUT, crate::outbound::dial_tcp_addr(ns, None)).await {
-        Ok(Ok(conn)) => Some(conn),
-        _ => {
-            mark_bad(ns, Proto::Tcp);
+    if let Some(ns) = usable_nameserver(Proto::Tcp) {
+        match tokio::time::timeout(PROBE_TIMEOUT, crate::outbound::dial_tcp_addr(ns, None)).await {
+            Ok(Ok(conn)) => return Some(conn),
+            _ => mark_bad(ns, Proto::Tcp),
+        }
+    }
+    usable_nameserver(Proto::Udp)?;
+    for _ in 0..2 {
+        let addr = bridge().await?;
+        if let Ok(conn) = tokio::net::TcpStream::connect(addr).await {
+            let _ = conn.set_nodelay(true);
+            return Some(conn);
+        }
+        // Gone with the runtime that started it (tests): start another.
+        BRIDGE.lock().take_if(|a| *a == addr);
+    }
+    None
+}
+
+/// A TCP connection to the bridge that waits longer than this for a query is closed.
+const BRIDGE_IDLE: Duration = Duration::from_secs(30);
+/// Longest wait for the resolver's answer to one query.
+const BRIDGE_ANSWER: Duration = Duration::from_secs(5);
+
+static BRIDGE: Mutex<Option<SocketAddr>> = Mutex::new(None);
+
+/// Loopback DNS-over-TCP server that asks the node's resolver over UDP.
+async fn bridge() -> Option<SocketAddr> {
+    if let Some(addr) = *BRIDGE.lock() {
+        return Some(addr);
+    }
+    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.ok()?;
+    let addr = listener.local_addr().ok()?;
+    {
+        let mut slot = BRIDGE.lock();
+        if let Some(other) = *slot {
+            return Some(other); // another task started one meanwhile
+        }
+        *slot = Some(addr);
+    }
+    tokio::spawn(async move {
+        while let Ok((conn, _)) = listener.accept().await {
+            tokio::spawn(bridge_conn(conn));
+        }
+    });
+    Some(addr)
+}
+
+/// Serve one client connection: each length-prefixed query is sent over UDP,
+/// its answer written back in the same framing. Queries are answered in turn.
+async fn bridge_conn(conn: tokio::net::TcpStream) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (mut rd, mut wr) = conn.into_split();
+    let mut sock: Option<(SocketAddr, UdpSocket)> = None;
+    let mut buf = vec![0u8; 65535];
+    loop {
+        let Ok(Ok(len)) = tokio::time::timeout(BRIDGE_IDLE, rd.read_u16()).await else { return };
+        let mut q = vec![0u8; len as usize];
+        if q.len() < 12 || rd.read_exact(&mut q).await.is_err() {
+            return;
+        }
+        let Some(ns) = nameserver() else { return };
+        if sock.as_ref().is_none_or(|(a, _)| *a != ns) {
+            let local: SocketAddr =
+                if ns.is_ipv4() { (Ipv4Addr::UNSPECIFIED, 0).into() } else { (Ipv6Addr::UNSPECIFIED, 0).into() };
+            let Ok(s) = UdpSocket::bind(local).await else { return };
+            if s.connect(ns).await.is_err() {
+                return;
+            }
+            sock = Some((ns, s));
+        }
+        let (_, udp) = sock.as_ref().unwrap();
+        let id = dns_id(&q);
+        let ask = async {
+            // Sent again once in case a datagram is lost.
+            for wait in [BRIDGE_ANSWER / 3, BRIDGE_ANSWER] {
+                udp.send(&q).await.ok()?;
+                let until = tokio::time::Instant::now() + wait;
+                while let Ok(r) = tokio::time::timeout_at(until, udp.recv(&mut buf)).await {
+                    let n = r.ok()?;
+                    if n >= 12 && dns_id(&buf[..n]) == id {
+                        return Some(n);
+                    }
+                }
+            }
             None
+        };
+        let Some(n) = ask.await else {
+            mark_bad(ns, Proto::Udp);
+            return;
+        };
+        let mut out = Vec::with_capacity(n + 2);
+        out.extend_from_slice(&(n as u16).to_be_bytes());
+        out.extend_from_slice(&buf[..n]);
+        if wr.write_all(&out).await.is_err() {
+            return;
         }
     }
 }
@@ -387,6 +486,34 @@ mod tests {
         // A failure seen in use stops it at once.
         mark_bad(both, Proto::Tcp);
         assert!(!HEALTH.lock()[&(both, Proto::Tcp)].good);
+    }
+
+    #[tokio::test]
+    async fn tcp_queries_reach_a_udp_only_resolver_over_udp() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let _lock = TEST_NAMESERVER_LOCK.lock().await;
+        let ns = resolver(true, false).await;
+        set_test_nameserver(Some(ns));
+        assert!(check(ns, Proto::Udp).await);
+        assert!(!check(ns, Proto::Tcp).await);
+        let mut conn = dial_tcp().await.expect("bridged to the resolver");
+        // Two queries on one connection, answered in turn.
+        for id in [0x1111u16, 0x2222] {
+            let q = health_query(id);
+            conn.write_all(&(q.len() as u16).to_be_bytes()).await.unwrap();
+            conn.write_all(&q).await.unwrap();
+            let len = conn.read_u16().await.unwrap() as usize;
+            let mut r = vec![0u8; len];
+            conn.read_exact(&mut r).await.unwrap();
+            assert!(is_answer(&r, id));
+        }
+        // Answers neither: the client's own server is used.
+        let silent = resolver(false, false).await;
+        set_test_nameserver(Some(silent));
+        assert!(!check(silent, Proto::Udp).await);
+        assert!(!check(silent, Proto::Tcp).await);
+        assert!(dial_tcp().await.is_none());
+        set_test_nameserver(None);
     }
 
     #[tokio::test]

@@ -90,17 +90,6 @@ impl Probe {
     }
 }
 
-/// Whether `target` answers QUIC: the cached verdict, else a probe (at most
-/// [`PROBE_TIMEOUT`], shared with anyone else asking meanwhile).
-pub async fn answers_quic(target: SocketAddr, src: Option<IpAddr>) -> bool {
-    let target = SocketAddr::new(r2bx_common::addr::normalize_ip(target.ip()), target.port());
-    match known(target) {
-        Known::Alive => true,
-        Known::Dead => false,
-        Known::Unknown(p) => p.wait(src).await,
-    }
-}
-
 /// The cached verdict for `target`, or the probe that will give it.
 pub fn known(target: SocketAddr) -> Known {
     let mut map = CACHE.lock();
