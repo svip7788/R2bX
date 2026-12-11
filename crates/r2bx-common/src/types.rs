@@ -232,6 +232,18 @@ pub struct NodeInfo {
     pub protocol: ProtocolConfig,
 }
 
+impl NodeInfo {
+    /// The name clients ask for (panel `server_name`, else `host`): what a
+    /// self-signed certificate is issued for, as V2bX-pro does.
+    pub fn tls_server_name(&self) -> &str {
+        match &self.protocol {
+            ProtocolConfig::AnyTls(c) => &c.server_name,
+            ProtocolConfig::Hysteria2(c) => &c.server_name,
+            ProtocolConfig::Vless(c) => &c.tls_settings.server_name,
+        }
+    }
+}
+
 fn de_string_or_int<'de, D>(deserializer: D) -> Result<String, D::Error>
 where
     D: serde::Deserializer<'de>,

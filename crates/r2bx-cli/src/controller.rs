@@ -610,6 +610,10 @@ fn apply_panel_cert_override(cfg: &mut NodeConfig, info: &NodeInfo) {
         }
         cfg.options.cert_config.reject_unknown_sni = pc.reject_unknown_sni;
     }
+    let cc = &mut cfg.options.cert_config;
+    if cc.cert_mode == "self" && cc.cert_domain.trim().is_empty() {
+        cc.cert_domain = info.tls_server_name().to_string();
+    }
 }
 
 /// `DeviceOnlineMinTraffic`: users that moved some traffic this cycle, but less

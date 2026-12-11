@@ -1505,6 +1505,7 @@ name = "r2bx-core"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "arc-swap",
  "aws-lc-rs",
  "base64 0.22.1",
  "blake2",
@@ -1524,10 +1525,12 @@ dependencies = [
  "rustc-hash",
  "rustls",
  "rustls-pemfile",
+ "rustls-webpki",
  "serde_json",
  "sha2",
  "shadowsocks",
  "socket2 0.5.10",
+ "time",
  "tokio",
  "tokio-rustls",
  "tracing",

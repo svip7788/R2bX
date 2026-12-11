@@ -530,9 +530,12 @@ pub fn parse_node_info(node_id: i64, node_type: &str, body: &[u8]) -> Result<Nod
         .get("server_port")
         .and_then(|x| x.as_u64())
         .unwrap_or(0) as u16;
-    let server_name = v
-        .get("server_name")
-        .and_then(|x| x.as_str())
+    // AnyTLS / Hysteria2: the name a self-signed certificate is issued for
+    // (V2bX-pro: `server_name`, else `host`).
+    let server_name = ["server_name", "host"]
+        .iter()
+        .filter_map(|k| v.get(*k).and_then(|x| x.as_str()).map(str::trim))
+        .find(|s| !s.is_empty())
         .unwrap_or("")
         .to_string();
 

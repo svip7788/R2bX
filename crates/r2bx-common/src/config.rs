@@ -7,6 +7,43 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 
 pub const MACHINE_ASSET_DIR: &str = "/etc/R2bX/";
+/// Where V2bX-pro keeps machine-mode node certificates (`{prefix}node{id}.crt`).
+pub const V2BX_CERT_DIR: &str = "/etc/V2bX/cert/";
+
+/// Taking over a node from V2bX-pro: copy its self-signed certificate rather
+/// than issue a new one, so clients that pinned it keep connecting. Only when
+/// this node has no certificate of its own yet.
+pub fn adopt_v2bx_cert(src_cert: &str, src_key: &str, dst_cert: &str, dst_key: &str) -> bool {
+    if Path::new(dst_cert).exists() || Path::new(dst_key).exists() {
+        return false;
+    }
+    let (Ok(cert), Ok(key)) = (fs::read(src_cert), fs::read(src_key)) else {
+        return false;
+    };
+    let write = || -> std::io::Result<()> {
+        if let Some(dir) = Path::new(dst_cert).parent() {
+            fs::create_dir_all(dir)?;
+        }
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+        std::io::Write::write_all(&mut opts.open(dst_key)?, &key)?;
+        fs::write(dst_cert, &cert)
+    };
+    match write() {
+        Ok(()) => {
+            tracing::info!(from = src_cert, to = dst_cert, "reusing V2bX-pro's certificate for this node");
+            true
+        }
+        Err(e) => {
+            let _ = fs::remove_file(dst_key);
+            let _ = fs::remove_file(dst_cert);
+            tracing::warn!(from = src_cert, "copy V2bX-pro certificate: {e}");
+            false
+        }
+    }
+}
 
 static ALLOW_CUSTOM_DNS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -120,6 +157,10 @@ impl MachineConfig {
         let cert_mode = if need_cert { "self" } else { "none" };
         let cert_file = format!("{MACHINE_ASSET_DIR}{}node-{node_id}.crt", self.cert_prefix);
         let key_file = format!("{MACHINE_ASSET_DIR}{}node-{node_id}.key", self.cert_prefix);
+        if need_cert {
+            let legacy = format!("{V2BX_CERT_DIR}{}node{node_id}", self.cert_prefix);
+            adopt_v2bx_cert(&format!("{legacy}.crt"), &format!("{legacy}.key"), &cert_file, &key_file);
+        }
 
         let mut options = NodeOptions {
             listen_ip: "0.0.0.0".to_string(),
@@ -127,7 +168,7 @@ impl MachineConfig {
             enable_proxy_protocol: proxy_protocol,
             cert_config: CertConfig {
                 cert_mode: cert_mode.to_string(),
-                cert_domain: "localhost".to_string(),
+                cert_domain: String::new(),
                 cert_file,
                 key_file,
                 ..CertConfig::default()
@@ -335,8 +376,10 @@ fn default_cert_mode() -> String {
     "none".to_string()
 }
 
+/// Empty: a self-signed certificate is issued for the panel's `server_name`
+/// (else `host`, else `localhost`), as V2bX-pro does.
 fn default_cert_domain() -> String {
-    "node1.test.com".to_string()
+    String::new()
 }
 
 impl Conf {
@@ -565,6 +608,30 @@ mod tests {
         assert!(NodeOptions::default().allow_quic);
         let o: NodeOptions = serde_json::from_str(r#"{"AllowQUIC": false}"#).unwrap();
         assert!(!o.allow_quic);
+    }
+
+    #[test]
+    fn v2bx_pro_certificate_is_adopted_once() {
+        let d = std::env::temp_dir().join(format!("r2bx-adopt-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(d.join("v2bx")).unwrap();
+        let p = |s: &str| d.join(s).to_string_lossy().into_owned();
+        fs::write(p("v2bx/node3.crt"), "CERT").unwrap();
+        fs::write(p("v2bx/node3.key"), "KEY").unwrap();
+        assert!(adopt_v2bx_cert(&p("v2bx/node3.crt"), &p("v2bx/node3.key"), &p("r/node-3.crt"), &p("r/node-3.key")));
+        assert_eq!(fs::read_to_string(p("r/node-3.key")).unwrap(), "KEY");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(p("r/node-3.key")).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        // Never over a certificate R2bX already serves.
+        fs::write(p("v2bx/node3.crt"), "NEWER").unwrap();
+        assert!(!adopt_v2bx_cert(&p("v2bx/node3.crt"), &p("v2bx/node3.key"), &p("r/node-3.crt"), &p("r/node-3.key")));
+        assert_eq!(fs::read_to_string(p("r/node-3.crt")).unwrap(), "CERT");
+        // Nothing to adopt.
+        assert!(!adopt_v2bx_cert(&p("v2bx/node4.crt"), &p("v2bx/node4.key"), &p("r/node-4.crt"), &p("r/node-4.key")));
+        let _ = fs::remove_dir_all(d);
     }
 
     #[test]
