@@ -431,14 +431,114 @@ async fn dial_http_connect_tcp(
 pub async fn bind_udp(send_ip: Option<IpAddr>, ipv6: bool) -> io::Result<OutUdp> {
     let sock = bind_udp_raw(send_ip, ipv6).await?;
     let v6 = sock.local_addr()?.is_ipv6();
-    Ok(OutUdp { sock, v6 })
+    Ok(OutUdp { sock, v6, injected: Arc::default() })
 }
 
 /// Outbound UDP socket that remembers its address family, so sending a packet
 /// does not need a `getsockname` syscall to decide on IPv4-mapped addressing.
+///
+/// Its receive side also yields datagrams the node answers on a target's
+/// behalf ([`Injected`]); the inherent `readable` / `try_recv_from` /
+/// `recv_from` take precedence over the socket's, so every reader sees them.
 pub struct OutUdp {
     sock: UdpSocket,
     v6: bool,
+    injected: Arc<Injected>,
+}
+
+/// Datagrams to hand the client as if `from` had sent them.
+#[derive(Default)]
+struct Injected {
+    queue: parking_lot::Mutex<std::collections::VecDeque<(SocketAddr, Vec<u8>)>>,
+    notify: tokio::sync::Notify,
+}
+
+impl Injected {
+    fn push(&self, from: SocketAddr, pkt: Vec<u8>) {
+        let mut q = self.queue.lock();
+        if q.len() < 64 {
+            q.push_back((from, pkt));
+        }
+        drop(q);
+        self.notify.notify_one();
+    }
+
+    fn pop(&self, buf: &mut [u8]) -> Option<(usize, SocketAddr)> {
+        let (from, pkt) = self.queue.lock().pop_front()?;
+        let n = pkt.len().min(buf.len());
+        buf[..n].copy_from_slice(&pkt[..n]);
+        Some((n, from))
+    }
+}
+
+impl OutUdp {
+    pub async fn readable(&self) -> io::Result<()> {
+        if !self.injected.queue.lock().is_empty() {
+            return Ok(());
+        }
+        tokio::select! {
+            r = self.sock.readable() => r,
+            _ = self.injected.notify.notified() => Ok(()),
+        }
+    }
+
+    pub fn try_recv_from(&self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+        if let Some(got) = self.injected.pop(buf) {
+            return Ok(got);
+        }
+        self.sock.try_recv_from(buf)
+    }
+
+    pub async fn recv_from(&self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+        loop {
+            if let Some(got) = self.injected.pop(buf) {
+                return Ok(got);
+            }
+            tokio::select! {
+                r = self.sock.recv_from(buf) => return r,
+                _ = self.injected.notify.notified() => {}
+            }
+        }
+    }
+
+    /// Answer the client as `from` with `pkt` (read back like any reply).
+    pub fn inject(&self, from: SocketAddr, pkt: Vec<u8>) {
+        self.injected.push(from, pkt);
+    }
+
+    /// Send a datagram straight to `target`. A client QUIC Initial for an
+    /// address that does not answer QUIC is answered with a Version
+    /// Negotiation instead, so the client moves to TCP at once (see
+    /// [`crate::quic_probe`]).
+    pub async fn send_direct(&self, payload: &[u8], target: SocketAddr) -> io::Result<usize> {
+        use crate::quic_probe::{self as probe, Known};
+        if probe::checked_port(target.port()) && crate::quic_sniff::QuicHello::is_initial(payload) {
+            let target = SocketAddr::new(normalize_ip(target.ip()), target.port());
+            match probe::known(target) {
+                Known::Alive => {}
+                Known::Dead => {
+                    if let Some(vn) = probe::version_negotiation(payload) {
+                        self.inject(target, vn);
+                    }
+                    return Ok(payload.len());
+                }
+                Known::Unknown(p) => {
+                    let vn = probe::version_negotiation(payload);
+                    let injected = self.injected.clone();
+                    let src = self.sock.local_addr().ok().map(|a| normalize_ip(a.ip()));
+                    tokio::spawn(async move {
+                        if !p.wait(src).await
+                            && let Some(vn) = vn
+                        {
+                            tracing::debug!("no QUIC at {target}: client sent to TCP");
+                            injected.push(target, vn);
+                        }
+                    });
+                }
+            }
+        }
+        send_udp_to(self, payload, target).await
+    }
 }
 
 impl std::ops::Deref for OutUdp {
@@ -809,15 +909,24 @@ impl OutUdpTransport {
                 if let Some(ip) = bind_ip {
                     check_bind_family(*ip, target)?;
                 }
-                Ok(send_udp_to(sock, payload, target).await?)
+                Ok(sock.send_direct(payload, target).await?)
             }
             Self::Socks5(relay) => relay.send_dest(dest, payload).await,
             Self::Shadowsocks(relay) => relay.send_dest(dest, payload).await,
             Self::DnsHijack(h) => Ok(h.send_dest(dest, payload).await?),
             Self::QuicRemap { sock, .. } => match dest.host {
-                Host::Ip(ip) => Ok(send_udp_to(sock, payload, SocketAddr::new(ip, dest.port)).await?),
+                Host::Ip(ip) => Ok(sock.send_direct(payload, SocketAddr::new(ip, dest.port)).await?),
                 Host::Domain(_) => bail!("QUIC remap target must be an address"),
             },
+        }
+    }
+
+    /// Answer the client as `from` with `pkt`, read back like any reply.
+    /// Only direct sockets can; others drop it.
+    pub fn inject(&self, from: SocketAddr, pkt: Vec<u8>) {
+        match self {
+            Self::Direct { sock, .. } | Self::QuicRemap { sock, .. } => sock.inject(from, pkt),
+            _ => {}
         }
     }
 
@@ -980,6 +1089,7 @@ pub(crate) struct QuicSingle {
     hello: crate::quic_sniff::QuicHello,
     held: Vec<Vec<u8>>,
     since: Option<std::time::Instant>,
+    dropped: bool,
 }
 
 pub(crate) enum QuicSingleStep {
@@ -988,8 +1098,10 @@ pub(crate) enum QuicSingleStep {
     /// Send these (held packets, in order) and stop sniffing; `to` replaces the
     /// destination for the rest of the session.
     Flush { packets: Vec<Vec<u8>>, to: Option<Destination> },
-    /// The SNI matched a proxy rule: end the session (the client retries over TCP).
-    Drop,
+    /// The SNI matched a proxy rule: the packet is dropped, and the client is
+    /// answered with this Version Negotiation (if any) so it retries over TCP
+    /// at once. Every later packet of the session is dropped too.
+    Drop(Option<Vec<u8>>),
 }
 
 impl QuicSingle {
@@ -1001,6 +1113,9 @@ impl QuicSingle {
         dial_cfg: &DialConfig,
     ) -> QuicSingleStep {
         use crate::quic_sniff::{QuicHello, QuicSniff};
+        if self.dropped {
+            return QuicSingleStep::Drop(crate::quic_probe::version_negotiation(payload));
+        }
         let initial = QuicHello::is_initial(payload);
         let since = *self.since.get_or_insert_with(std::time::Instant::now);
         let Host::Ip(ip) = dest.host else {
@@ -1015,7 +1130,12 @@ impl QuicSingle {
             QuicSniff::NeedMore if since.elapsed() < QUIC_SNIFF_WAIT => return QuicSingleStep::Hold,
             QuicSniff::Sni(sni) => {
                 match quic_sni_route(&sni, SocketAddr::new(ip, dest.port), limiter, dial_cfg).await {
-                    QuicSniRoute::Drop => return QuicSingleStep::Drop,
+                    QuicSniRoute::Drop => {
+                        self.dropped = true;
+                        let held = std::mem::take(&mut self.held);
+                        let vn = held.iter().find_map(|p| crate::quic_probe::version_negotiation(p));
+                        return QuicSingleStep::Drop(vn);
+                    }
                     QuicSniRoute::AsIs => None,
                     QuicSniRoute::To(a) => Some(Destination::udp(Host::Ip(normalize_ip(a.ip())), a.port())),
                 }
@@ -1099,7 +1219,12 @@ impl SessionUdpRouter {
         };
         match flow {
             QuicFlow::AsIs => self.send_routed(dest, payload, limiter, dial_cfg, done, cancel, act).await,
-            QuicFlow::Drop => {}
+            // Told at once, so the client does not wait out its QUIC timeout.
+            QuicFlow::Drop => {
+                if let Some(vn) = crate::quic_probe::version_negotiation(payload) {
+                    let _ = self.relay_tx.try_send((dest.clone(), vn));
+                }
+            }
             QuicFlow::Remap(to) => {
                 let to = *to;
                 if let Some(tr) = self.relay_cache.get(QUIC_REMAP_KEY) {
@@ -1775,7 +1900,7 @@ mod tests {
     async fn quic_whose_sni_is_proxied_falls_back_to_tcp() {
         use r2bx_common::config::LimitConfig;
         use r2bx_common::types::{NodeRules, RelayRule};
-        let (mut router, _rx, flight, server) = quic_setup("gemini.google.com").await;
+        let (mut router, mut _rx, flight, server) = quic_setup("gemini.google.com").await;
         let port = server.local_addr().unwrap().port();
         let limiter = NodeLimiter::new(&LimitConfig::default());
         limiter.update_rules(&NodeRules {
@@ -1797,7 +1922,106 @@ mod tests {
         let got = tokio::time::timeout(Duration::from_millis(300), server.recv_from(&mut buf)).await;
         assert!(got.is_err(), "proxied SNI must not leave from the node's IP");
         assert!(router.relay_cache.is_empty());
+        // The client is told at once (Version Negotiation), as if by the server.
+        let (from, vn) = tokio::time::timeout(Duration::from_secs(1), _rx.recv()).await.unwrap().unwrap();
+        assert_eq!(from, dest);
+        assert_eq!(&vn[1..5], &[0, 0, 0, 0]);
         router.shutdown().await;
+    }
+
+    /// A QUIC server stand-in on `port`-checked loopback: answers probes of an
+    /// unknown version with Version Negotiation; other datagrams go to the channel.
+    async fn quic_server() -> (SocketAddr, mpsc::Receiver<Vec<u8>>) {
+        let s = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = s.local_addr().unwrap();
+        crate::quic_probe::check_port_in_tests(addr.port());
+        let (tx, rx) = mpsc::channel(16);
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; 65536];
+            while let Ok((n, from)) = s.recv_from(&mut buf).await {
+                let d = &buf[..n];
+                if d[1..5] == [0x1a, 0x2a, 0x3a, 0x4a] {
+                    let dl = d[5] as usize;
+                    let sl = d[6 + dl] as usize;
+                    let mut vn = vec![0x80, 0, 0, 0, 0, sl as u8];
+                    vn.extend_from_slice(&d[7 + dl..7 + dl + sl]);
+                    vn.push(dl as u8);
+                    vn.extend_from_slice(&d[6..6 + dl]);
+                    vn.extend_from_slice(&1u32.to_be_bytes());
+                    let _ = s.send_to(&vn, from).await;
+                } else if tx.send(d.to_vec()).await.is_err() {
+                    break;
+                }
+            }
+        });
+        (addr, rx)
+    }
+
+    #[tokio::test]
+    async fn quic_to_an_address_without_quic_goes_to_tcp_at_once() {
+        // An SNI proxy of an unlock DNS: takes UDP 443, answers nothing.
+        let silent = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let target = silent.local_addr().unwrap();
+        crate::quic_probe::check_port_in_tests(target.port());
+        let tr = OutUdpTransport::bind_for(None, &DialConfig::default()).await.unwrap();
+        let dest = Destination::udp(Host::Ip(target.ip()), target.port());
+        let flight = crate::quic_sniff::test_client_initials("www.youtube.com", 0).await;
+        let initial = &flight[0];
+        let dl = initial[5] as usize;
+        let scid = &initial[7 + dl..7 + dl + initial[6 + dl] as usize];
+
+        // First contact: sent (not held) while the address is probed; once the
+        // probe goes unanswered the client gets a Version Negotiation.
+        tr.send_dest(&dest, initial).await.unwrap();
+        let mut buf = vec![0u8; 2048];
+        let (from, n) = tokio::time::timeout(Duration::from_secs(3), tr.recv_dest(&mut buf))
+            .await
+            .expect("client told to drop QUIC")
+            .unwrap();
+        assert_eq!(from, dest, "as if the address answered");
+        assert_eq!(&buf[1..5], &[0, 0, 0, 0]);
+        assert_eq!(&buf[6..6 + scid.len()], scid, "addressed to the client's connection");
+        assert!(n > 6 + scid.len());
+
+        // Known now: the next attempt is answered right away and not sent.
+        let mut seen = [0u8; 2048];
+        while tokio::time::timeout(Duration::from_millis(50), silent.recv_from(&mut seen)).await.is_ok() {}
+        let t = std::time::Instant::now();
+        tr.send_dest(&dest, initial).await.unwrap();
+        let (from, _) = tokio::time::timeout(Duration::from_millis(200), tr.recv_dest(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(from, dest);
+        assert!(t.elapsed() < Duration::from_millis(100));
+        let got = tokio::time::timeout(Duration::from_millis(100), silent.recv_from(&mut seen)).await;
+        assert!(got.is_err(), "nothing more sent to the dead address");
+
+        // Not an Initial (e.g. a game on 443): never touched.
+        tr.send_dest(&dest, b"\x40short-header").await.unwrap();
+        let (n, _) = tokio::time::timeout(Duration::from_secs(1), silent.recv_from(&mut seen)).await.unwrap().unwrap();
+        assert_eq!(&seen[..n], b"\x40short-header");
+    }
+
+    #[tokio::test]
+    async fn quic_to_a_quic_server_is_untouched() {
+        let (target, mut got) = quic_server().await;
+        let tr = OutUdpTransport::bind_for(None, &DialConfig::default()).await.unwrap();
+        let dest = Destination::udp(Host::Ip(target.ip()), target.port());
+        let flight = crate::quic_sniff::test_client_initials("www.google.com", 120).await;
+        for d in &flight {
+            tr.send_dest(&dest, d).await.unwrap();
+        }
+        for d in &flight {
+            let pkt = tokio::time::timeout(Duration::from_secs(1), got.recv()).await.unwrap().unwrap();
+            assert_eq!(&pkt, d);
+        }
+        // Give the probe time to finish: nothing is injected for a live server.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(matches!(crate::quic_probe::known(target), crate::quic_probe::Known::Alive));
+        let mut buf = [0u8; 2048];
+        let r = tokio::time::timeout(Duration::from_millis(100), tr.recv_dest(&mut buf)).await;
+        assert!(r.is_err(), "no Version Negotiation for a QUIC server");
     }
 
     #[tokio::test]
@@ -1841,7 +2065,7 @@ mod tests {
                     out = Some((packets, to));
                     break;
                 }
-                QuicSingleStep::Drop => panic!("not proxied"),
+                QuicSingleStep::Drop(_) => panic!("not proxied"),
             }
         }
         let (packets, to) = out.expect("SNI read from the flight");
@@ -1855,7 +2079,7 @@ mod tests {
             QuicSingleStep::Flush { to: None, .. }
         ));
 
-        // SNI under a proxy rule: the session ends.
+        // SNI under a proxy rule: dropped, the client told to use TCP.
         limiter.update_rules(&NodeRules {
             relay: vec![RelayRule { id: 1, matches: vec!["domain:google.com".into()], outbound: "socks5://127.0.0.1:9".into() }],
             ..NodeRules::default()
@@ -1866,7 +2090,8 @@ mod tests {
         for d in &flight {
             match q.feed(d, &dest, &limiter, &cfg).await {
                 QuicSingleStep::Hold => {}
-                QuicSingleStep::Drop => {
+                QuicSingleStep::Drop(vn) => {
+                    assert!(vn.is_some(), "the held Initial is answered");
                     dropped = true;
                     break;
                 }
@@ -1874,5 +2099,8 @@ mod tests {
             }
         }
         assert!(dropped);
+        // Later packets of the session are dropped too; Initials answered again.
+        assert!(matches!(q.feed(&flight[0], &dest, &limiter, &cfg).await, QuicSingleStep::Drop(Some(_))));
+        assert!(matches!(q.feed(b"\x40x", &dest, &limiter, &cfg).await, QuicSingleStep::Drop(None)));
     }
 }

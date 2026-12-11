@@ -911,10 +911,11 @@ async fn handle_reality_udp(
             if let Some(q) = quic.as_mut() {
                 match q.feed(payload, &dest, &cfg.limiter, &cfg.dial_cfg).await {
                     crate::outbound::QuicSingleStep::Hold => continue,
-                    crate::outbound::QuicSingleStep::Drop => {
-                        done.cancel();
-                        crate::copy::join_or_abort(down_task, crate::copy::RELAY_TASK_GRACE).await;
-                        return Ok(());
+                    crate::outbound::QuicSingleStep::Drop(vn) => {
+                        if let (Some(vn), Host::Ip(ip)) = (vn, &dest.host) {
+                            transport.inject(std::net::SocketAddr::new(*ip, dest.port), vn);
+                        }
+                        continue;
                     }
                     crate::outbound::QuicSingleStep::Flush { packets, to } => {
                         quic = None;
@@ -1522,10 +1523,11 @@ where
             if let Some(q) = quic.as_mut() {
                 match q.feed(payload, &dest, &cfg.limiter, &cfg.dial_cfg).await {
                     crate::outbound::QuicSingleStep::Hold => continue,
-                    crate::outbound::QuicSingleStep::Drop => {
-                        done.cancel();
-                        crate::copy::join_or_abort(down_task, crate::copy::RELAY_TASK_GRACE).await;
-                        return Ok(());
+                    crate::outbound::QuicSingleStep::Drop(vn) => {
+                        if let (Some(vn), Host::Ip(ip)) = (vn, &dest.host) {
+                            transport.inject(std::net::SocketAddr::new(*ip, dest.port), vn);
+                        }
+                        continue;
                     }
                     crate::outbound::QuicSingleStep::Flush { packets, to } => {
                         quic = None;

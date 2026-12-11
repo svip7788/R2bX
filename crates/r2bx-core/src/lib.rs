@@ -6,6 +6,7 @@ pub mod dns_upstream;
 pub mod engine;
 pub(crate) mod live;
 pub mod outbound;
+pub mod quic_probe;
 pub mod quic_sniff;
 pub mod protocol;
 pub mod proxy_proto;
