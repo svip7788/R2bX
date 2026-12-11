@@ -172,9 +172,9 @@ pub async fn dial_tcp(
             // the node's own choice, so the internal-address policy (a local
             // 127.0.0.53 stub) and the user-facing send IP do not apply.
             if dest.port == crate::dns_hijack::DNS_PORT
-                && let Some(ns) = crate::dns_hijack::nameserver()
+                && let Some(conn) = crate::dns_hijack::dial_tcp().await
             {
-                return dial_tcp_addr(ns, None).await;
+                return Ok(conn);
             }
             let target = resolve_dest(dest, cfg).await?;
             dial_tcp_addr(target, cfg.send_ip).await
@@ -814,7 +814,7 @@ impl OutUdpTransport {
 
     /// Socket to the node's resolver, `None` without a usable `/etc/resolv.conf`.
     pub async fn bind_dns_hijack() -> Option<Self> {
-        let ns = crate::dns_hijack::nameserver()?;
+        let ns = crate::dns_hijack::usable_nameserver(crate::dns_hijack::Proto::Udp)?;
         match crate::dns_hijack::DnsHijack::bind(ns).await {
             Ok(h) => Some(Self::DnsHijack(h)),
             Err(e) => {
@@ -1703,10 +1703,23 @@ mod tests {
         });
         tokio::spawn(async move {
             while let Ok((mut s, _)) = tcp_ns.accept().await {
-                let _ = s.write_all(b"tcp-node").await;
+                tokio::spawn(async move {
+                    let Ok(len) = s.read_u16().await else { return };
+                    let mut q = vec![0u8; len as usize];
+                    if s.read_exact(&mut q).await.is_err() {
+                        return;
+                    }
+                    q[2] |= 0x80;
+                    q.extend_from_slice(b"tcp-node");
+                    let _ = s.write_all(&(q.len() as u16).to_be_bytes()).await;
+                    let _ = s.write_all(&q).await;
+                });
             }
         });
         crate::dns_hijack::set_test_nameserver(Some(ns));
+        // Used once it has answered a health check.
+        assert!(crate::dns_hijack::check(ns, crate::dns_hijack::Proto::Udp).await);
+        assert!(crate::dns_hijack::check(ns, crate::dns_hijack::Proto::Tcp).await);
 
         use r2bx_common::config::LimitConfig;
         let limiter = NodeLimiter::new(&LimitConfig::default());
@@ -1755,9 +1768,13 @@ mod tests {
         let mut s = dial_tcp(&Destination::tcp(Host::Ip("8.8.8.8".parse().unwrap()), 53), &cfg, None)
             .await
             .unwrap();
-        let mut got = Vec::new();
-        s.read_to_end(&mut got).await.unwrap();
-        assert_eq!(got, b"tcp-node");
+        let mut q = vec![0u8, 12];
+        q.extend_from_slice(&query);
+        s.write_all(&q).await.unwrap();
+        let len = s.read_u16().await.unwrap() as usize;
+        let mut got = vec![0u8; len];
+        s.read_exact(&mut got).await.unwrap();
+        assert!(got.ends_with(b"tcp-node"), "answered by the node's resolver");
 
         crate::dns_hijack::set_test_nameserver(None);
     }

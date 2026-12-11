@@ -84,6 +84,165 @@ pub fn parse_resolv_conf(text: &str) -> Option<SocketAddr> {
         .map(|ip| SocketAddr::new(ip, DNS_PORT))
 }
 
+/// How the node's resolver is reached.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Proto {
+    Udp,
+    Tcp,
+}
+
+/// Longest wait for the node's resolver to answer a health query.
+const PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
+/// A resolver that answered is checked again after this (in the background,
+/// still used meanwhile).
+const GOOD_FOR: Duration = Duration::from_secs(5 * 60);
+/// A resolver that did not answer is checked again after this (not used meanwhile).
+const BAD_FOR: Duration = Duration::from_secs(60);
+
+#[derive(Clone, Copy)]
+struct Health {
+    good: bool,
+    until: Instant,
+    /// A background check is running.
+    checking: bool,
+}
+
+static HEALTH: LazyLock<Mutex<FxHashMap<(SocketAddr, Proto), Health>>> = LazyLock::new(Mutex::default);
+
+/// The node's resolver if client DNS over `proto` should go to it: it answers
+/// over `proto`. Some unlock resolvers answer UDP only: TCP queries hijacked
+/// there (sing-box `tcp://8.8.8.8`, our own client's default) hung until the
+/// dial timed out. When it does not answer, queries go where the client sent
+/// them, as without the hijack.
+///
+/// Never waits: the verdict comes from a background check, refreshed while the
+/// last one is used. Until the first check is done the resolver is not used.
+pub fn usable_nameserver(proto: Proto) -> Option<SocketAddr> {
+    let ns = nameserver()?;
+    let now = Instant::now();
+    let mut map = HEALTH.lock();
+    let h = map.entry((ns, proto)).or_insert(Health { good: false, until: now, checking: false });
+    let good = h.good;
+    if now >= h.until && !h.checking {
+        h.checking = true;
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            rt.spawn(check(ns, proto));
+        } else {
+            h.checking = false;
+        }
+    }
+    good.then_some(ns)
+}
+
+/// Record that `ns` failed a client's query over `proto` (stop using it now).
+pub fn mark_bad(ns: SocketAddr, proto: Proto) {
+    let mut map = HEALTH.lock();
+    let h = map.entry((ns, proto)).or_insert(Health { good: false, until: Instant::now(), checking: false });
+    if h.good {
+        tracing::warn!("node resolver {ns} stopped answering DNS over {proto:?}: client queries go to the servers they chose");
+    }
+    h.good = false;
+    h.until = Instant::now() + BAD_FOR;
+}
+
+/// Check `ns` over `proto` now and record the verdict.
+pub(crate) async fn check(ns: SocketAddr, proto: Proto) -> bool {
+    let good = match proto {
+        Proto::Udp => probe_udp(ns).await,
+        Proto::Tcp => probe_tcp(ns).await,
+    };
+    let mut map = HEALTH.lock();
+    let h = map.entry((ns, proto)).or_insert(Health { good, until: Instant::now(), checking: false });
+    if h.good != good {
+        if good {
+            tracing::info!("node resolver {ns} answers DNS over {proto:?}: client queries over it go there");
+        } else {
+            tracing::warn!("node resolver {ns} does not answer DNS over {proto:?}: client queries go to the servers they chose");
+        }
+    }
+    h.good = good;
+    h.checking = false;
+    h.until = Instant::now() + if good { GOOD_FOR } else { BAD_FOR };
+    good
+}
+
+/// A recursive A query for a name that always exists.
+fn health_query(id: u16) -> Vec<u8> {
+    let mut q = Vec::with_capacity(32);
+    q.extend_from_slice(&id.to_be_bytes());
+    q.extend_from_slice(&[0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0]); // RD; one question
+    for label in ["dns", "google"] {
+        q.push(label.len() as u8);
+        q.extend_from_slice(label.as_bytes());
+    }
+    q.extend_from_slice(&[0, 0, 1, 0, 1]); // root, A, IN
+    q
+}
+
+/// A reply to query `id` that a resolver in service gives (NOERROR / NXDOMAIN).
+fn is_answer(msg: &[u8], id: u16) -> bool {
+    msg.len() >= 12 && dns_id(msg) == Some(id) && msg[2] & 0x80 != 0 && matches!(msg[3] & 0x0f, 0 | 3)
+}
+
+async fn probe_udp(ns: SocketAddr) -> bool {
+    let local: SocketAddr =
+        if ns.is_ipv4() { (Ipv4Addr::UNSPECIFIED, 0).into() } else { (Ipv6Addr::UNSPECIFIED, 0).into() };
+    let Ok(sock) = UdpSocket::bind(local).await else { return true };
+    if sock.connect(ns).await.is_err() {
+        return false;
+    }
+    let id: u16 = rand::random();
+    let q = health_query(id);
+    let deadline = tokio::time::Instant::now() + PROBE_TIMEOUT;
+    let mut buf = [0u8; 1500];
+    // Sent twice in case one datagram is lost.
+    for wait in [PROBE_TIMEOUT / 3, PROBE_TIMEOUT] {
+        if sock.send(&q).await.is_err() {
+            return false;
+        }
+        let until = (tokio::time::Instant::now() + wait).min(deadline);
+        loop {
+            match tokio::time::timeout_at(until, sock.recv(&mut buf)).await {
+                Ok(Ok(n)) if is_answer(&buf[..n], id) => return true,
+                Ok(Ok(_)) => continue,
+                Ok(Err(_)) => return false,
+                Err(_) => break,
+            }
+        }
+    }
+    false
+}
+
+async fn probe_tcp(ns: SocketAddr) -> bool {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let id: u16 = rand::random();
+    let q = health_query(id);
+    let exchange = async {
+        let mut conn = crate::outbound::dial_tcp_addr(ns, None).await.ok()?;
+        let mut msg = (q.len() as u16).to_be_bytes().to_vec();
+        msg.extend_from_slice(&q);
+        conn.write_all(&msg).await.ok()?;
+        let len = conn.read_u16().await.ok()? as usize;
+        let mut reply = vec![0u8; len];
+        conn.read_exact(&mut reply).await.ok()?;
+        Some(is_answer(&reply, id))
+    };
+    matches!(tokio::time::timeout(PROBE_TIMEOUT, exchange).await, Ok(Some(true)))
+}
+
+/// A TCP connection to the node's resolver for a client's DNS over TCP, or
+/// `None` when that should go where the client sent it ([`usable_nameserver`]).
+pub async fn dial_tcp() -> Option<tokio::net::TcpStream> {
+    let ns = usable_nameserver(Proto::Tcp)?;
+    match tokio::time::timeout(PROBE_TIMEOUT, crate::outbound::dial_tcp_addr(ns, None)).await {
+        Ok(Ok(conn)) => Some(conn),
+        _ => {
+            mark_bad(ns, Proto::Tcp);
+            None
+        }
+    }
+}
+
 /// Transaction id of a DNS message (`None` when too short to be one).
 fn dns_id(msg: &[u8]) -> Option<u16> {
     (msg.len() >= 12).then(|| u16::from_be_bytes([msg[0], msg[1]]))
@@ -166,6 +325,68 @@ mod tests {
         );
         assert_eq!(parse_resolv_conf(";nameserver 1.1.1.1\nsearch lan\n"), None);
         assert_eq!(parse_resolv_conf(""), None);
+    }
+
+    /// A resolver stand-in: answers UDP and/or TCP queries like a real one.
+    async fn resolver(udp: bool, tcp: bool) -> SocketAddr {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (u, t, addr) = loop {
+            let u = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let a = u.local_addr().unwrap();
+            if let Ok(t) = tokio::net::TcpListener::bind(a).await {
+                break (u, t, a);
+            }
+        };
+        tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            while let Ok((n, from)) = u.recv_from(&mut buf).await {
+                if udp {
+                    let mut r = buf[..n].to_vec();
+                    r[2] |= 0x80;
+                    let _ = u.send_to(&r, from).await;
+                }
+            }
+        });
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = t.accept().await {
+                if !tcp {
+                    // Accepted, never answered.
+                    tokio::spawn(async move { tokio::time::sleep(Duration::from_secs(5)).await; drop(s) });
+                    continue;
+                }
+                tokio::spawn(async move {
+                    let len = s.read_u16().await.unwrap() as usize;
+                    let mut q = vec![0u8; len];
+                    s.read_exact(&mut q).await.unwrap();
+                    q[2] |= 0x80;
+                    let _ = s.write_all(&(q.len() as u16).to_be_bytes()).await;
+                    let _ = s.write_all(&q).await;
+                });
+            }
+        });
+        addr
+    }
+
+    #[tokio::test]
+    async fn health_checks_tell_what_the_resolver_answers() {
+        let both = resolver(true, true).await;
+        assert!(check(both, Proto::Udp).await);
+        assert!(check(both, Proto::Tcp).await);
+
+        // An unlock resolver that answers UDP only.
+        let udp_only = resolver(true, false).await;
+        assert!(check(udp_only, Proto::Udp).await);
+        let t = Instant::now();
+        assert!(!check(udp_only, Proto::Tcp).await);
+        assert!(t.elapsed() < PROBE_TIMEOUT + Duration::from_millis(200));
+
+        // Nothing at all.
+        let silent = resolver(false, false).await;
+        assert!(!check(silent, Proto::Udp).await);
+
+        // A failure seen in use stops it at once.
+        mark_bad(both, Proto::Tcp);
+        assert!(!HEALTH.lock()[&(both, Proto::Tcp)].good);
     }
 
     #[tokio::test]
