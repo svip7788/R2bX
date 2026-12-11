@@ -34,7 +34,9 @@ use crate::copy::{Activity, DEFAULT_CONN_IDLE};
 use crate::outbound::{
     bind_tcp_listener, dial_tcp, DialConfig, OutUdpTransport, SessionUdpRouter,
 };
-use crate::protocol::udp_guard::{check_udp_packet, udp_bittorrent, SeenDests, UdpVerdict};
+use crate::protocol::udp_guard::{
+    blocked_quic, check_udp_packet, udp_bittorrent, SeenDests, UdpVerdict,
+};
 use crate::proxy_proto::read_proxy_protocol;
 
 use self::reality::{accept_reality, RealityAccept, RealityConfig, RealityReadHalf, RealityWriteHalf};
@@ -754,7 +756,7 @@ async fn handle_reality_udp(
         Host::Domain(_) => None,
     };
     let client_ip_str = client_ip.to_string();
-    if cfg.limiter.check_domain_rule(&target_host) {
+    if cfg.limiter.check_domain_rule(&target_host) || blocked_quic(&dest, cfg.dial_cfg.allow_quic) {
         return Ok(());
     }
     // Once per session (single destination), after the block rule.
@@ -767,7 +769,8 @@ async fn handle_reality_udp(
     else {
         return Ok(());
     };
-    let Ok(transport) = OutUdpTransport::bind_for(override_outbound.as_ref(), &cfg.dial_cfg).await
+    let Ok(transport) =
+        OutUdpTransport::bind_single(&dest, override_outbound.as_ref(), &cfg.dial_cfg).await
     else {
         return Ok(());
     };
@@ -1074,6 +1077,7 @@ async fn handle_reality_xudp(
                 match check_udp_packet(
                     &cfg.limiter,
                     !cfg.disable_sniffing,
+                    cfg.dial_cfg.allow_quic,
                     &mut seen,
                     user.uid,
                     &client_ip_str,
@@ -1327,7 +1331,7 @@ where
         Host::Domain(_) => None,
     };
     let client_ip_str = client_ip.to_string();
-    if cfg.limiter.check_domain_rule(&target_host) {
+    if cfg.limiter.check_domain_rule(&target_host) || blocked_quic(&dest, cfg.dial_cfg.allow_quic) {
         return Ok(());
     }
     // Once per session (single destination), after the block rule.
@@ -1340,7 +1344,8 @@ where
     else {
         return Ok(());
     };
-    let Ok(transport) = OutUdpTransport::bind_for(override_outbound.as_ref(), &cfg.dial_cfg).await
+    let Ok(transport) =
+        OutUdpTransport::bind_single(&dest, override_outbound.as_ref(), &cfg.dial_cfg).await
     else {
         return Ok(());
     };
@@ -1603,6 +1608,7 @@ where
                 match check_udp_packet(
                     &cfg.limiter,
                     !cfg.disable_sniffing,
+                    cfg.dial_cfg.allow_quic,
                     &mut seen,
                     user.uid,
                     &client_ip_str,

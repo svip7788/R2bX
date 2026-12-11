@@ -130,6 +130,7 @@ impl Engine {
             send_ip,
             dns_strategy: DnsStrategy::parse(&options.dns_type),
             block_private: !options.allow_private_outbound,
+            allow_quic: options.allow_quic,
         };
 
         // Peek existing node (if rebuilding): reuse its UserTable to avoid auth gaps & traffic loss.

@@ -7,7 +7,7 @@
 //! destinations the session already used: `ip_watch` and the weak uTP signal are
 //! evaluated only on the first datagram to each destination, never per packet.
 
-use r2bx_common::addr::Destination;
+use r2bx_common::addr::{Destination, Host};
 use r2bx_common::limiter::NodeLimiter;
 use r2bx_common::sniffer::{confirm_utp, sniff_udp};
 use rustc_hash::FxHashSet;
@@ -66,12 +66,20 @@ pub(crate) enum UdpVerdict {
     Ban,
 }
 
+/// QUIC to an IP the client resolved itself: dropped unless `AllowQUIC`, so the
+/// client falls back to TCP and the node's (unlock) DNS decides the address.
+pub(crate) fn blocked_quic(dest: &Destination, allow_quic: bool) -> bool {
+    !allow_quic && dest.port == crate::dns_hijack::QUIC_PORT && matches!(dest.host, Host::Ip(_))
+}
+
 /// Policy for one uplink datagram of a multi-destination UDP session, in V2bX-pro
-/// order: BitTorrent → domain block rule → `ip_watch` (once per new destination,
-/// and only when the destination is not blocked).
+/// order: BitTorrent → QUIC to an IP → domain block rule → `ip_watch` (once per
+/// new destination, and only when the destination is not blocked).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn check_udp_packet(
     limiter: &NodeLimiter,
     sniffing: bool,
+    allow_quic: bool,
     seen: &mut SeenDests,
     uid: i64,
     client_ip: &str,
@@ -82,6 +90,9 @@ pub(crate) fn check_udp_packet(
     if sniffing && udp_bittorrent(limiter, uid, payload, first) {
         limiter.ban_bittorrent(uid, client_ip, &dest.to_string());
         return UdpVerdict::Ban;
+    }
+    if blocked_quic(dest, allow_quic) {
+        return UdpVerdict::Drop;
     }
     let rules = limiter.has_domain_rules();
     let watch = first && limiter.has_ip_watch();
@@ -134,7 +145,7 @@ mod tests {
         let mut seen = SeenDests::default();
         let watched = dest("203.0.113.7", 53);
         for _ in 0..100 {
-            let v = check_udp_packet(&l, true, &mut seen, 1, "1.2.3.4", &watched, b"q");
+            let v = check_udp_packet(&l, true, true, &mut seen, 1, "1.2.3.4", &watched, b"q");
             assert_eq!(v, UdpVerdict::Forward);
         }
         assert!(
@@ -145,7 +156,7 @@ mod tests {
         // A second distinct watched destination is the second hit.
         let other = dest("203.0.113.8", 53);
         for _ in 0..10 {
-            check_udp_packet(&l, true, &mut seen, 1, "1.2.3.4", &other, b"q");
+            check_udp_packet(&l, true, true, &mut seen, 1, "1.2.3.4", &other, b"q");
         }
         let v = l.drain_violations();
         assert_eq!(v.len(), 1);
@@ -165,7 +176,7 @@ mod tests {
         let mut seen = SeenDests::default();
         let blocked = Destination::udp(Host::Domain("blocked.example".into()), 443);
         for _ in 0..5 {
-            let v = check_udp_packet(&l, true, &mut seen, 1, "1.2.3.4", &blocked, b"x");
+            let v = check_udp_packet(&l, true, true, &mut seen, 1, "1.2.3.4", &blocked, b"x");
             assert_eq!(v, UdpVerdict::Drop);
         }
         assert!(
@@ -182,6 +193,7 @@ mod tests {
         let v = check_udp_packet(
             &l,
             true,
+            true,
             &mut seen,
             2,
             "1.2.3.4",
@@ -197,14 +209,31 @@ mod tests {
         let mut seen = SeenDests::default();
         let d = dest("198.51.100.2", 6969);
         assert_eq!(
-            check_udp_packet(&l, false, &mut seen, 2, "1.2.3.4", &d, tracker),
+            check_udp_packet(&l, false, true, &mut seen, 2, "1.2.3.4", &d, tracker),
             UdpVerdict::Forward
         );
         l.set_allow_bt(true);
         assert_eq!(
-            check_udp_packet(&l, true, &mut seen, 2, "1.2.3.4", &d, tracker),
+            check_udp_packet(&l, true, true, &mut seen, 2, "1.2.3.4", &d, tracker),
             UdpVerdict::Forward
         );
+    }
+
+    #[test]
+    fn quic_to_client_resolved_ip_is_dropped_unless_allowed() {
+        let l = limiter(10);
+        let mut seen = SeenDests::default();
+        let ip443 = dest("203.0.113.9", 443);
+        let named443 = Destination::udp(Host::Domain("www.youtube.com".into()), 443);
+        let q = |allow, d: &Destination, seen: &mut SeenDests| {
+            check_udp_packet(&l, true, allow, seen, 3, "1.2.3.4", d, b"\xc0quic")
+        };
+        assert_eq!(q(false, &ip443, &mut seen), UdpVerdict::Drop);
+        // A name is resolved on the node: its QUIC is fine.
+        assert_eq!(q(false, &named443, &mut seen), UdpVerdict::Forward);
+        assert_eq!(q(false, &dest("203.0.113.9", 4433), &mut seen), UdpVerdict::Forward);
+        assert_eq!(q(true, &ip443, &mut seen), UdpVerdict::Forward, "AllowQUIC");
+        assert!(blocked_quic(&ip443, false) && !blocked_quic(&ip443, true));
     }
 
     #[test]
@@ -218,13 +247,14 @@ mod tests {
         // SYN retransmits to the same peer are a single hit.
         for _ in 0..10 {
             assert_eq!(
-                check_udp_packet(&l, true, &mut seen, uid, "1.2.3.4", &peer, &syn),
+                check_udp_packet(&l, true, true, &mut seen, uid, "1.2.3.4", &peer, &syn),
                 UdpVerdict::Forward
             );
         }
         assert_eq!(
             check_udp_packet(
                 &l,
+                true,
                 true,
                 &mut seen,
                 uid,
@@ -239,6 +269,7 @@ mod tests {
         assert_eq!(
             check_udp_packet(
                 &l,
+                true,
                 true,
                 &mut seen,
                 uid,

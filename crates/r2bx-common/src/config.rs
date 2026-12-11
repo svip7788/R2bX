@@ -210,6 +210,11 @@ pub struct NodeOptions {
     /// services bound to 127.0.0.1 on the node or to the provider's metadata API.
     #[serde(rename = "AllowPrivateOutbound", default)]
     pub allow_private_outbound: bool,
+    /// Relay QUIC (UDP 443) to IP targets. Off by default: a client that
+    /// resolved the name with its own DNS would bypass the node's (unlock) DNS;
+    /// blocked, it falls back to TCP, whose TLS SNI is resolved on the node.
+    #[serde(rename = "AllowQUIC", default)]
+    pub allow_quic: bool,
     #[serde(rename = "LimitConfig", default)]
     pub limit_config: LimitConfig,
     #[serde(rename = "CertConfig", default)]
@@ -239,6 +244,7 @@ impl Default for NodeOptions {
             disable_sniffing: false,
             dns_type: default_dns_type(),
             allow_private_outbound: false,
+            allow_quic: false,
             limit_config: LimitConfig::default(),
             cert_config: CertConfig::default(),
         }

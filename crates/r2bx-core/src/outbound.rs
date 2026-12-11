@@ -54,6 +54,9 @@ pub struct DialConfig {
     pub dns_strategy: DnsStrategy,
     /// Refuse user destinations that are (or resolve to) internal addresses.
     pub block_private: bool,
+    /// Relay QUIC (UDP 443) to IP targets. Off by default: see
+    /// [`crate::dns_hijack::QUIC_PORT`].
+    pub allow_quic: bool,
 }
 
 impl Default for DialConfig {
@@ -62,6 +65,7 @@ impl Default for DialConfig {
             send_ip: None,
             dns_strategy: DnsStrategy::ForceIPv4,
             block_private: false,
+            allow_quic: false,
         }
     }
 }
@@ -140,6 +144,8 @@ fn bound_dial_config(ip: IpAddr, block_private: bool) -> DialConfig {
             DnsStrategy::ForceIPv4
         },
         block_private,
+        // Only dialing uses this config; the UDP policy stays the node's.
+        allow_quic: false,
     }
 }
 
@@ -162,6 +168,14 @@ pub async fn dial_tcp(
 ) -> Result<TcpStream> {
     match override_outbound {
         None => {
+            // DNS over TCP goes to the node's resolver (see `dns_hijack`). It is
+            // the node's own choice, so the internal-address policy (a local
+            // 127.0.0.53 stub) and the user-facing send IP do not apply.
+            if dest.port == crate::dns_hijack::DNS_PORT
+                && let Some(ns) = crate::dns_hijack::nameserver()
+            {
+                return dial_tcp_addr(ns, None).await;
+            }
             let target = resolve_dest(dest, cfg).await?;
             dial_tcp_addr(target, cfg.send_ip).await
         }
@@ -652,9 +666,40 @@ pub enum OutUdpTransport {
     },
     Socks5(Socks5UdpRelay),
     Shadowsocks(ShadowsocksUdpRelay),
+    /// Client DNS queries answered by the node's resolver (see `dns_hijack`).
+    DnsHijack(crate::dns_hijack::DnsHijack),
 }
 
 impl OutUdpTransport {
+    /// Transport for a single-destination UDP session to `dest`: a direct
+    /// session to port 53 talks to the node's resolver, anything else is
+    /// [`Self::bind_for`].
+    pub async fn bind_single(
+        dest: &Destination,
+        override_outbound: Option<&ParsedOutbound>,
+        base_cfg: &DialConfig,
+    ) -> Result<Self> {
+        if override_outbound.is_none()
+            && dest.port == crate::dns_hijack::DNS_PORT
+            && let Some(t) = Self::bind_dns_hijack().await
+        {
+            return Ok(t);
+        }
+        Self::bind_for(override_outbound, base_cfg).await
+    }
+
+    /// Socket to the node's resolver, `None` without a usable `/etc/resolv.conf`.
+    pub async fn bind_dns_hijack() -> Option<Self> {
+        let ns = crate::dns_hijack::nameserver()?;
+        match crate::dns_hijack::DnsHijack::bind(ns).await {
+            Ok(h) => Some(Self::DnsHijack(h)),
+            Err(e) => {
+                tracing::debug!("DNS hijack socket to {ns} unavailable: {e}");
+                None
+            }
+        }
+    }
+
     pub async fn bind_for(
         override_outbound: Option<&ParsedOutbound>,
         base_cfg: &DialConfig,
@@ -744,6 +789,7 @@ impl OutUdpTransport {
             }
             Self::Socks5(relay) => relay.send_dest(dest, payload).await,
             Self::Shadowsocks(relay) => relay.send_dest(dest, payload).await,
+            Self::DnsHijack(h) => Ok(h.send_dest(dest, payload).await?),
         }
     }
 
@@ -752,6 +798,7 @@ impl OutUdpTransport {
             Self::Direct { sock, .. } => sock.readable().await,
             Self::Socks5(relay) => relay.readable().await,
             Self::Shadowsocks(relay) => relay.readable().await,
+            Self::DnsHijack(h) => h.readable().await,
         }
     }
 
@@ -764,6 +811,7 @@ impl OutUdpTransport {
             }
             Self::Socks5(relay) => relay.try_recv_dest(buf),
             Self::Shadowsocks(relay) => relay.try_recv_dest(buf),
+            Self::DnsHijack(h) => h.try_recv_dest(buf),
         }
     }
 
@@ -776,6 +824,7 @@ impl OutUdpTransport {
             }
             Self::Socks5(relay) => relay.recv_dest(buf).await,
             Self::Shadowsocks(relay) => relay.recv_dest(buf).await,
+            Self::DnsHijack(h) => Ok(h.recv_dest(buf).await?),
         }
     }
 }
@@ -793,6 +842,8 @@ impl OutUdpTransport {
 ///   proxy instead of leaking direct UDP.
 /// How long a session drops UDP for a relay whose setup failed before retrying.
 const RELAY_UDP_RETRY: Duration = Duration::from_secs(30);
+/// `relay_cache` key of the session's socket to the node's resolver.
+const DNS_HIJACK_KEY: &str = "dns-hijack";
 
 pub struct SessionUdpRouter {
     primary: Arc<OutUdpTransport>,
@@ -839,16 +890,36 @@ impl SessionUdpRouter {
         cancel: &Arc<Cancel>,
         act: &Arc<Activity>,
     ) {
-        if self.user_egress_pinned || !limiter.has_relay_rules() {
-            let _ = self.primary.send_dest(dest, payload).await;
-            return;
-        }
-        let host = dest.host_str();
-        let ip = match dest.host {
-            Host::Ip(ip) => Some(ip),
-            Host::Domain(_) => None,
+        let ob = if self.user_egress_pinned || !limiter.has_relay_rules() {
+            None
+        } else {
+            let ip = match dest.host {
+                Host::Ip(ip) => Some(ip),
+                Host::Domain(_) => None,
+            };
+            limiter.match_relay_outbound(&dest.host_str(), ip, dest.port)
         };
-        let Some(ob) = limiter.match_relay_outbound(&host, ip, dest.port) else {
+        let Some(ob) = ob else {
+            // Direct DNS query: answered by the node's resolver (see `dns_hijack`).
+            if !self.user_egress_pinned && dest.port == crate::dns_hijack::DNS_PORT {
+                let hijack = self
+                    .cached_transport(
+                        DNS_HIJACK_KEY.to_string(),
+                        async {
+                            OutUdpTransport::bind_dns_hijack()
+                                .await
+                                .ok_or_else(|| anyhow!("no usable nameserver in /etc/resolv.conf"))
+                        },
+                        done,
+                        cancel,
+                        act,
+                    )
+                    .await;
+                if let Some(tr) = hijack {
+                    let _ = tr.send_dest(dest, payload).await;
+                    return;
+                }
+            }
             let _ = self.primary.send_dest(dest, payload).await;
             return;
         };
@@ -875,66 +946,89 @@ impl SessionUdpRouter {
             // drop the packet so the host IP never leaks.
             ParsedOutbound::Http { .. } | ParsedOutbound::Invalid(_) => return,
         };
-        let transport = if let Some(existing) = self.relay_cache.get(&key) {
-            existing.clone()
-        } else {
-            let now = std::time::Instant::now();
-            if self.relay_failed.get(&key).is_some_and(|until| *until > now) {
-                return;
+        // Unavailable: drop rather than leaking the node IP; QUIC falls back to
+        // TCP, which the same rule sends through the proxy.
+        if let Some(transport) = self
+            .cached_transport(
+                key,
+                OutUdpTransport::bind_for(Some(&ob), dial_cfg),
+                done,
+                cancel,
+                act,
+            )
+            .await
+        {
+            let _ = transport.send_dest(dest, payload).await;
+        }
+    }
+
+    /// The session's transport for `key`, set up with `make` on first use, with
+    /// a task forwarding its replies to `relay_tx`. `None` while a failed setup
+    /// waits out [`RELAY_UDP_RETRY`].
+    async fn cached_transport(
+        &mut self,
+        key: String,
+        make: impl std::future::Future<Output = Result<OutUdpTransport>>,
+        done: &Arc<Cancel>,
+        cancel: &Arc<Cancel>,
+        act: &Arc<Activity>,
+    ) -> Option<Arc<OutUdpTransport>> {
+        if let Some(existing) = self.relay_cache.get(&key) {
+            return Some(existing.clone());
+        }
+        let now = std::time::Instant::now();
+        if self.relay_failed.get(&key).is_some_and(|until| *until > now) {
+            return None;
+        }
+        let tr = match make.await {
+            Ok(tr) => tr,
+            Err(e) => {
+                tracing::debug!("UDP transport {key} unavailable for {RELAY_UDP_RETRY:?}: {e:#}");
+                self.relay_failed.insert(key, now + RELAY_UDP_RETRY);
+                return None;
             }
-            let tr = match OutUdpTransport::bind_for(Some(&ob), dial_cfg).await {
-                Ok(tr) => tr,
-                Err(e) => {
-                    // Drop rather than leaking the node IP; QUIC falls back to TCP,
-                    // which the same rule sends through the proxy.
-                    tracing::debug!("relay UDP unavailable, dropping for {RELAY_UDP_RETRY:?}: {e:#}");
-                    self.relay_failed.insert(key, now + RELAY_UDP_RETRY);
-                    return;
-                }
-            };
-            self.relay_failed.remove(&key);
-            let tr = Arc::new(tr);
-            let r_tr = tr.clone();
-            let r_tx = self.relay_tx.clone();
-            let r_done = done.clone();
-            let r_cancel = cancel.clone();
-            let r_act = act.clone();
-            let idle_dur = self.idle_timeout;
-            let handle = tokio::spawn(async move {
-                let cancelled = r_cancel.cancelled();
-                let finished = r_done.cancelled();
-                let idle = r_act.idle(idle_dur);
-                tokio::pin!(cancelled, finished, idle);
-                loop {
-                    let ready = tokio::select! {
-                        biased;
-                        _ = &mut cancelled => break,
-                        _ = &mut finished => break,
-                        r = r_tr.readable() => r,
-                        _ = &mut idle => break,
-                    };
-                    if ready.is_err() {
-                        break;
-                    }
-                    let pkt = {
-                        let mut rbuf = PooledBuf::acquire();
-                        match r_tr.try_recv_dest(&mut rbuf) {
-                            Ok((from, n)) => (from, rbuf[..n].to_vec()),
-                            Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => continue,
-                            Err(_) => break,
-                        }
-                    };
-                    r_act.touch();
-                    if r_tx.send(pkt).await.is_err() {
-                        break;
-                    }
-                }
-            });
-            self.relay_tasks.push(handle);
-            self.relay_cache.insert(key, tr.clone());
-            tr
         };
-        let _ = transport.send_dest(dest, payload).await;
+        self.relay_failed.remove(&key);
+        let tr = Arc::new(tr);
+        let r_tr = tr.clone();
+        let r_tx = self.relay_tx.clone();
+        let r_done = done.clone();
+        let r_cancel = cancel.clone();
+        let r_act = act.clone();
+        let idle_dur = self.idle_timeout;
+        let handle = tokio::spawn(async move {
+            let cancelled = r_cancel.cancelled();
+            let finished = r_done.cancelled();
+            let idle = r_act.idle(idle_dur);
+            tokio::pin!(cancelled, finished, idle);
+            loop {
+                let ready = tokio::select! {
+                    biased;
+                    _ = &mut cancelled => break,
+                    _ = &mut finished => break,
+                    r = r_tr.readable() => r,
+                    _ = &mut idle => break,
+                };
+                if ready.is_err() {
+                    break;
+                }
+                let pkt = {
+                    let mut rbuf = PooledBuf::acquire();
+                    match r_tr.try_recv_dest(&mut rbuf) {
+                        Ok((from, n)) => (from, rbuf[..n].to_vec()),
+                        Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+                        Err(_) => break,
+                    }
+                };
+                r_act.touch();
+                if r_tx.send(pkt).await.is_err() {
+                    break;
+                }
+            }
+        });
+        self.relay_tasks.push(handle);
+        self.relay_cache.insert(key, tr.clone());
+        Some(tr)
     }
 
     pub async fn shutdown(self) {
@@ -1120,6 +1214,91 @@ mod tests {
         router.send(&pub_dest, b"x", &limiter, &cfg, &done, &cancel, &act).await;
         assert!(router.relay_cache.is_empty() && router.relay_tasks.is_empty());
         router.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn client_dns_is_answered_by_the_node_resolver() {
+        // Stand-in for the /etc/resolv.conf nameserver: UDP and TCP on one port.
+        let (udp_ns, tcp_ns, ns) = {
+            let mut bound = None;
+            for _ in 0..16 {
+                let u = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+                let a = u.local_addr().unwrap();
+                if let Ok(t) = tokio::net::TcpListener::bind(a).await {
+                    bound = Some((u, t, a));
+                    break;
+                }
+            }
+            bound.expect("UDP and TCP on one port")
+        };
+        tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            while let Ok((n, from)) = udp_ns.recv_from(&mut buf).await {
+                let mut reply = buf[..n].to_vec();
+                reply[2] |= 0x80;
+                reply.extend_from_slice(b"node");
+                let _ = udp_ns.send_to(&reply, from).await;
+            }
+        });
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = tcp_ns.accept().await {
+                let _ = s.write_all(b"tcp-node").await;
+            }
+        });
+        crate::dns_hijack::set_test_nameserver(Some(ns));
+
+        use r2bx_common::config::LimitConfig;
+        let limiter = NodeLimiter::new(&LimitConfig::default());
+        // The node's own resolver is reached even when users may not reach loopback.
+        let cfg = DialConfig { block_private: true, ..DialConfig::default() };
+        let google = Destination::udp(Host::Ip("8.8.8.8".parse().unwrap()), 53);
+        let mut query = vec![0u8; 12];
+        query[..2].copy_from_slice(&0x4242u16.to_be_bytes());
+        let (done, cancel, act) = (Arc::new(Cancel::new()), Arc::new(Cancel::new()), Activity::new());
+
+        // Multi-destination session: the reply comes back "from 8.8.8.8:53".
+        let primary = Arc::new(OutUdpTransport::bind_for(None, &cfg).await.unwrap());
+        let (mut router, mut rx) = SessionUdpRouter::new(primary, false, Duration::from_secs(5));
+        router.send(&google, &query, &limiter, &cfg, &done, &cancel, &act).await;
+        let (from, reply) = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await.unwrap().unwrap();
+        assert_eq!(from, google);
+        assert!(reply.ends_with(b"node"), "answered by the node's resolver");
+        assert!(router.relay_cache.contains_key(DNS_HIJACK_KEY));
+        done.cancel();
+        router.shutdown().await;
+
+        // A pinned egress keeps resolving where that exit is.
+        let unroutable = Destination::udp(Host::Ip("192.0.2.1".parse().unwrap()), 53);
+        let primary = Arc::new(OutUdpTransport::bind_for(None, &cfg).await.unwrap());
+        let (mut pinned, _rx) = SessionUdpRouter::new(primary, true, Duration::from_secs(5));
+        pinned.send(&unroutable, &query, &limiter, &cfg, &done, &cancel, &act).await;
+        assert!(pinned.relay_cache.is_empty());
+        pinned.shutdown().await;
+
+        // Single-destination session to port 53.
+        let single = OutUdpTransport::bind_single(&google, None, &cfg).await.unwrap();
+        assert!(matches!(single, OutUdpTransport::DnsHijack(_)));
+        single.send_dest(&google, &query).await.unwrap();
+        let mut buf = [0u8; 64];
+        let (from, n) = tokio::time::timeout(Duration::from_secs(5), single.recv_dest(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(from, google);
+        assert!(buf[..n].ends_with(b"node"));
+        let bound = ParsedOutbound::BindIp("127.0.0.1".parse().unwrap());
+        let routed = OutUdpTransport::bind_single(&google, Some(&bound), &cfg).await.unwrap();
+        assert!(matches!(routed, OutUdpTransport::Direct { .. }), "relay routes are not hijacked");
+
+        // DNS over TCP.
+        let mut s = dial_tcp(&Destination::tcp(Host::Ip("8.8.8.8".parse().unwrap()), 53), &cfg, None)
+            .await
+            .unwrap();
+        let mut got = Vec::new();
+        s.read_to_end(&mut got).await.unwrap();
+        assert_eq!(got, b"tcp-node");
+
+        crate::dns_hijack::set_test_nameserver(None);
     }
 
     #[tokio::test]

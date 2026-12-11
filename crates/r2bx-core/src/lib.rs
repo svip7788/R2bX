@@ -1,6 +1,7 @@
 pub mod cert;
 pub mod copy;
 pub mod dns;
+pub mod dns_hijack;
 pub mod dns_upstream;
 pub mod engine;
 pub(crate) mod live;

@@ -1231,6 +1231,7 @@ async fn run_uot_v2_stream(
             match check_udp_packet(
                 &cfg.limiter,
                 !cfg.disable_sniffing,
+                cfg.dial_cfg.allow_quic,
                 &mut seen,
                 user.uid,
                 &client_ip_str,
