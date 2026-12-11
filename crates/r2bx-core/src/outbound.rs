@@ -288,12 +288,29 @@ async fn dial_tcp_addr_bound(target: SocketAddr, bind_ip: IpAddr) -> Result<TcpS
     connect_socket(socket, target).await
 }
 
+/// TCP keepalive on every outbound connection, as xray-core dials (Chrome's
+/// 45 s / 45 s). Without it a connection the client keeps idle in a pool (an
+/// HTTP/2 connection to an API, say) sends nothing for minutes, and a NAT or
+/// firewall on the way (typical in front of a SOCKS5 / residential egress)
+/// forgets it silently: the next request on it goes nowhere and the client
+/// hangs until its own timeout. The probes keep such state alive and detect a
+/// dead peer.
+const TCP_KEEPALIVE: Duration = Duration::from_secs(45);
+
 async fn connect_socket(socket: TcpSocket, target: SocketAddr) -> Result<TcpStream> {
     let stream = tokio::time::timeout(DIAL_TIMEOUT, socket.connect(target))
         .await
         .map_err(|_| anyhow!("dial {target} timed out"))??;
     let _ = stream.set_nodelay(true);
+    set_keepalive(&stream);
     Ok(stream)
+}
+
+fn set_keepalive(stream: &TcpStream) {
+    let ka = socket2::TcpKeepalive::new().with_time(TCP_KEEPALIVE);
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let ka = ka.with_interval(TCP_KEEPALIVE);
+    let _ = socket2::SockRef::from(stream).set_tcp_keepalive(&ka);
 }
 
 async fn dial_socks5_tcp(
@@ -1119,6 +1136,19 @@ pub fn bind_tcp_listener(addr: SocketAddr) -> io::Result<tokio::net::TcpListener
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn outbound_tcp_has_keepalive() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let s = dial_tcp_addr(l.local_addr().unwrap(), None).await.unwrap();
+        let sock = socket2::SockRef::from(&s);
+        assert!(sock.keepalive().unwrap());
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            assert_eq!(sock.keepalive_time().unwrap(), TCP_KEEPALIVE);
+            assert_eq!(sock.keepalive_interval().unwrap(), TCP_KEEPALIVE);
+        }
+    }
+
     use super::*;
 
     #[tokio::test]
