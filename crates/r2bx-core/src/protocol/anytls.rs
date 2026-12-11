@@ -23,7 +23,7 @@ use r2bx_common::config::NodeOptions;
 use r2bx_common::limiter::{ConnGuard, LimitCheck, NodeLimiter};
 use r2bx_common::probe::{match_probe_response, PROBE_PORT};
 use r2bx_common::ratelimit::BucketHolder;
-use r2bx_common::sniffer::sniff_tcp;
+use r2bx_common::sniffer::{sniff_tcp, tls_sni_needs_more};
 use r2bx_common::sshguard::SSH_PORT;
 use r2bx_common::types::AnyTlsConfig;
 use r2bx_common::user_table::{UserSlot, UserTable};
@@ -729,6 +729,23 @@ async fn run_stream_task(
                 return;
             }
             Err(_) => {} // Server-speaks-first protocol (e.g. SSH/SMTP): proceed to dial directly.
+        }
+    }
+    // A ClientHello split across frames (Chrome's post-quantum one): read on for
+    // up to SNIFF_TIMEOUT so its SNI, not the client-resolved IP, picks the address.
+    if !cfg.disable_sniffing && tls_sni_needs_more(&initial) {
+        let deadline = tokio::time::Instant::now() + SNIFF_TIMEOUT;
+        while tls_sni_needs_more(&initial) {
+            let more = tokio::select! {
+                _ = session_closed.cancelled() => return,
+                _ = lim_cancel.cancelled() => return,
+                _ = st_cancel.cancelled() => return,
+                res = tokio::time::timeout_at(deadline, up_rx.recv()) => res,
+            };
+            match more {
+                Ok(Some(chunk)) => initial.extend_from_slice(&chunk),
+                _ => break,
+            }
         }
     }
 

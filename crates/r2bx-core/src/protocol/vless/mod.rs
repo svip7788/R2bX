@@ -24,7 +24,7 @@ use r2bx_common::config::NodeOptions;
 use r2bx_common::limiter::{ConnGuard, LimitCheck, NodeLimiter};
 use r2bx_common::probe::{match_probe_response, PROBE_PORT};
 use r2bx_common::ratelimit::BucketHolder;
-use r2bx_common::sniffer::sniff_tcp;
+use r2bx_common::sniffer::{sniff_tcp, tls_sni_needs_more};
 use r2bx_common::sshguard::SSH_PORT;
 use r2bx_common::types::{SecurityMode, VlessConfig};
 use r2bx_common::user_table::{UserSlot, UserTable};
@@ -402,6 +402,46 @@ async fn handle_reality_vless(
                 initial_direct_leftover.extend_from_slice(&l);
                 if unpadder.switch_to_direct {
                     r_rd.switch_to_direct();
+                }
+            } else {
+                initial_plain.extend_from_slice(&pbuf[..n]);
+            }
+        }
+    }
+
+    // A large ClientHello split across records (Chrome's post-quantum one): read
+    // on for up to SNIFF_TIMEOUT so its SNI, not the client-resolved IP, picks
+    // the address (as xray-core / sing-box do).
+    if !cfg.disable_sniffing && !unpadder.switch_to_direct && tls_sni_needs_more(&initial_plain) {
+        let deadline = tokio::time::Instant::now() + SNIFF_TIMEOUT;
+        while tls_sni_needs_more(&initial_plain) {
+            let readable = tokio::select! {
+                _ = cancel.cancelled() => return Ok(()),
+                res = tokio::time::timeout_at(deadline, r_rd.wait_readable()) => res,
+            };
+            if !matches!(readable, Ok(Ok(()))) {
+                break;
+            }
+            // Not cancel-safe once a record started arriving (see above).
+            let mut pbuf = PooledBuf::acquire();
+            let n = tokio::select! {
+                _ = cancel.cancelled() => return Ok(()),
+                res = tokio::time::timeout(HANDSHAKE_TIMEOUT, r_rd.read_chunk(&mut pbuf)) => match res {
+                    Ok(Ok(n)) => n,
+                    Ok(Err(e)) => return Err(e),
+                    Err(_) => return Err(io::Error::new(io::ErrorKind::TimedOut, "first record stalled")),
+                },
+            };
+            if n == 0 {
+                break;
+            }
+            if is_vision {
+                let (u, l) = unpadder.unpad(&pbuf[..n]);
+                initial_plain.extend_from_slice(&u);
+                initial_direct_leftover.extend_from_slice(&l);
+                if unpadder.switch_to_direct {
+                    r_rd.switch_to_direct();
+                    break;
                 }
             } else {
                 initial_plain.extend_from_slice(&pbuf[..n]);
@@ -1218,6 +1258,14 @@ where
                 return Ok(());
             }
             initial.extend_from_slice(&pbuf[..n]);
+            // A ClientHello split across reads: read on until its SNI is readable.
+            let deadline = tokio::time::Instant::now() + SNIFF_TIMEOUT;
+            while !cfg.disable_sniffing && tls_sni_needs_more(&initial) {
+                match tokio::time::timeout_at(deadline, stream.read(&mut pbuf)).await {
+                    Ok(Ok(n)) if n > 0 => initial.extend_from_slice(&pbuf[..n]),
+                    _ => break,
+                }
+            }
         }
     }
 

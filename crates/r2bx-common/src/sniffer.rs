@@ -6,6 +6,7 @@
 //! uTP is a weak single-packet signal: it only counts as BitTorrent once the same
 //! user has produced [`UTP_CONFIRM_HITS`] hits within [`UTP_WINDOW`] (see [`confirm_utp`]).
 
+use std::borrow::Cow;
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
@@ -237,13 +238,63 @@ pub fn confirm_utp(uid: i64) -> bool {
 }
 
 /// Extract SNI from a TLS ClientHello record.
-pub fn sniff_tls_sni(data: &[u8]) -> Option<String> {
+/// Largest ClientHello worth waiting for (Chrome's post-quantum one is ~2 KiB).
+const MAX_CLIENT_HELLO: usize = 64 * 1024;
+
+/// Handshake bytes carried by the leading TLS handshake records of `data`: a
+/// ClientHello may span several records, and the last one may be cut off.
+/// `None` when `data` does not start with a TLS handshake record header.
+fn tls_handshake_bytes(data: &[u8]) -> Option<Cow<'_, [u8]>> {
     // TLS record header: 0x16 (Handshake), version 0x03 0x00..=0x04, 2B length
     if data.len() < 5 || data[0] != 0x16 || data[1] != 0x03 {
         return None;
     }
-    let rec_len = u16::from_be_bytes([data[3], data[4]]) as usize;
-    let payload = data.get(5..data.len().min(5 + rec_len))?;
+    let first_len = u16::from_be_bytes([data[3], data[4]]) as usize;
+    let first = &data[5..data.len().min(5 + first_len)];
+    let total = handshake_len(first);
+    // Usual case: the message fits the first record, or the data ends inside it.
+    if 5 + first_len >= data.len() || total.is_some_and(|t| t <= first.len()) {
+        return Some(Cow::Borrowed(first));
+    }
+    let mut out = first.to_vec();
+    let mut off = 5 + first_len;
+    while off + 5 <= data.len() && data[off] == 0x16 && data[off + 1] == 0x03 {
+        if handshake_len(&out).is_some_and(|t| out.len() >= t) || out.len() > MAX_CLIENT_HELLO {
+            break;
+        }
+        let len = u16::from_be_bytes([data[off + 3], data[off + 4]]) as usize;
+        out.extend_from_slice(&data[off + 5..data.len().min(off + 5 + len)]);
+        off += 5 + len;
+    }
+    Some(Cow::Owned(out))
+}
+
+/// Total length (header included) of the handshake message `hs` starts with.
+fn handshake_len(hs: &[u8]) -> Option<usize> {
+    (hs.len() >= 4).then(|| 4 + (usize::from(hs[1]) << 16 | usize::from(hs[2]) << 8 | usize::from(hs[3])))
+}
+
+/// `data` is the start of a TLS ClientHello whose SNI is not readable yet
+/// because the rest has not arrived (a large ClientHello split across reads,
+/// as Chrome's post-quantum one often is). Callers read on for a short while,
+/// like xray-core and sing-box do, before sniffing.
+pub fn tls_sni_needs_more(data: &[u8]) -> bool {
+    if data.is_empty() || data[0] != 0x16 || (data.len() >= 2 && data[1] != 0x03) {
+        return false;
+    }
+    let Some(hs) = tls_handshake_bytes(data) else {
+        return true; // record header still incomplete
+    };
+    if hs.first().is_some_and(|&t| t != 0x01) {
+        return false; // not a ClientHello
+    }
+    let complete = handshake_len(&hs).is_some_and(|t| hs.len() >= t || t > MAX_CLIENT_HELLO);
+    !complete && sniff_tls_sni(data).is_none()
+}
+
+pub fn sniff_tls_sni(data: &[u8]) -> Option<String> {
+    let hs = tls_handshake_bytes(data)?;
+    let payload: &[u8] = &hs;
     // Handshake header: 0x01 (ClientHello), 3B length
     if payload.len() < 4 || payload[0] != 0x01 {
         return None;
@@ -350,6 +401,96 @@ fn sniff_http_host(data: &[u8]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// ClientHello handshake message about Chrome's post-quantum size (~1.8 KiB),
+    /// the SNI before or after it (Chrome shuffles extension order).
+    fn client_hello(sni: &str, sni_last: bool) -> Vec<u8> {
+        let mut sni_ext = Vec::new();
+        let name = sni.as_bytes();
+        sni_ext.extend_from_slice(&0u16.to_be_bytes());
+        sni_ext.extend_from_slice(&((name.len() + 5) as u16).to_be_bytes());
+        sni_ext.extend_from_slice(&((name.len() + 3) as u16).to_be_bytes());
+        sni_ext.push(0);
+        sni_ext.extend_from_slice(&(name.len() as u16).to_be_bytes());
+        sni_ext.extend_from_slice(name);
+        let mut key_share = vec![0x00, 0x33];
+        key_share.extend_from_slice(&1700u16.to_be_bytes());
+        key_share.resize(4 + 1700, 0xab);
+        let exts = if sni_last { [key_share, sni_ext].concat() } else { [sni_ext, key_share].concat() };
+
+        let mut body = vec![0x03, 0x03];
+        body.extend_from_slice(&[7u8; 32]); // random
+        body.push(32);
+        body.extend_from_slice(&[9u8; 32]); // session id
+        body.extend_from_slice(&4u16.to_be_bytes());
+        body.extend_from_slice(&[0x13, 0x01, 0x13, 0x02]);
+        body.extend_from_slice(&[1, 0]);
+        body.extend_from_slice(&(exts.len() as u16).to_be_bytes());
+        body.extend_from_slice(&exts);
+        let len = body.len();
+        let mut hs = vec![0x01, (len >> 16) as u8, (len >> 8) as u8, len as u8];
+        hs.extend_from_slice(&body);
+        hs
+    }
+
+    /// `hs` in TLS handshake records of at most `max` bytes each.
+    fn records(hs: &[u8], max: usize) -> Vec<u8> {
+        let mut out = Vec::new();
+        for chunk in hs.chunks(max) {
+            out.extend_from_slice(&[0x16, 0x03, 0x01]);
+            out.extend_from_slice(&(chunk.len() as u16).to_be_bytes());
+            out.extend_from_slice(chunk);
+        }
+        out
+    }
+
+    #[test]
+    fn large_client_hello_split_across_reads() {
+        let hello = records(&client_hello("www.netflix.com", true), 16384);
+        assert!(hello.len() > 1460, "bigger than one TCP segment");
+        let first_segment = &hello[..1400];
+
+        // SNI after the big extension: not in the first segment, so wait for more.
+        assert_eq!(sniff_tls_sni(first_segment), None);
+        assert!(tls_sni_needs_more(first_segment));
+        assert!(tls_sni_needs_more(&hello[..3]), "record header cut off");
+        // Once complete it is read, and nothing more is awaited.
+        assert_eq!(sniff_tls_sni(&hello).as_deref(), Some("www.netflix.com"));
+        assert!(!tls_sni_needs_more(&hello));
+
+        // SNI first: readable from the first segment already, no wait.
+        let early = records(&client_hello("www.netflix.com", false), 16384);
+        assert_eq!(sniff_tls_sni(&early[..1400]).as_deref(), Some("www.netflix.com"));
+        assert!(!tls_sni_needs_more(&early[..1400]));
+    }
+
+    #[test]
+    fn client_hello_fragmented_into_many_records() {
+        let hs = client_hello("disney.com", true);
+        for max in [1, 100, 517, 1000] {
+            let data = records(&hs, max);
+            assert_eq!(sniff_tls_sni(&data).as_deref(), Some("disney.com"), "records of {max}");
+            assert!(!tls_sni_needs_more(&data));
+            assert!(tls_sni_needs_more(&data[..data.len() - 1]), "records of {max}, cut short");
+        }
+    }
+
+    #[test]
+    fn only_a_pending_client_hello_waits() {
+        for data in [
+            &b"GET / HTTP/1.1\r\nHost: a"[..],
+            b"SSH-2.0-OpenSSH_9.6\r\n",
+            b"\x17\x03\x03\x00\x10abc",             // application data
+            b"\x16\x03\x03\x00\x30\x02\x00\x00\x2c", // ServerHello
+            b"\x16\x01",                           // not TLS 1.x
+            b"",
+        ] {
+            assert!(!tls_sni_needs_more(data), "{data:?}");
+        }
+        // An absurd declared length is not waited for.
+        let huge = [0x16, 0x03, 0x01, 0x40, 0x00, 0x01, 0xff, 0xff, 0xff];
+        assert!(!tls_sni_needs_more(&huge));
+    }
 
     #[test]
     fn sniff_http_and_bt() {

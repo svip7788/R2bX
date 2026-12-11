@@ -29,7 +29,7 @@ use r2bx_common::config::NodeOptions;
 use r2bx_common::limiter::{ConnGuard, LimitCheck, NodeLimiter};
 use r2bx_common::probe::{match_probe_response, PROBE_PORT};
 use r2bx_common::ratelimit::BucketHolder;
-use r2bx_common::sniffer::sniff_tcp;
+use r2bx_common::sniffer::{sniff_tcp, tls_sni_needs_more};
 use r2bx_common::sshguard::SSH_PORT;
 use r2bx_common::types::Hysteria2Config;
 use r2bx_common::user_table::{UserSlot, UserTable};
@@ -518,6 +518,19 @@ async fn handle_tcp_stream(
                 return;
             }
             _ => {}
+        }
+        // A ClientHello split across reads (Chrome's post-quantum one): read on for
+        // up to SNIFF_TIMEOUT so its SNI, not the client-resolved IP, picks the address.
+        let deadline = tokio::time::Instant::now() + SNIFF_TIMEOUT;
+        while !cfg.disable_sniffing && tls_sni_needs_more(&initial) {
+            let more = tokio::select! {
+                _ = cancel.cancelled() => return,
+                res = tokio::time::timeout_at(deadline, recv.read(&mut pbuf)) => res,
+            };
+            match more {
+                Ok(Ok(Some(n))) if n > 0 => initial.extend_from_slice(&pbuf[..n]),
+                _ => break,
+            }
         }
     }
 

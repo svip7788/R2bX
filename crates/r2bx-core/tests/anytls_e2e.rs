@@ -531,6 +531,55 @@ async fn anytls_v2_proxy_and_fallback_e2e() {
         assert_eq!(hdr[0], 10, "expected cmdServerSettings");
     }
 
+    // 6b. TCP to an IP the client resolved itself, carrying a post-quantum-sized
+    //     ClientHello split across two frames with its SNI in the second part: the
+    //     node reads on, takes the SNI ("localhost") and dials that name instead
+    //     of the unroutable IP the client sent.
+    {
+        let tcp = TcpStream::connect(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), anytls_port))
+            .await
+            .unwrap();
+        let mut tls = connector.connect(server_name.clone(), tcp).await.unwrap();
+        let hash = Sha256::digest(user_uuid.as_bytes());
+        let mut auth = hash.to_vec();
+        auth.extend_from_slice(&0u16.to_be_bytes());
+        tls.write_all(&auth).await.unwrap();
+        tls.write_all(&frame(4, 0, b"v=2\npadding-md5=deadbeef")).await.unwrap();
+        let mut hdr = [0u8; 7];
+        for _ in 0..2 {
+            tls.read_exact(&mut hdr).await.unwrap();
+            let mut body = vec![0u8; u16::from_be_bytes([hdr[5], hdr[6]]) as usize];
+            tls.read_exact(&mut body).await.unwrap();
+        }
+
+        let hello = big_client_hello("localhost");
+        let (head, tail) = hello.split_at(1400);
+        assert!(r2bx_common::sniffer::sniff_tls_sni(head).is_none(), "SNI only in the second part");
+        tls.write_all(&frame(1, 1, b"")).await.unwrap();
+        let mut first = Vec::new();
+        write_socksaddr(&Host::Ip("192.0.2.1".parse().unwrap()), echo_addr.port(), &mut first).unwrap();
+        first.extend_from_slice(head);
+        tls.write_all(&frame(2, 1, &first)).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        tls.write_all(&frame(2, 1, tail)).await.unwrap();
+
+        let mut echoed = Vec::new();
+        while echoed.len() < hello.len() {
+            tokio::time::timeout(Duration::from_secs(5), tls.read_exact(&mut hdr))
+                .await
+                .expect("no reply: dialed the client's IP, not the SNI")
+                .unwrap();
+            let mut body = vec![0u8; u16::from_be_bytes([hdr[5], hdr[6]]) as usize];
+            tls.read_exact(&mut body).await.unwrap();
+            match hdr[0] {
+                7 => assert!(body.is_empty(), "SYNACK error: {}", String::from_utf8_lossy(&body)),
+                2 => echoed.extend_from_slice(&body),
+                other => panic!("unexpected frame {other}"),
+            }
+        }
+        assert_eq!(echoed, hello);
+    }
+
     // 7. A probe shorter than the 34-byte auth header is forwarded as soon as it
     //    arrives, not after the handshake timeout.
     {
@@ -549,4 +598,43 @@ async fn anytls_v2_proxy_and_fallback_e2e() {
     }
 
     engine.close_all().await;
+}
+
+/// AnyTLS frame: cmd, stream id, length-prefixed data.
+fn frame(cmd: u8, sid: u32, data: &[u8]) -> Vec<u8> {
+    let mut f = vec![cmd];
+    f.extend_from_slice(&sid.to_be_bytes());
+    f.extend_from_slice(&(data.len() as u16).to_be_bytes());
+    f.extend_from_slice(data);
+    f
+}
+
+/// One-record TLS ClientHello of Chrome's post-quantum size (~1.8 KiB) with the
+/// SNI extension after the big key_share (Chrome shuffles extension order).
+fn big_client_hello(sni: &str) -> Vec<u8> {
+    let name = sni.as_bytes();
+    let mut exts = vec![0x00, 0x33];
+    exts.extend_from_slice(&1700u16.to_be_bytes());
+    exts.resize(4 + 1700, 0xab);
+    exts.extend_from_slice(&0u16.to_be_bytes());
+    exts.extend_from_slice(&((name.len() + 5) as u16).to_be_bytes());
+    exts.extend_from_slice(&((name.len() + 3) as u16).to_be_bytes());
+    exts.push(0);
+    exts.extend_from_slice(&(name.len() as u16).to_be_bytes());
+    exts.extend_from_slice(name);
+
+    let mut body = vec![0x03, 0x03];
+    body.extend_from_slice(&[7u8; 32]);
+    body.push(32);
+    body.extend_from_slice(&[9u8; 32]);
+    body.extend_from_slice(&[0x00, 0x02, 0x13, 0x01, 0x01, 0x00]);
+    body.extend_from_slice(&(exts.len() as u16).to_be_bytes());
+    body.extend_from_slice(&exts);
+    let len = body.len();
+    let mut hs = vec![0x01, (len >> 16) as u8, (len >> 8) as u8, len as u8];
+    hs.extend_from_slice(&body);
+    let mut rec = vec![0x16, 0x03, 0x01];
+    rec.extend_from_slice(&(hs.len() as u16).to_be_bytes());
+    rec.extend_from_slice(&hs);
+    rec
 }
