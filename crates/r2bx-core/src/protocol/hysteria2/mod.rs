@@ -107,10 +107,12 @@ fn build_transport_config(target_bps: Arc<AtomicU64>, salamander: bool) -> Arc<T
     // Receive windows only bound *client upload* (client→server) data we may
     // have to buffer. A rate-limited user, or a target that reads slowly, leaves
     // up to the full window queued in server memory per connection: at 20 MiB
-    // that was ~2 GiB for 100 such users. 10 MiB / 4 MiB still allows ~400 /
-    // ~160 Mbit/s upload per connection / stream at 200 ms RTT. Download speed
-    // is governed by the client's windows and Brutal, unaffected by these.
-    tc.stream_receive_window(VarInt::from_u32(4 * 1024 * 1024));
+    // that was ~2 GiB for 100 such users. The connection window is that bound;
+    // a stream may use most of it (8 MiB, as Hysteria does), since on a lossy
+    // long link a stream window holes from lost packets: 4 MiB held one upload
+    // to 10 MB/s at 180 ms RTT and 1% loss, against 16 MB/s for V2bX-pro.
+    // Download speed is governed by the client's windows and Brutal.
+    tc.stream_receive_window(VarInt::from_u32(8 * 1024 * 1024));
     tc.receive_window(VarInt::from_u32(10 * 1024 * 1024));
     tc.congestion_controller_factory(Arc::new(BrutalFactory::new(target_bps)));
     Arc::new(tc)
