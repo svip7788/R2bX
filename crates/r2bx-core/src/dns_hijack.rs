@@ -22,9 +22,9 @@ use tokio::net::UdpSocket;
 use r2bx_common::addr::{Destination, Host};
 
 pub const DNS_PORT: u16 = 53;
-/// HTTP/3 (QUIC). Sent to an IP the client resolved with its own DNS it would
-/// bypass the node's unlock DNS, so it is dropped (see `AllowQUIC`): the client
-/// falls back to TCP, whose TLS SNI is re-resolved on the node.
+/// HTTP/3 (QUIC). Sent to an IP the client resolved with its own DNS it
+/// bypasses the node's unlock DNS; with `AllowQUIC` off it is dropped and the
+/// client falls back to TCP, whose TLS SNI is re-resolved on the node.
 pub const QUIC_PORT: u16 = 443;
 
 const RESOLV_CONF: &str = "/etc/resolv.conf";

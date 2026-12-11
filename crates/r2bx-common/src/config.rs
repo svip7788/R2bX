@@ -210,10 +210,12 @@ pub struct NodeOptions {
     /// services bound to 127.0.0.1 on the node or to the provider's metadata API.
     #[serde(rename = "AllowPrivateOutbound", default)]
     pub allow_private_outbound: bool,
-    /// Relay QUIC (UDP 443) to IP targets. Off by default: a client that
-    /// resolved the name with its own DNS would bypass the node's (unlock) DNS;
-    /// blocked, it falls back to TCP, whose TLS SNI is resolved on the node.
-    #[serde(rename = "AllowQUIC", default)]
+    /// Relay QUIC (UDP 443) to IP targets. On by default: blocking it made
+    /// every TUN-mode client wait out its QUIC attempt before falling back to
+    /// TCP (slow video starts, speed tests that never ramp up). Off, a client
+    /// that resolved the name with its own DNS cannot bypass the node's (unlock)
+    /// DNS over QUIC; it falls back to TCP, whose TLS SNI is resolved on the node.
+    #[serde(rename = "AllowQUIC", default = "default_allow_quic")]
     pub allow_quic: bool,
     #[serde(rename = "LimitConfig", default)]
     pub limit_config: LimitConfig,
@@ -227,6 +229,10 @@ fn default_listen_ip() -> String {
 
 fn default_device_online_min() -> i64 {
     200
+}
+
+fn default_allow_quic() -> bool {
+    true
 }
 
 fn default_dns_type() -> String {
@@ -244,7 +250,7 @@ impl Default for NodeOptions {
             disable_sniffing: false,
             dns_type: default_dns_type(),
             allow_private_outbound: false,
-            allow_quic: false,
+            allow_quic: default_allow_quic(),
             limit_config: LimitConfig::default(),
             cert_config: CertConfig::default(),
         }
@@ -448,6 +454,15 @@ pub fn strip_json_comments(input: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quic_is_allowed_unless_turned_off() {
+        let o: NodeOptions = serde_json::from_str("{}").unwrap();
+        assert!(o.allow_quic);
+        assert!(NodeOptions::default().allow_quic);
+        let o: NodeOptions = serde_json::from_str(r#"{"AllowQUIC": false}"#).unwrap();
+        assert!(!o.allow_quic);
+    }
 
     #[test]
     fn json5_comments_and_trailing_comma() {

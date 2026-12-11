@@ -54,8 +54,8 @@ pub struct DialConfig {
     pub dns_strategy: DnsStrategy,
     /// Refuse user destinations that are (or resolve to) internal addresses.
     pub block_private: bool,
-    /// Relay QUIC (UDP 443) to IP targets. Off by default: see
-    /// [`crate::dns_hijack::QUIC_PORT`].
+    /// Relay QUIC (UDP 443) to IP targets (node option `AllowQUIC`, on by
+    /// default): see [`crate::dns_hijack::QUIC_PORT`].
     pub allow_quic: bool,
 }
 
@@ -65,7 +65,7 @@ impl Default for DialConfig {
             send_ip: None,
             dns_strategy: DnsStrategy::ForceIPv4,
             block_private: false,
-            allow_quic: false,
+            allow_quic: true,
         }
     }
 }
