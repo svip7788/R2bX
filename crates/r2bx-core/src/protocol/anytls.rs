@@ -53,6 +53,8 @@ const MAX_FRAME_PAYLOAD: usize = 0xffff;
 /// 8 × ≤64 KiB (typically 8 × 16 KiB) instead of 64 × 64 KiB = 4 MiB, which with
 /// 1024 streams/session allowed ~4 GiB per session.
 const STREAM_QUEUE_FRAMES: usize = 8;
+/// Most queued uplink frames written to the target in one `writev`.
+const UPLINK_BATCH: usize = STREAM_QUEUE_FRAMES;
 /// Session downlink queue depth (frames; up to 64 KiB each in bulk). Every stream of a session feeds this
 /// one queue; 256 let a client slower than its targets park 4 MiB per session
 /// (16 MiB with 64 KiB UoT frames). The writer drains in batches, so a short
@@ -573,8 +575,7 @@ where
                 if len == 0 {
                     continue;
                 }
-                let mut payload = vec![0u8; len];
-                read_body(&mut reader, &mut payload, &mut idle).await?;
+                let payload = read_body_vec(&mut reader, len, &mut idle).await?;
 
                 if let Some(entry) = streams.get(&sid) {
                     // Fast path: queue has room (no timer, no sender clone).
@@ -903,33 +904,59 @@ async fn run_stream_task(
     let up_act = act.clone();
 
     let up_task = tokio::spawn(async move {
-        loop {
+        // Registered once for the stream rather than once per frame: each
+        // `cancelled()` takes the lock of a `Notify` shared with every stream of
+        // the session (or every connection of the user).
+        let stop = async {
             tokio::select! {
-                _ = up_sess.cancelled() => break,
-                _ = up_lim.cancelled() => break,
-                _ = up_done.cancelled() => break,
-                _ = up_st.cancelled() => break,
-                chunk = up_rx.recv() => match chunk {
-                    Some(data) => {
-                        up_act.touch();
-                        up_user.add_up(data.len() as u64);
-                        if let Some(bh) = &up_bucket {
-                            bh.wait(data.len()).await;
-                        }
-                        if wr.write_all(&data).await.is_err() {
+                _ = up_sess.cancelled() => {}
+                _ = up_lim.cancelled() => {}
+                _ = up_done.cancelled() => {}
+                _ = up_st.cancelled() => {}
+            }
+        };
+        tokio::pin!(stop);
+        let mut batch: Vec<Vec<u8>> = Vec::new();
+        loop {
+            let first = tokio::select! {
+                biased;
+                _ = &mut stop => break,
+                chunk = up_rx.recv() => chunk,
+            };
+            // `None`: CMD_FIN (the session dropped the sender).
+            let mut fin = first.is_none();
+            if let Some(data) = first {
+                batch.push(data);
+                // Frames that queued up meanwhile go out in the same write.
+                while batch.len() < UPLINK_BATCH {
+                    match up_rx.try_recv() {
+                        Ok(d) => batch.push(d),
+                        Err(mpsc::error::TryRecvError::Empty) => break,
+                        Err(mpsc::error::TryRecvError::Disconnected) => {
+                            fin = true;
                             break;
                         }
                     }
-                    None => {
-                        // CMD_FIN. AnyTLS has no half-close: the client has dropped the
-                        // stream and discards anything further for it. Queued uplink was
-                        // flushed above; now stop the downlink too, instead of pulling the
-                        // rest of a cancelled download from the target and billing it.
-                        let _ = wr.shutdown().await;
-                        up_st.cancel();
-                        break;
-                    }
                 }
+                let total: usize = batch.iter().map(Vec::len).sum();
+                up_act.touch();
+                up_user.add_up(total as u64);
+                if let Some(bh) = &up_bucket {
+                    bh.wait(total).await;
+                }
+                if write_all_batch(&mut wr, &batch).await.is_err() {
+                    break;
+                }
+                batch.clear();
+            }
+            if fin {
+                // AnyTLS has no half-close: the client has dropped the stream and
+                // discards anything further for it. Queued uplink was written
+                // above; now stop the downlink too, instead of pulling the rest of
+                // a cancelled download from the target and billing it.
+                let _ = wr.shutdown().await;
+                up_st.cancel();
+                break;
             }
         }
     });
@@ -1324,6 +1351,24 @@ async fn run_uot_v2_stream(
         .await;
 }
 
+/// Write every buffer of `batch`, in order, with as few syscalls as the
+/// socket allows (one `writev` when it takes them all).
+async fn write_all_batch(wr: &mut tokio::net::tcp::OwnedWriteHalf, batch: &[Vec<u8>]) -> io::Result<()> {
+    if let [one] = batch {
+        return wr.write_all(one).await;
+    }
+    let mut slices: Vec<io::IoSlice<'_>> = batch.iter().map(|b| io::IoSlice::new(b)).collect();
+    let mut rest = &mut slices[..];
+    while !rest.is_empty() {
+        let n = wr.write_vectored(rest).await?;
+        if n == 0 {
+            return Err(io::ErrorKind::WriteZero.into());
+        }
+        io::IoSlice::advance_slices(&mut rest, n);
+    }
+    Ok(())
+}
+
 async fn send_frame_or_closed(
     tx: &mpsc::Sender<OutFrame>,
     closed: &Cancel,
@@ -1378,6 +1423,39 @@ const FRAME_BODY_STALL: Duration = Duration::from_secs(30);
 
 /// `read_exact` bounded by the session's shared timer. With data already
 /// buffered (the common case) the timer is not even polled.
+/// `read_body` into a new `Vec` of exactly `len` bytes, without zeroing it
+/// first: the bytes are read straight into its spare capacity.
+async fn read_body_vec<R: AsyncRead + Unpin>(
+    r: &mut R,
+    len: usize,
+    idle: &mut std::pin::Pin<&mut tokio::time::Sleep>,
+) -> io::Result<Vec<u8>> {
+    let mut buf = Vec::with_capacity(len);
+    let mut last = tokio::time::Instant::now();
+    while buf.len() < len {
+        let mut limited = (&mut *r).take((len - buf.len()) as u64);
+        tokio::select! {
+            biased;
+            res = limited.read_buf(&mut buf) => {
+                if res? == 0 {
+                    return Err(io::ErrorKind::UnexpectedEof.into());
+                }
+                if buf.len() < len {
+                    last = tokio::time::Instant::now();
+                }
+            }
+            _ = idle.as_mut() => {
+                let deadline = last + FRAME_BODY_STALL;
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(io::Error::new(io::ErrorKind::TimedOut, "anytls frame body stalled"));
+                }
+                idle.as_mut().reset(deadline);
+            }
+        }
+    }
+    Ok(buf)
+}
+
 async fn read_body<R: AsyncRead + Unpin>(
     r: &mut R,
     buf: &mut [u8],
