@@ -1108,7 +1108,16 @@ async fn run_upgrade(
     let sysctl_dst = Path::new("/etc/sysctl.d/99-r2bx-performance.conf");
     if sysctl_src.exists() {
         let _ = tokio::fs::create_dir_all("/etc/sysctl.d").await;
-        let _ = tokio::fs::copy(&sysctl_src, sysctl_dst).await;
+        if tokio::fs::copy(&sysctl_src, sysctl_dst).await.is_ok() {
+            // Apply now rather than at the next reboot. Best effort, bounded.
+            let apply = tokio::process::Command::new("sysctl")
+                .arg("-p")
+                .arg(sysctl_dst)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+            let _ = tokio::time::timeout(Duration::from_secs(10), apply).await;
+        }
     }
 
     progress(format!("已替换 {}（旧版本备份为 R2bX.bak，可用 r2bx rollback 回滚）", exe.display()));
