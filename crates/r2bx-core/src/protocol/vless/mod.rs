@@ -873,6 +873,13 @@ async fn handle_reality_udp(
 
     // Uplink VLESS UDP framing: `[2B BE len][payload]`
     let mut pending = initial_buf;
+    // QUIC to an IP: routed by the SNI of its ClientHello, like TCP.
+    let mut quic = (!cfg.disable_sniffing
+        && override_outbound.is_none()
+        && matches!(dest.host, Host::Ip(_))
+        && dest.port == crate::outbound::QUIC_PORT)
+        .then(crate::outbound::QuicSingle::default);
+    let mut send_to = dest.clone();
     let mut first_pkt = true;
     loop {
         // Parse with a cursor and compact once per read: draining per packet
@@ -901,7 +908,27 @@ async fn handle_reality_udp(
             if let Some(bh) = &bucket {
                 bh.wait(payload.len()).await;
             }
-            let _ = transport.send_dest(&dest, payload).await;
+            if let Some(q) = quic.as_mut() {
+                match q.feed(payload, &dest, &cfg.limiter, &cfg.dial_cfg).await {
+                    crate::outbound::QuicSingleStep::Hold => continue,
+                    crate::outbound::QuicSingleStep::Drop => {
+                        done.cancel();
+                        crate::copy::join_or_abort(down_task, crate::copy::RELAY_TASK_GRACE).await;
+                        return Ok(());
+                    }
+                    crate::outbound::QuicSingleStep::Flush { packets, to } => {
+                        quic = None;
+                        if let Some(to) = to {
+                            send_to = to;
+                        }
+                        for p in &packets {
+                            let _ = transport.send_dest(&send_to, p).await;
+                        }
+                        continue;
+                    }
+                }
+            }
+            let _ = transport.send_dest(&send_to, payload).await;
         }
         pending.drain(..off);
         if pending.len() > MAX_UDP_PENDING_BUF {
@@ -1457,6 +1484,13 @@ where
     });
 
     let mut pending = Vec::new();
+    // QUIC to an IP: routed by the SNI of its ClientHello, like TCP.
+    let mut quic = (!cfg.disable_sniffing
+        && override_outbound.is_none()
+        && matches!(dest.host, Host::Ip(_))
+        && dest.port == crate::outbound::QUIC_PORT)
+        .then(crate::outbound::QuicSingle::default);
+    let mut send_to = dest.clone();
     let mut first_pkt = true;
     loop {
         // Parse with a cursor and compact once per read: draining per packet
@@ -1485,7 +1519,27 @@ where
             if let Some(bh) = &bucket {
                 bh.wait(payload.len()).await;
             }
-            let _ = transport.send_dest(&dest, payload).await;
+            if let Some(q) = quic.as_mut() {
+                match q.feed(payload, &dest, &cfg.limiter, &cfg.dial_cfg).await {
+                    crate::outbound::QuicSingleStep::Hold => continue,
+                    crate::outbound::QuicSingleStep::Drop => {
+                        done.cancel();
+                        crate::copy::join_or_abort(down_task, crate::copy::RELAY_TASK_GRACE).await;
+                        return Ok(());
+                    }
+                    crate::outbound::QuicSingleStep::Flush { packets, to } => {
+                        quic = None;
+                        if let Some(to) = to {
+                            send_to = to;
+                        }
+                        for p in &packets {
+                            let _ = transport.send_dest(&send_to, p).await;
+                        }
+                        continue;
+                    }
+                }
+            }
+            let _ = transport.send_dest(&send_to, payload).await;
         }
         pending.drain(..off);
         if pending.len() > MAX_UDP_PENDING_BUF {

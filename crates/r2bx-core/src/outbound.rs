@@ -939,13 +939,100 @@ enum QuicFlow {
     Drop,
 }
 
+/// Where QUIC that a client sent to `client_addr` should go, now that its
+/// ClientHello names `sni`.
+pub(crate) enum QuicSniRoute {
+    /// Matched a proxy relay rule: drop, so the client retries over TCP.
+    Drop,
+    /// No better address (the node resolves it the same, or not at all).
+    AsIs,
+    /// The node's (or a `dns` rule's) answer for `sni`.
+    To(SocketAddr),
+}
+
+pub(crate) async fn quic_sni_route(
+    sni: &str,
+    client_addr: SocketAddr,
+    limiter: &NodeLimiter,
+    dial_cfg: &DialConfig,
+) -> QuicSniRoute {
+    let mut dns = None;
+    if limiter.has_relay_rules() {
+        match limiter.match_relay_outbound(sni, None, client_addr.port()) {
+            None => {}
+            Some(ParsedOutbound::Dns(server)) => dns = Some(server),
+            Some(_) => return QuicSniRoute::Drop,
+        }
+    }
+    let named = Destination::udp(Host::Domain(sni.to_string()), client_addr.port());
+    match resolve_dest_via(&named, dial_cfg, dns.as_deref()).await {
+        Ok(addr) if normalize_ip(addr.ip()) != normalize_ip(client_addr.ip()) => QuicSniRoute::To(addr),
+        _ => QuicSniRoute::AsIs,
+    }
+}
+
+/// QUIC sniffing for a single-destination UDP session (plain VLESS UDP): the
+/// first packets wait until the SNI is read, then the session goes on to the
+/// address [`quic_sni_route`] picks. Replies carry no source address there, so
+/// nothing needs mapping back.
+#[derive(Default)]
+pub(crate) struct QuicSingle {
+    hello: crate::quic_sniff::QuicHello,
+    held: Vec<Vec<u8>>,
+    since: Option<std::time::Instant>,
+}
+
+pub(crate) enum QuicSingleStep {
+    /// Packet held; wait for the next one.
+    Hold,
+    /// Send these (held packets, in order) and stop sniffing; `to` replaces the
+    /// destination for the rest of the session.
+    Flush { packets: Vec<Vec<u8>>, to: Option<Destination> },
+    /// The SNI matched a proxy rule: end the session (the client retries over TCP).
+    Drop,
+}
+
+impl QuicSingle {
+    pub(crate) async fn feed(
+        &mut self,
+        payload: &[u8],
+        dest: &Destination,
+        limiter: &NodeLimiter,
+        dial_cfg: &DialConfig,
+    ) -> QuicSingleStep {
+        use crate::quic_sniff::{QuicHello, QuicSniff};
+        let initial = QuicHello::is_initial(payload);
+        let since = *self.since.get_or_insert_with(std::time::Instant::now);
+        let Host::Ip(ip) = dest.host else {
+            return QuicSingleStep::Flush { packets: vec![payload.to_vec()], to: None };
+        };
+        if self.held.is_empty() && !initial {
+            return QuicSingleStep::Flush { packets: vec![payload.to_vec()], to: None };
+        }
+        let verdict = if initial { self.hello.feed(payload) } else { QuicSniff::NeedMore };
+        self.held.push(payload.to_vec());
+        let to = match verdict {
+            QuicSniff::NeedMore if since.elapsed() < QUIC_SNIFF_WAIT => return QuicSingleStep::Hold,
+            QuicSniff::Sni(sni) => {
+                match quic_sni_route(&sni, SocketAddr::new(ip, dest.port), limiter, dial_cfg).await {
+                    QuicSniRoute::Drop => return QuicSingleStep::Drop,
+                    QuicSniRoute::AsIs => None,
+                    QuicSniRoute::To(a) => Some(Destination::udp(Host::Ip(normalize_ip(a.ip())), a.port())),
+                }
+            }
+            _ => None,
+        };
+        QuicSingleStep::Flush { packets: std::mem::take(&mut self.held), to }
+    }
+}
+
 /// Longest a QUIC flow's first packets are held while its ClientHello arrives.
-const QUIC_SNIFF_WAIT: Duration = Duration::from_millis(300);
+pub(crate) const QUIC_SNIFF_WAIT: Duration = Duration::from_millis(300);
 /// QUIC flows tracked per UDP session; later ones are routed as addressed.
 const MAX_QUIC_FLOWS: usize = 64;
 /// `relay_cache` key of the session's socket for re-addressed QUIC.
 const QUIC_REMAP_KEY: &str = "quic-remap";
-const QUIC_PORT: u16 = 443;
+pub(crate) const QUIC_PORT: u16 = 443;
 
 impl SessionUdpRouter {
     pub fn new(
@@ -1056,21 +1143,11 @@ impl SessionUdpRouter {
         cancel: &Arc<Cancel>,
         act: &Arc<Activity>,
     ) -> QuicFlow {
-        let named = Destination::udp(Host::Domain(sni.to_string()), client_addr.port());
-        let mut dns = None;
-        if limiter.has_relay_rules() {
-            match limiter.match_relay_outbound(sni, None, client_addr.port()) {
-                None => {}
-                Some(ParsedOutbound::Dns(server)) => dns = Some(server),
-                Some(_) => return QuicFlow::Drop,
-            }
-        }
-        let Ok(node_addr) = resolve_dest_via(&named, dial_cfg, dns.as_deref()).await else {
-            return QuicFlow::AsIs;
+        let node_addr = match quic_sni_route(sni, client_addr, limiter, dial_cfg).await {
+            QuicSniRoute::Drop => return QuicFlow::Drop,
+            QuicSniRoute::AsIs => return QuicFlow::AsIs,
+            QuicSniRoute::To(addr) => addr,
         };
-        if normalize_ip(node_addr.ip()) == normalize_ip(client_addr.ip()) {
-            return QuicFlow::AsIs;
-        }
         let make = async {
             match OutUdpTransport::bind_for(None, dial_cfg).await? {
                 OutUdpTransport::Direct { sock, .. } => Ok(OutUdpTransport::QuicRemap {
@@ -1745,5 +1822,57 @@ mod tests {
         }
         assert!(router.relay_cache.is_empty(), "no remap socket for an unchanged address");
         router.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn single_destination_quic_follows_its_sni() {
+        use r2bx_common::config::LimitConfig;
+        use r2bx_common::types::{NodeRules, RelayRule};
+        let cfg = DialConfig::default();
+        let limiter = NodeLimiter::new(&LimitConfig::default());
+        let flight = crate::quic_sniff::test_client_initials("localhost", 120).await;
+        let dest = Destination::udp(Host::Ip("203.0.113.7".parse().unwrap()), 443);
+        let mut q = QuicSingle::default();
+        let mut out = None;
+        for d in &flight {
+            match q.feed(d, &dest, &limiter, &cfg).await {
+                QuicSingleStep::Hold => {}
+                QuicSingleStep::Flush { packets, to } => {
+                    out = Some((packets, to));
+                    break;
+                }
+                QuicSingleStep::Drop => panic!("not proxied"),
+            }
+        }
+        let (packets, to) = out.expect("SNI read from the flight");
+        assert_eq!(packets, flight[..packets.len()].to_vec(), "held packets kept in order");
+        assert_eq!(to, Some(Destination::udp(Host::Ip("127.0.0.1".parse().unwrap()), 443)));
+
+        // Not QUIC: sent as is, right away.
+        let mut q = QuicSingle::default();
+        assert!(matches!(
+            q.feed(b"dns?", &dest, &limiter, &cfg).await,
+            QuicSingleStep::Flush { to: None, .. }
+        ));
+
+        // SNI under a proxy rule: the session ends.
+        limiter.update_rules(&NodeRules {
+            relay: vec![RelayRule { id: 1, matches: vec!["domain:google.com".into()], outbound: "socks5://127.0.0.1:9".into() }],
+            ..NodeRules::default()
+        });
+        let flight = crate::quic_sniff::test_client_initials("gemini.google.com", 120).await;
+        let mut q = QuicSingle::default();
+        let mut dropped = false;
+        for d in &flight {
+            match q.feed(d, &dest, &limiter, &cfg).await {
+                QuicSingleStep::Hold => {}
+                QuicSingleStep::Drop => {
+                    dropped = true;
+                    break;
+                }
+                QuicSingleStep::Flush { .. } => break,
+            }
+        }
+        assert!(dropped);
     }
 }
