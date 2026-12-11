@@ -220,7 +220,7 @@ where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let (rd, mut wr) = tokio::io::split(stream);
-    let mut reader = BufReader::with_capacity(8192, rd);
+    let mut reader = BufReader::with_capacity(2048, rd);
 
     // 1. Read 34-byte auth header: 32B SHA-256(password) + 2B BE padlen.
     //    Decided on the first read, like the reference: a client writes the
