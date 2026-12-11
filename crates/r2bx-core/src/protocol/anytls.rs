@@ -1164,6 +1164,7 @@ async fn run_uot_v2_stream(
     let transport = Arc::new(transport);
     let (mut router, mut relay_rx) =
         SessionUdpRouter::new(transport.clone(), user_egress.is_some(), DEFAULT_CONN_IDLE);
+    router.sniff_quic(!cfg.disable_sniffing);
 
     // Downlink UDP reader task (0 bytes buffered while idle)
     let done = Arc::new(Cancel::new());

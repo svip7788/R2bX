@@ -293,8 +293,13 @@ pub fn tls_sni_needs_more(data: &[u8]) -> bool {
 }
 
 pub fn sniff_tls_sni(data: &[u8]) -> Option<String> {
-    let hs = tls_handshake_bytes(data)?;
-    let payload: &[u8] = &hs;
+    client_hello_sni(&tls_handshake_bytes(data)?)
+}
+
+/// SNI of a ClientHello handshake message (header included), outside any TLS
+/// record: as carried in QUIC CRYPTO frames. `None` while the extension has not
+/// arrived yet, or when there is none.
+pub fn client_hello_sni(payload: &[u8]) -> Option<String> {
     // Handshake header: 0x01 (ClientHello), 3B length
     if payload.len() < 4 || payload[0] != 0x01 {
         return None;

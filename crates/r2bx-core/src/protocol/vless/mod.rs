@@ -962,6 +962,7 @@ async fn handle_reality_xudp(
     let transport = Arc::new(transport);
     let (mut router, mut relay_rx) =
         SessionUdpRouter::new(transport.clone(), user_egress.is_some(), UDP_IDLE_TIMEOUT);
+    router.sniff_quic(!cfg.disable_sniffing);
 
     let tls_filter = Arc::new(Mutex::new(VisionTlsFilter::default()));
     let peer_sessions: Arc<Mutex<HashMap<SocketAddr, u16>>> = Arc::new(Mutex::new(HashMap::new()));
@@ -1534,6 +1535,7 @@ where
     let transport = Arc::new(transport);
     let (mut router, mut relay_rx) =
         SessionUdpRouter::new(transport.clone(), user_egress.is_some(), UDP_IDLE_TIMEOUT);
+    router.sniff_quic(!cfg.disable_sniffing);
 
     let (mut s_rd, mut s_wr) = tokio::io::split(stream);
     let peer_sessions: Arc<Mutex<HashMap<SocketAddr, u16>>> = Arc::new(Mutex::new(HashMap::new()));

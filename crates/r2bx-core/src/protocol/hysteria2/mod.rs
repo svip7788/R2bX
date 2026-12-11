@@ -915,6 +915,7 @@ async fn run_udp_session_worker(
     let transport = Arc::new(transport);
     let (mut router, mut relay_rx) =
         SessionUdpRouter::new(transport.clone(), user_egress.is_some(), UDP_SESSION_IDLE);
+    router.sniff_quic(!cfg.disable_sniffing);
 
     // Downlink UDP reader -> fragment & send QUIC datagrams
     let down_tr = transport.clone();

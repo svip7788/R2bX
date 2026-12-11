@@ -685,6 +685,13 @@ pub enum OutUdpTransport {
     Shadowsocks(ShadowsocksUdpRelay),
     /// Client DNS queries answered by the node's resolver (see `dns_hijack`).
     DnsHijack(crate::dns_hijack::DnsHijack),
+    /// QUIC sent to the address the node resolved for its SNI rather than the
+    /// one the client resolved; replies are reported as coming from the
+    /// client's address (`back`: node address → client address).
+    QuicRemap {
+        sock: OutUdp,
+        back: parking_lot::Mutex<rustc_hash::FxHashMap<SocketAddr, SocketAddr>>,
+    },
 }
 
 impl OutUdpTransport {
@@ -807,6 +814,30 @@ impl OutUdpTransport {
             Self::Socks5(relay) => relay.send_dest(dest, payload).await,
             Self::Shadowsocks(relay) => relay.send_dest(dest, payload).await,
             Self::DnsHijack(h) => Ok(h.send_dest(dest, payload).await?),
+            Self::QuicRemap { sock, .. } => match dest.host {
+                Host::Ip(ip) => Ok(send_udp_to(sock, payload, SocketAddr::new(ip, dest.port)).await?),
+                Host::Domain(_) => bail!("QUIC remap target must be an address"),
+            },
+        }
+    }
+
+    /// Map replies from `node` (the address the node resolved) to `client`
+    /// (the address the client sent to). `false` if `node` already stands for
+    /// another client address: replies could not be told apart.
+    fn quic_remap(&self, node: SocketAddr, client: SocketAddr) -> bool {
+        let Self::QuicRemap { back, .. } = self else { return false };
+        let mut back = back.lock();
+        *back.entry(node).or_insert(client) == client
+    }
+
+    fn quic_unmap(&self, src: Destination) -> Destination {
+        let Self::QuicRemap { back, .. } = self else { return src };
+        match src.host {
+            Host::Ip(ip) => match back.lock().get(&SocketAddr::new(ip, src.port)) {
+                Some(client) => Destination::udp(Host::Ip(normalize_ip(client.ip())), client.port()),
+                None => src,
+            },
+            Host::Domain(_) => src,
         }
     }
 
@@ -816,6 +847,7 @@ impl OutUdpTransport {
             Self::Socks5(relay) => relay.readable().await,
             Self::Shadowsocks(relay) => relay.readable().await,
             Self::DnsHijack(h) => h.readable().await,
+            Self::QuicRemap { sock, .. } => sock.readable().await,
         }
     }
 
@@ -829,6 +861,11 @@ impl OutUdpTransport {
             Self::Socks5(relay) => relay.try_recv_dest(buf),
             Self::Shadowsocks(relay) => relay.try_recv_dest(buf),
             Self::DnsHijack(h) => h.try_recv_dest(buf),
+            Self::QuicRemap { sock, .. } => {
+                let (n, src) = sock.try_recv_from(buf)?;
+                let src = Destination::udp(Host::Ip(normalize_ip(src.ip())), src.port());
+                Ok((self.quic_unmap(src), n))
+            }
         }
     }
 
@@ -842,6 +879,11 @@ impl OutUdpTransport {
             Self::Socks5(relay) => relay.recv_dest(buf).await,
             Self::Shadowsocks(relay) => relay.recv_dest(buf).await,
             Self::DnsHijack(h) => Ok(h.recv_dest(buf).await?),
+            Self::QuicRemap { sock, .. } => {
+                let (n, src) = sock.recv_from(buf).await?;
+                let src = Destination::udp(Host::Ip(normalize_ip(src.ip())), src.port());
+                Ok((self.quic_unmap(src), n))
+            }
         }
     }
 }
@@ -873,7 +915,37 @@ pub struct SessionUdpRouter {
     relay_tasks: Vec<JoinHandle<()>>,
     relay_tx: mpsc::Sender<(Destination, Vec<u8>)>,
     idle_timeout: Duration,
+    /// Read the SNI of QUIC sent to an IP and route it by name (node sniffing).
+    sniff_quic: bool,
+    /// QUIC flows of this session by the address the client sent to.
+    quic: rustc_hash::FxHashMap<SocketAddr, QuicFlow>,
+    quic_port: u16,
 }
+
+/// Route of one QUIC flow (client → address) in a UDP session.
+enum QuicFlow {
+    /// Reading the ClientHello; its packets wait in `held`.
+    Pending {
+        hello: crate::quic_sniff::QuicHello,
+        held: Vec<Vec<u8>>,
+        since: std::time::Instant,
+    },
+    /// Routed as addressed (no SNI, or the node resolves it the same).
+    AsIs,
+    /// Sent to the address the node resolved for the SNI.
+    Remap(SocketAddr),
+    /// The SNI matched a proxy rule: dropped so the client retries over TCP,
+    /// whose SNI the rule routes, instead of leaving from the node's IP.
+    Drop,
+}
+
+/// Longest a QUIC flow's first packets are held while its ClientHello arrives.
+const QUIC_SNIFF_WAIT: Duration = Duration::from_millis(300);
+/// QUIC flows tracked per UDP session; later ones are routed as addressed.
+const MAX_QUIC_FLOWS: usize = 64;
+/// `relay_cache` key of the session's socket for re-addressed QUIC.
+const QUIC_REMAP_KEY: &str = "quic-remap";
+const QUIC_PORT: u16 = 443;
 
 impl SessionUdpRouter {
     pub fn new(
@@ -891,13 +963,131 @@ impl SessionUdpRouter {
                 relay_tasks: Vec::new(),
                 relay_tx,
                 idle_timeout,
+                sniff_quic: false,
+                quic: Default::default(),
+                quic_port: QUIC_PORT,
             },
             relay_rx,
         )
     }
 
+    /// Route QUIC sent to an IP by the SNI of its ClientHello, resolved with the
+    /// node's DNS (unlocks) and matched against relay rules, as TCP is.
+    pub fn sniff_quic(&mut self, on: bool) {
+        self.sniff_quic = on;
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub async fn send(
+        &mut self,
+        dest: &Destination,
+        payload: &[u8],
+        limiter: &NodeLimiter,
+        dial_cfg: &DialConfig,
+        done: &Arc<Cancel>,
+        cancel: &Arc<Cancel>,
+        act: &Arc<Activity>,
+    ) {
+        let quic_key = match dest.host {
+            Host::Ip(ip) if self.sniff_quic && !self.user_egress_pinned && dest.port == self.quic_port => {
+                Some(SocketAddr::new(ip, dest.port))
+            }
+            _ => None,
+        };
+        let Some(key) = quic_key else {
+            return self.send_routed(dest, payload, limiter, dial_cfg, done, cancel, act).await;
+        };
+        let flow = match self.quic.get_mut(&key) {
+            Some(flow) => flow,
+            None => {
+                if self.quic.len() >= MAX_QUIC_FLOWS || !crate::quic_sniff::QuicHello::is_initial(payload) {
+                    return self.send_routed(dest, payload, limiter, dial_cfg, done, cancel, act).await;
+                }
+                self.quic.entry(key).or_insert(QuicFlow::Pending {
+                    hello: Default::default(),
+                    held: Vec::new(),
+                    since: std::time::Instant::now(),
+                })
+            }
+        };
+        match flow {
+            QuicFlow::AsIs => self.send_routed(dest, payload, limiter, dial_cfg, done, cancel, act).await,
+            QuicFlow::Drop => {}
+            QuicFlow::Remap(to) => {
+                let to = *to;
+                if let Some(tr) = self.relay_cache.get(QUIC_REMAP_KEY) {
+                    let _ = tr.send_dest(&Destination::udp(Host::Ip(to.ip()), to.port()), payload).await;
+                }
+            }
+            QuicFlow::Pending { hello, held, since } => {
+                use crate::quic_sniff::QuicSniff;
+                let verdict = if crate::quic_sniff::QuicHello::is_initial(payload) {
+                    hello.feed(payload)
+                } else {
+                    QuicSniff::NeedMore
+                };
+                held.push(payload.to_vec());
+                let route = match verdict {
+                    QuicSniff::NeedMore if since.elapsed() < QUIC_SNIFF_WAIT => return,
+                    QuicSniff::Sni(sni) => {
+                        self.quic_route(key, &sni, limiter, dial_cfg, done, cancel, act).await
+                    }
+                    _ => QuicFlow::AsIs,
+                };
+                let Some(QuicFlow::Pending { held, .. }) = self.quic.insert(key, route) else {
+                    return;
+                };
+                for pkt in held {
+                    Box::pin(self.send(dest, &pkt, limiter, dial_cfg, done, cancel, act)).await;
+                }
+            }
+        }
+    }
+
+    /// Route of a QUIC flow to `client_addr` whose ClientHello names `sni`.
+    #[allow(clippy::too_many_arguments)]
+    async fn quic_route(
+        &mut self,
+        client_addr: SocketAddr,
+        sni: &str,
+        limiter: &NodeLimiter,
+        dial_cfg: &DialConfig,
+        done: &Arc<Cancel>,
+        cancel: &Arc<Cancel>,
+        act: &Arc<Activity>,
+    ) -> QuicFlow {
+        let named = Destination::udp(Host::Domain(sni.to_string()), client_addr.port());
+        let mut dns = None;
+        if limiter.has_relay_rules() {
+            match limiter.match_relay_outbound(sni, None, client_addr.port()) {
+                None => {}
+                Some(ParsedOutbound::Dns(server)) => dns = Some(server),
+                Some(_) => return QuicFlow::Drop,
+            }
+        }
+        let Ok(node_addr) = resolve_dest_via(&named, dial_cfg, dns.as_deref()).await else {
+            return QuicFlow::AsIs;
+        };
+        if normalize_ip(node_addr.ip()) == normalize_ip(client_addr.ip()) {
+            return QuicFlow::AsIs;
+        }
+        let make = async {
+            match OutUdpTransport::bind_for(None, dial_cfg).await? {
+                OutUdpTransport::Direct { sock, .. } => Ok(OutUdpTransport::QuicRemap {
+                    sock,
+                    back: Default::default(),
+                }),
+                _ => bail!("no direct UDP socket"),
+            }
+        };
+        match self.cached_transport(QUIC_REMAP_KEY.to_string(), make, done, cancel, act).await {
+            Some(tr) if tr.quic_remap(node_addr, client_addr) => QuicFlow::Remap(node_addr),
+            _ => QuicFlow::AsIs,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn send_routed(
         &mut self,
         dest: &Destination,
         payload: &[u8],
@@ -1454,6 +1644,106 @@ mod tests {
         }
         assert_eq!(accepts.load(Ordering::SeqCst), 1);
         assert!(router.relay_cache.is_empty());
+        router.shutdown().await;
+    }
+
+    /// Router sniffing QUIC to `port`, the first flight of a real client for
+    /// `sni` and the server socket it is sent to.
+    async fn quic_setup(sni: &str) -> (SessionUdpRouter, mpsc::Receiver<(Destination, Vec<u8>)>, Vec<Vec<u8>>, UdpSocket) {
+        let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let cfg = DialConfig::default();
+        let primary = Arc::new(OutUdpTransport::bind_for(None, &cfg).await.unwrap());
+        let (mut router, rx) = SessionUdpRouter::new(primary, false, Duration::from_secs(5));
+        router.sniff_quic(true);
+        router.quic_port = server.local_addr().unwrap().port();
+        let flight = crate::quic_sniff::test_client_initials(sni, 120).await;
+        assert!(flight.len() >= 2);
+        (router, rx, flight, server)
+    }
+
+    #[tokio::test]
+    async fn quic_to_an_ip_goes_where_the_node_resolves_its_sni() {
+        use r2bx_common::config::LimitConfig;
+        let (mut router, mut rx, flight, server) = quic_setup("localhost").await;
+        let port = server.local_addr().unwrap().port();
+        let limiter = NodeLimiter::new(&LimitConfig::default());
+        let cfg = DialConfig::default();
+        let (done, cancel, act) = (Arc::new(Cancel::new()), Arc::new(Cancel::new()), Activity::new());
+        // The client resolved the name to some other address (TEST-NET-3).
+        let client_dest = Destination::udp(Host::Ip("203.0.113.7".parse().unwrap()), port);
+        for d in &flight {
+            router.send(&client_dest, d, &limiter, &cfg, &done, &cancel, &act).await;
+        }
+        router.send(&client_dest, b"\x40short-header", &limiter, &cfg, &done, &cancel, &act).await;
+        // Everything reaches the node's answer for "localhost", in order.
+        let mut buf = vec![0u8; 65536];
+        let mut from = None;
+        for want in flight.iter().map(Vec::as_slice).chain([&b"\x40short-header"[..]]) {
+            let (n, f) = tokio::time::timeout(Duration::from_secs(2), server.recv_from(&mut buf))
+                .await
+                .expect("packet re-addressed to the node's answer")
+                .unwrap();
+            assert_eq!(&buf[..n], want);
+            from = Some(f);
+        }
+        // Replies look like they come from the address the client used.
+        server.send_to(b"reply", from.unwrap()).await.unwrap();
+        let (src, data) = tokio::time::timeout(Duration::from_secs(2), rx.recv()).await.unwrap().unwrap();
+        assert_eq!(src, client_dest);
+        assert_eq!(data, b"reply");
+        router.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn quic_whose_sni_is_proxied_falls_back_to_tcp() {
+        use r2bx_common::config::LimitConfig;
+        use r2bx_common::types::{NodeRules, RelayRule};
+        let (mut router, _rx, flight, server) = quic_setup("gemini.google.com").await;
+        let port = server.local_addr().unwrap().port();
+        let limiter = NodeLimiter::new(&LimitConfig::default());
+        limiter.update_rules(&NodeRules {
+            relay: vec![RelayRule {
+                id: 1,
+                matches: vec!["domain:google.com".into()],
+                outbound: "socks5://127.0.0.1:9".into(),
+            }],
+            ..NodeRules::default()
+        });
+        let cfg = DialConfig::default();
+        let (done, cancel, act) = (Arc::new(Cancel::new()), Arc::new(Cancel::new()), Activity::new());
+        // Sent to the server's own address: without sniffing it would go direct.
+        let dest = Destination::udp(Host::Ip("127.0.0.1".parse().unwrap()), port);
+        for d in &flight {
+            router.send(&dest, d, &limiter, &cfg, &done, &cancel, &act).await;
+        }
+        let mut buf = [0u8; 2048];
+        let got = tokio::time::timeout(Duration::from_millis(300), server.recv_from(&mut buf)).await;
+        assert!(got.is_err(), "proxied SNI must not leave from the node's IP");
+        assert!(router.relay_cache.is_empty());
+        router.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn quic_resolved_alike_is_sent_as_addressed() {
+        use r2bx_common::config::LimitConfig;
+        let (mut router, _rx, flight, server) = quic_setup("localhost").await;
+        let port = server.local_addr().unwrap().port();
+        let limiter = NodeLimiter::new(&LimitConfig::default());
+        let cfg = DialConfig::default();
+        let (done, cancel, act) = (Arc::new(Cancel::new()), Arc::new(Cancel::new()), Activity::new());
+        let dest = Destination::udp(Host::Ip("127.0.0.1".parse().unwrap()), port);
+        for d in &flight {
+            router.send(&dest, d, &limiter, &cfg, &done, &cancel, &act).await;
+        }
+        let mut buf = vec![0u8; 65536];
+        for d in &flight {
+            let (n, _) = tokio::time::timeout(Duration::from_secs(2), server.recv_from(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(&buf[..n], d.as_slice());
+        }
+        assert!(router.relay_cache.is_empty(), "no remap socket for an unchanged address");
         router.shutdown().await;
     }
 }
