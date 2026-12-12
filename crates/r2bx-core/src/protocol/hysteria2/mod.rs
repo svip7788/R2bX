@@ -673,7 +673,7 @@ async fn handle_tcp_stream(
             let res = tokio::select! {
                 _ = up_cancel.cancelled() => break,
                 _ = up_done.cancelled() => break,
-                r = recv.read_chunk(16 * 1024, true) => r,
+                r = recv.read_chunk(64 * 1024, true) => r,
             };
             match res {
                 Ok(Some(chunk)) => {
@@ -724,7 +724,7 @@ async fn handle_tcp_stream(
                 }
             }
         }
-        let mut buf = PooledBuf::acquire();
+        let mut buf = PooledBuf::acquire_large();
         let n = match tcp_rd.try_read(&mut buf) {
             Ok(0) => break,
             Ok(n) => n,

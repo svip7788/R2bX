@@ -10,7 +10,7 @@ use tokio::net::tcp::OwnedReadHalf;
 use tokio::net::TcpStream;
 use r2bx_common::cancel::Cancel;
 
-use r2bx_common::buf_pool::PooledBuf;
+use r2bx_common::buf_pool::{PooledBuf, DEFAULT_BUF_SIZE, LARGE_BUF_SIZE};
 use r2bx_common::ratelimit::BucketHolder;
 use r2bx_common::user_table::UserSlot;
 
@@ -167,20 +167,13 @@ where
 }
 
 /// Buffer-on-read downlink pump from a `TcpStream` into a channel/writer callback.
-/// A chunk's buffer is allocated only once the socket is readable, so idle
-/// streams hold no I/O buffer, and the socket is read straight into it: the
-/// chunk handed to `on_chunk` is the buffer the kernel filled, not a copy.
-/// `act` is the connection's shared activity tracker: the caller's uplink must
-/// `touch()` it too, and the pump returns once both directions were idle for
-/// `idle`.
-/// `stop` resolves when the stream must end (kick, session close, ...); it is
-/// polled in place, so no forwarding task is needed to combine several signals.
-/// Reads start at `min_chunk` bytes and grow to `max_chunk` once a read fills
-/// its buffer (a bulk transfer), dropping back when a read is small again: few
-/// large chunks for downloads, small buffers for interactive streams. Callers
-/// that frame each chunk pick sizes for which header + chunk fill whole TLS
-/// records. Each chunk starts with `headroom` zero bytes for that header, so
-/// framing needs no second buffer.
+/// A pooled buffer is acquired only once the socket is readable, so idle streams
+/// hold 0 bytes of I/O buffer, and the socket is read straight into it past
+/// `headroom` leading bytes (reserved for a protocol frame header, e.g. AnyTLS).
+/// Reads start at `min_chunk` bytes and grow to `max_chunk` (capped by
+/// `LARGE_BUF_SIZE - headroom`) once a read fills its buffer, dropping back only
+/// after several consecutive small reads so concurrent bulk transfers stay on
+/// large frames without thrashing.
 #[allow(clippy::too_many_arguments)]
 pub async fn pump_tcp_readable<F, Fut, S>(
     reader: tokio::net::tcp::OwnedReadHalf,
@@ -195,16 +188,17 @@ pub async fn pump_tcp_readable<F, Fut, S>(
     mut on_chunk: F,
 ) -> io::Result<()>
 where
-    F: FnMut(Vec<u8>) -> Fut,
+    F: FnMut(PooledBuf, usize) -> Fut,
     Fut: std::future::Future<Output = io::Result<()>>,
     S: std::future::Future<Output = ()>,
 {
-    use bytes::BufMut as _;
-
+    let max_chunk = max_chunk.min(LARGE_BUF_SIZE.saturating_sub(headroom));
+    let min_chunk = min_chunk.min(max_chunk);
     let idle_fut = act.idle(idle);
     tokio::pin!(idle_fut);
     tokio::pin!(stop);
-    let mut cur = min_chunk.min(max_chunk);
+    let mut cur = min_chunk;
+    let mut small_streak: u8 = 0;
     loop {
         tokio::select! {
             biased;
@@ -213,28 +207,247 @@ where
             ready = reader.readable() => ready?,
         }
 
-        let mut chunk = Vec::with_capacity(headroom + cur);
-        chunk.resize(headroom, 0);
-        let n = match reader.try_read_buf(&mut (&mut chunk).limit(cur)) {
+        let mut buf = if headroom + cur <= DEFAULT_BUF_SIZE {
+            PooledBuf::acquire()
+        } else {
+            PooledBuf::acquire_large()
+        };
+        let n = match reader.try_read(&mut buf[headroom..headroom + cur]) {
             Ok(0) => return Ok(()),
             Ok(n) => n,
             Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => continue,
             Err(e) => return Err(e),
         };
-        cur = if n == cur {
-            max_chunk
+        if n == cur {
+            cur = max_chunk;
+            small_streak = 0;
         } else if n <= min_chunk {
-            min_chunk.min(max_chunk)
+            small_streak = small_streak.saturating_add(1);
+            if small_streak >= 4 {
+                cur = min_chunk;
+            }
         } else {
-            cur
-        };
+            small_streak = 0;
+        }
 
         act.touch();
         user.add_down(n as u64);
         if let Some(bh) = &bucket {
             bh.wait(n).await;
         }
-        on_chunk(chunk).await?;
+        on_chunk(buf, headroom + n).await?;
+    }
+}
+
+/// Linux `splice(2)` zero-copy TCP-to-TCP half pump for raw direct relays
+/// (e.g. XTLS-Vision direct mode). Acquires a pipe from a small thread-local
+/// pool only while moving bytes so idle connections hold 0 FDs and 0 pipe RAM.
+#[cfg(target_os = "linux")]
+pub(crate) mod linux_splice {
+    use std::cell::RefCell;
+    use std::future::Future;
+    use std::io;
+    use std::os::unix::io::{AsRawFd, RawFd};
+    use std::time::Duration;
+
+    use tokio::io::Interest;
+    use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
+
+    use r2bx_common::ratelimit::BucketHolder;
+
+    use super::Activity;
+
+    const SPLICE_PIPE_SIZE: usize = 128 * 1024;
+    /// Cap per-chunk splice when a user rate limiter is active so low-Mbps
+    /// limits pace smoothly instead of sleeping multiple seconds per burst.
+    const SPLICE_LIMITED_CHUNK: usize = 64 * 1024;
+    const MAX_LOCAL_PIPES: usize = 2;
+
+    struct PipePool(Vec<(RawFd, RawFd)>);
+
+    impl Drop for PipePool {
+        fn drop(&mut self) {
+            for (r, w) in self.0.drain(..) {
+                unsafe {
+                    libc::close(r);
+                    libc::close(w);
+                }
+            }
+        }
+    }
+
+    thread_local! {
+        static LOCAL_PIPES: RefCell<PipePool> = const { RefCell::new(PipePool(Vec::new())) };
+    }
+
+    struct PooledPipe {
+        rd: RawFd,
+        wr: RawFd,
+        /// Set while unread bytes sit in the pipe; a dirty pipe dropped on cancel
+        /// or error is closed instead of returned to the pool.
+        dirty: bool,
+    }
+
+    impl PooledPipe {
+        fn acquire() -> io::Result<Self> {
+            if let Some((rd, wr)) = LOCAL_PIPES.with(|p| p.borrow_mut().0.pop()) {
+                return Ok(Self { rd, wr, dirty: false });
+            }
+            let mut fds = [0 as RawFd; 2];
+            if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            // Best-effort pipe resize; kernel clamps to pipe-max-size if unprivileged.
+            unsafe {
+                libc::fcntl(fds[1], libc::F_SETPIPE_SZ, SPLICE_PIPE_SIZE as libc::c_int);
+            }
+            Ok(Self {
+                rd: fds[0],
+                wr: fds[1],
+                dirty: false,
+            })
+        }
+    }
+
+    impl Drop for PooledPipe {
+        fn drop(&mut self) {
+            if !self.dirty {
+                let returned = LOCAL_PIPES
+                    .try_with(|p| {
+                        let mut pool = p.borrow_mut();
+                        if pool.0.len() < MAX_LOCAL_PIPES {
+                            pool.0.push((self.rd, self.wr));
+                            true
+                        } else {
+                            false
+                        }
+                    })
+                    .unwrap_or(false);
+                if returned {
+                    return;
+                }
+            }
+            unsafe {
+                libc::close(self.rd);
+                libc::close(self.wr);
+            }
+        }
+    }
+
+    #[inline]
+    fn splice_once(in_fd: RawFd, out_fd: RawFd, len: usize) -> io::Result<usize> {
+        let rc = unsafe {
+            libc::splice(
+                in_fd,
+                std::ptr::null_mut(),
+                out_fd,
+                std::ptr::null_mut(),
+                len,
+                libc::SPLICE_F_MOVE | libc::SPLICE_F_NONBLOCK,
+            )
+        };
+        if rc < 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(rc as usize)
+        }
+    }
+
+    pub(crate) enum SpliceOutcome {
+        /// Clean EOF on `rd`.
+        Eof,
+        /// Cancelled via `stop` or connection idle timeout.
+        Stopped,
+        /// Kernel/FD refused `splice` before moving any bytes; caller should fall back.
+        Unsupported,
+        /// Transport I/O error.
+        Err,
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn splice_tcp_half<S: Future<Output = ()>>(
+        rd: &OwnedReadHalf,
+        wr: &mut OwnedWriteHalf,
+        act: &Activity,
+        mut count: impl FnMut(u64),
+        bucket: Option<&BucketHolder>,
+        stop: S,
+        idle: Duration,
+    ) -> SpliceOutcome {
+        let idle_fut = act.idle(idle);
+        tokio::pin!(idle_fut);
+        tokio::pin!(stop);
+        let rd_fd = rd.as_ref().as_raw_fd();
+        let wr_fd = wr.as_ref().as_raw_fd();
+
+        loop {
+            tokio::select! {
+                biased;
+                _ = &mut stop => return SpliceOutcome::Stopped,
+                _ = &mut idle_fut => return SpliceOutcome::Stopped,
+                r = rd.readable() => {
+                    if r.is_err() {
+                        return SpliceOutcome::Err;
+                    }
+                }
+            }
+
+            let chunk_limit = if bucket.is_some() {
+                SPLICE_LIMITED_CHUNK
+            } else {
+                SPLICE_PIPE_SIZE
+            };
+            let Ok(mut pipe) = PooledPipe::acquire() else {
+                return SpliceOutcome::Unsupported;
+            };
+            let n = match rd.as_ref().try_io(Interest::READABLE, || {
+                splice_once(rd_fd, pipe.wr, chunk_limit)
+            }) {
+                Ok(0) => return SpliceOutcome::Eof,
+                Ok(n) => n,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+                Err(e) if matches!(e.raw_os_error(), Some(libc::EINVAL | libc::ENOSYS)) => {
+                    return SpliceOutcome::Unsupported;
+                }
+                Err(_) => return SpliceOutcome::Err,
+            };
+            pipe.dirty = true;
+            act.touch();
+            count(n as u64);
+            if let Some(bh) = bucket {
+                tokio::select! {
+                    biased;
+                    _ = &mut stop => return SpliceOutcome::Stopped,
+                    _ = &mut idle_fut => return SpliceOutcome::Stopped,
+                    _ = bh.wait(n) => {}
+                }
+            }
+
+            let mut rem = n;
+            while rem > 0 {
+                match wr.as_ref().try_io(Interest::WRITABLE, || splice_once(pipe.rd, wr_fd, rem)) {
+                    Ok(0) => return SpliceOutcome::Err,
+                    Ok(m) => {
+                        rem -= m;
+                        act.touch();
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        tokio::select! {
+                            biased;
+                            _ = &mut stop => return SpliceOutcome::Stopped,
+                            _ = &mut idle_fut => return SpliceOutcome::Stopped,
+                            r = wr.writable() => {
+                                if r.is_err() {
+                                    return SpliceOutcome::Err;
+                                }
+                            }
+                        }
+                    }
+                    Err(_) => return SpliceOutcome::Err,
+                }
+            }
+            pipe.dirty = false;
+        }
     }
 }
 
@@ -305,5 +518,52 @@ mod tests {
         assert!(!act.is_idle(idle), "8 s since the last touch");
         tokio::time::advance(Duration::from_secs(3)).await;
         assert!(act.is_idle(idle));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn linux_splice_tcp_half_copies_and_counts() {
+        use tokio::net::TcpListener;
+        let payload = vec![0x5au8; 512 * 1024 + 137];
+        let l1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let a1 = l1.local_addr().unwrap();
+        let l2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let a2 = l2.local_addr().unwrap();
+
+        let p_send = payload.clone();
+        let sender = tokio::spawn(async move {
+            let mut s = TcpStream::connect(a1).await.unwrap();
+            s.write_all(&p_send).await.unwrap();
+            s.shutdown().await.unwrap();
+        });
+        let receiver = tokio::spawn(async move {
+            let (mut s, _) = l2.accept().await.unwrap();
+            let mut got = Vec::new();
+            s.read_to_end(&mut got).await.unwrap();
+            got
+        });
+
+        let (c_in, _) = l1.accept().await.unwrap();
+        let c_out = TcpStream::connect(a2).await.unwrap();
+        let (rd, _cw) = c_in.into_split();
+        let (_tr, mut wr) = c_out.into_split();
+        let act = Activity::new();
+        let mut total = 0u64;
+        let out = linux_splice::splice_tcp_half(
+            &rd,
+            &mut wr,
+            &act,
+            |n| total += n,
+            None,
+            std::future::pending(),
+            Duration::from_secs(10),
+        )
+        .await;
+        assert!(matches!(out, linux_splice::SpliceOutcome::Eof));
+        let _ = wr.shutdown().await;
+        sender.await.unwrap();
+        let got = receiver.await.unwrap();
+        assert_eq!(total as usize, payload.len());
+        assert_eq!(got, payload);
     }
 }

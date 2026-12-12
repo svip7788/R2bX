@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use md5::{Digest as Md5Digest, Md5};
 use rustc_hash::FxHashMap;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use r2bx_common::cancel::Cancel;
@@ -18,7 +18,7 @@ use tracing::{debug, warn};
 use r2bx_common::addr::{
     parse_socksaddr, parse_uot_addr, write_uot_addr, Destination, Host,
 };
-use r2bx_common::buf_pool::PooledBuf;
+use r2bx_common::buf_pool::{PooledBuf, DEFAULT_BUF_SIZE, LARGE_BUF_SIZE};
 use r2bx_common::config::NodeOptions;
 use r2bx_common::limiter::{ConnGuard, LimitCheck, NodeLimiter};
 use r2bx_common::probe::{match_probe_response, PROBE_PORT};
@@ -49,17 +49,12 @@ const CMD_HEART_RESPONSE: u8 = 9;
 const CMD_SERVER_SETTINGS: u8 = 10;
 
 const MAX_FRAME_PAYLOAD: usize = 0xffff;
-/// Per-stream uplink queue depth (frames). Bounds buffered upload per stream to
-/// 8 × ≤64 KiB (typically 8 × 16 KiB) instead of 64 × 64 KiB = 4 MiB, which with
-/// 1024 streams/session allowed ~4 GiB per session.
-const STREAM_QUEUE_FRAMES: usize = 8;
+/// Per-stream uplink queue depth (frames). 16 × ≤64 KiB gives deeper `writev`
+/// batching and smooth pipelining on multi-stream / high-RTT uploads while
+/// holding 0 bytes when idle.
+const STREAM_QUEUE_FRAMES: usize = 16;
 /// Most queued uplink frames written to the target in one `writev`.
 const UPLINK_BATCH: usize = STREAM_QUEUE_FRAMES;
-/// Session downlink queue depth (frames; up to 64 KiB each in bulk). Every stream of a session feeds this
-/// one queue; 256 let a client slower than its targets park 4 MiB per session
-/// (16 MiB with 64 KiB UoT frames). The writer drains in batches, so a short
-/// queue costs no throughput, it only applies backpressure sooner.
-const SESSION_QUEUE_FRAMES: usize = 32;
 /// Downlink read sizes: frame header + payload fill exactly one TLS record
 /// (interactive streams) or four (bulk transfers, once a read fills the small
 /// buffer). A 16 KiB payload would push the 7-byte header into a record of its
@@ -78,28 +73,439 @@ const PROBE_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_STREAMS_PER_SESSION: usize = 1024;
 const MAX_UOT_BUF: usize = 128 * 1024;
 
-struct OutFrame {
-    cmd: u8,
-    sid: u32,
-    data: Vec<u8>,
+/// Direct serialized writer for an AnyTLS TLS session. Streams write framed
+/// `PooledBuf`s straight into rustls on the same worker thread (0 channel queue
+/// RAM, 0 cross-thread buffer/cache migration, 0 per-frame timer-wheel churn).
+struct SessionWriter<W> {
+    inner: tokio::sync::Mutex<SessionWriterInner<W>>,
+    closed: Arc<Cancel>,
+    session_start: Instant,
+    last_write_ms: Arc<AtomicU64>,
 }
 
-/// Not a wire command: marks an `OutFrame` whose `data` is already a complete
-/// frame, header included (see `psh_frame`). The writer sends it as is.
-const FRAME_PREBUILT: u8 = 0xff;
-const FRAME_HEADER_LEN: usize = 7;
-/// Queued frames are written to TLS together up to this size: four full
-/// records, encrypted and sent in a single syscall.
-const WRITE_BATCH: usize = 4 * 16 * 1024;
+struct SessionWriterInner<W> {
+    wr: W,
+    idle: std::pin::Pin<Box<tokio::time::Sleep>>,
+}
 
-/// Turn a downlink chunk read with `FRAME_HEADER_LEN` bytes of headroom into a
-/// PSH frame by filling the header in place.
-fn psh_frame(sid: u32, mut chunk: Vec<u8>) -> OutFrame {
-    let len = (chunk.len() - FRAME_HEADER_LEN) as u16;
-    chunk[0] = CMD_PSH;
-    chunk[1..5].copy_from_slice(&sid.to_be_bytes());
-    chunk[5..7].copy_from_slice(&len.to_be_bytes());
-    OutFrame { cmd: FRAME_PREBUILT, sid, data: chunk }
+/// RAII guard for serialized TLS writes: if the write future is cancelled or
+/// dropped mid-frame (e.g. by an external timeout or task abort) before
+/// committing, `closed` is cancelled so no later stream can write onto a torn
+/// AnyTLS frame boundary.
+struct WriteCommit<'a> {
+    closed: &'a Cancel,
+    committed: bool,
+}
+
+impl<'a> WriteCommit<'a> {
+    #[inline]
+    fn arm(closed: &'a Cancel) -> Self {
+        Self {
+            closed,
+            committed: false,
+        }
+    }
+
+    #[inline]
+    fn commit(mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for WriteCommit<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        if !self.committed {
+            self.closed.cancel();
+        }
+    }
+}
+
+impl<W: AsyncWrite + Unpin> SessionWriter<W> {
+    fn new(
+        wr: W,
+        closed: Arc<Cancel>,
+        session_start: Instant,
+        last_write_ms: Arc<AtomicU64>,
+    ) -> Self {
+        Self {
+            inner: tokio::sync::Mutex::new(SessionWriterInner {
+                wr,
+                idle: Box::pin(tokio::time::sleep(DEFAULT_CONN_IDLE)),
+            }),
+            closed,
+            session_start,
+            last_write_ms,
+        }
+    }
+
+    async fn run_guarded<F: std::future::Future<Output = io::Result<()>>>(
+        &self,
+        fut: F,
+        idle: &mut std::pin::Pin<Box<tokio::time::Sleep>>,
+    ) -> bool {
+        let commit = WriteCommit::arm(&self.closed);
+        let start = tokio::time::Instant::now();
+        tokio::pin!(fut);
+        loop {
+            tokio::select! {
+                biased;
+                _ = self.closed.cancelled() => return false,
+                res = &mut fut => {
+                    if res.is_ok() {
+                        commit.commit();
+                        self.last_write_ms.store(
+                            self.session_start.elapsed().as_millis() as u64,
+                            Ordering::Relaxed,
+                        );
+                        return true;
+                    }
+                    return false;
+                }
+                _ = idle.as_mut() => {
+                    let deadline = start + DEFAULT_CONN_IDLE;
+                    if tokio::time::Instant::now() >= deadline {
+                        return false;
+                    }
+                    idle.as_mut().reset(deadline);
+                }
+            }
+        }
+    }
+
+    /// Write a pre-framed slice straight into TLS and flush any remaining encrypted records.
+    async fn write_slice(&self, data: &[u8]) -> bool {
+        let mut guard = tokio::select! {
+            biased;
+            _ = self.closed.cancelled() => return false,
+            g = self.inner.lock() => g,
+        };
+        if self.closed.is_cancelled() {
+            return false;
+        }
+        let SessionWriterInner { wr, idle } = &mut *guard;
+        self.run_guarded(
+            async move {
+                wr.write_all(data).await?;
+                wr.flush().await
+            },
+            idle,
+        )
+        .await
+    }
+
+    /// Write a control or UoT frame with zero heap allocation.
+    async fn write_control(&self, cmd: u8, sid: u32, payload: &[u8]) -> bool {
+        let mut hdr = [0u8; FRAME_HEADER_LEN];
+        hdr[0] = cmd;
+        hdr[1..5].copy_from_slice(&sid.to_be_bytes());
+        hdr[5..7].copy_from_slice(&(payload.len() as u16).to_be_bytes());
+        if payload.len() <= 256 - FRAME_HEADER_LEN {
+            let mut stack = [0u8; 256];
+            stack[..FRAME_HEADER_LEN].copy_from_slice(&hdr);
+            stack[FRAME_HEADER_LEN..FRAME_HEADER_LEN + payload.len()].copy_from_slice(payload);
+            return self.write_slice(&stack[..FRAME_HEADER_LEN + payload.len()]).await;
+        }
+        let mut guard = tokio::select! {
+            biased;
+            _ = self.closed.cancelled() => return false,
+            g = self.inner.lock() => g,
+        };
+        if self.closed.is_cancelled() {
+            return false;
+        }
+        let SessionWriterInner { wr, idle } = &mut *guard;
+        self.run_guarded(
+            async move {
+                let mut iovs = [io::IoSlice::new(&hdr), io::IoSlice::new(payload)];
+                write_all_slices(wr, &mut iovs).await?;
+                wr.flush().await
+            },
+            idle,
+        )
+        .await
+    }
+
+    async fn shutdown(&self) {
+        if let Ok(mut guard) = tokio::time::timeout(Duration::from_secs(2), self.inner.lock()).await {
+            let _ = tokio::time::timeout(Duration::from_secs(2), guard.wr.shutdown()).await;
+        }
+    }
+}
+
+/// Uplink payload handed from the session reader to a stream task: bulk frames
+/// ride in a pooled buffer (zero heap alloc/free across threads).
+enum UpChunk {
+    Pooled {
+        buf: PooledBuf,
+        start: usize,
+        end: usize,
+    },
+    Owned(Vec<u8>),
+}
+
+impl UpChunk {
+    #[inline]
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Pooled { buf, start, end } => &buf[*start..*end],
+            Self::Owned(v) => v,
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.as_slice().len()
+    }
+}
+
+const FRAME_HEADER_LEN: usize = 7;
+/// rustls send buffer limit: up to eight full TLS records (128 KiB) encrypted
+/// and sent in a single `writev` syscall while holding 0 bytes when idle.
+const WRITE_BATCH: usize = 8 * 16 * 1024;
+
+/// On-demand buffered reader for an AnyTLS session: holds `None` (0 bytes) while
+/// idle instead of a permanent `BufReader`, acquires a pooled 16 KiB buffer when
+/// data arrives, and hands off full-buffer frames zero-copy without allocating.
+struct SessionReader<R> {
+    rd: R,
+    buf: Option<PooledBuf>,
+    pos: usize,
+    len: usize,
+}
+
+impl<R: AsyncRead + Unpin> SessionReader<R> {
+    fn new(rd: R) -> Self {
+        Self {
+            rd,
+            buf: None,
+            pos: 0,
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn avail(&self) -> usize {
+        self.len - self.pos
+    }
+
+    #[inline]
+    fn release_if_empty(&mut self) {
+        if self.pos >= self.len {
+            self.buf = None;
+            self.pos = 0;
+            self.len = 0;
+        }
+    }
+
+    /// Read available bytes. When no unread bytes are buffered (the idle state),
+    /// reads directly into `out` so idle sessions hold 0 bytes of buffer RAM.
+    async fn read_some(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if self.pos < self.len {
+            let n = self.avail().min(out.len());
+            out[..n].copy_from_slice(&self.buf.as_ref().unwrap()[self.pos..self.pos + n]);
+            self.pos += n;
+            self.release_if_empty();
+            return Ok(n);
+        }
+        self.rd.read(out).await
+    }
+
+    async fn read_exact_raw(&mut self, mut out: &mut [u8]) -> io::Result<()> {
+        while !out.is_empty() {
+            let n = self.read_some(out).await?;
+            if n == 0 {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            out = &mut out[n..];
+        }
+        Ok(())
+    }
+
+    /// Read a `len`-byte `CMD_PSH` payload into a pooled buffer (0 heap allocs
+    /// for bulk frames, 0 idle RAM, and keeps any trailing bytes from the same
+    /// 16 KiB read buffered so back-to-back small frames parse with 0 syscalls).
+    async fn read_psh_chunk(
+        &mut self,
+        len: usize,
+        idle: &mut std::pin::Pin<&mut tokio::time::Sleep>,
+    ) -> io::Result<UpChunk> {
+        // Fast path 1: frame body is already completely inside our buffered read.
+        if self.avail() >= len {
+            let start = self.pos;
+            let end = start + len;
+            if end == self.len {
+                let buf = self.buf.take().unwrap();
+                self.pos = 0;
+                self.len = 0;
+                if len >= 4096 {
+                    return Ok(UpChunk::Pooled { buf, start, end });
+                }
+                return Ok(UpChunk::Owned(buf[start..end].to_vec()));
+            }
+            let chunk = if len >= 4096 {
+                let mut dst = PooledBuf::acquire();
+                dst[..len].copy_from_slice(&self.buf.as_ref().unwrap()[start..end]);
+                UpChunk::Pooled {
+                    buf: dst,
+                    start: 0,
+                    end: len,
+                }
+            } else {
+                UpChunk::Owned(self.buf.as_ref().unwrap()[start..end].to_vec())
+            };
+            self.pos = end;
+            self.release_if_empty();
+            return Ok(chunk);
+        }
+
+        // Fast path 2: buffer is empty and frame fits in a 16 KiB pooled buffer.
+        // Read up to full 16 KiB in one call: if the whole frame (and possibly
+        // trailing frames) arrives in one read, hand off zero-copy or keep the tail.
+        if self.pos >= self.len && len <= DEFAULT_BUF_SIZE {
+            let mut dst = PooledBuf::acquire();
+            let mut got = 0usize;
+            let mut last = tokio::time::Instant::now();
+            while got < len {
+                tokio::select! {
+                    biased;
+                    res = self.rd.read(&mut dst[got..]) => {
+                        let k = res?;
+                        if k == 0 {
+                            return Err(io::ErrorKind::UnexpectedEof.into());
+                        }
+                        got += k;
+                        if got < len {
+                            last = tokio::time::Instant::now();
+                        }
+                    }
+                    _ = idle.as_mut() => {
+                        let deadline = last + FRAME_BODY_STALL;
+                        if tokio::time::Instant::now() >= deadline {
+                            return Err(io::Error::new(io::ErrorKind::TimedOut, "anytls frame body stalled"));
+                        }
+                        idle.as_mut().reset(deadline);
+                    }
+                }
+            }
+            if got == len {
+                if len >= 4096 {
+                    return Ok(UpChunk::Pooled {
+                        buf: dst,
+                        start: 0,
+                        end: len,
+                    });
+                }
+                return Ok(UpChunk::Owned(dst[..len].to_vec()));
+            }
+            // Extra trailing bytes (next frame header + start of next frame) arrived
+            // in the same TLS record: keep them in `self.buf` for 0-syscall parsing.
+            let chunk = if len >= 4096 {
+                let mut out = PooledBuf::acquire();
+                out[..len].copy_from_slice(&dst[..len]);
+                UpChunk::Pooled {
+                    buf: out,
+                    start: 0,
+                    end: len,
+                }
+            } else {
+                UpChunk::Owned(dst[..len].to_vec())
+            };
+            self.buf = Some(dst);
+            self.pos = len;
+            self.len = got;
+            return Ok(chunk);
+        }
+
+        // Fast path 3: frame spans beyond current buffer or exceeds 16 KiB (e.g.
+        // 64 KiB bulk upload frame) -> read straight into a pooled buffer.
+        let mut dst = if len <= DEFAULT_BUF_SIZE {
+            PooledBuf::acquire()
+        } else if len <= LARGE_BUF_SIZE {
+            PooledBuf::acquire_large()
+        } else {
+            let mut v = vec![0u8; len];
+            self.read_body_slice(&mut v, idle).await?;
+            return Ok(UpChunk::Owned(v));
+        };
+        self.read_body_slice(&mut dst[..len], idle).await?;
+        Ok(UpChunk::Pooled {
+            buf: dst,
+            start: 0,
+            end: len,
+        })
+    }
+
+    async fn read_body_slice(
+        &mut self,
+        dst: &mut [u8],
+        idle: &mut std::pin::Pin<&mut tokio::time::Sleep>,
+    ) -> io::Result<()> {
+        let mut off = 0usize;
+        if self.pos < self.len {
+            let take = self.avail().min(dst.len());
+            dst[..take].copy_from_slice(&self.buf.as_ref().unwrap()[self.pos..self.pos + take]);
+            self.pos += take;
+            off += take;
+            self.release_if_empty();
+        }
+        if off == dst.len() {
+            return Ok(());
+        }
+        let mut last = tokio::time::Instant::now();
+        while off < dst.len() {
+            tokio::select! {
+                biased;
+                res = self.rd.read(&mut dst[off..]) => {
+                    let k = res?;
+                    if k == 0 {
+                        return Err(io::ErrorKind::UnexpectedEof.into());
+                    }
+                    off += k;
+                    if off < dst.len() {
+                        last = tokio::time::Instant::now();
+                    }
+                }
+                _ = idle.as_mut() => {
+                    let deadline = last + FRAME_BODY_STALL;
+                    if tokio::time::Instant::now() >= deadline {
+                        return Err(io::Error::new(io::ErrorKind::TimedOut, "anytls frame body stalled"));
+                    }
+                    idle.as_mut().reset(deadline);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn read_discard(
+        &mut self,
+        mut remaining: usize,
+        idle: &mut std::pin::Pin<&mut tokio::time::Sleep>,
+    ) -> io::Result<()> {
+        if self.pos < self.len {
+            let skip = self.avail().min(remaining);
+            self.pos += skip;
+            remaining -= skip;
+            self.release_if_empty();
+        }
+        let mut sink = [0u8; 1024];
+        while remaining > 0 {
+            let take = remaining.min(sink.len());
+            self.read_body_slice(&mut sink[..take], idle).await?;
+            remaining -= take;
+        }
+        Ok(())
+    }
+
+    fn into_parts(self) -> (R, Vec<u8>) {
+        let rem = if self.pos < self.len {
+            self.buf.as_ref().unwrap()[self.pos..self.len].to_vec()
+        } else {
+            Vec::new()
+        };
+        (self.rd, rem)
+    }
 }
 
 struct SharedCfg {
@@ -183,7 +589,9 @@ pub async fn spawn_server(
                                 }
                                 let tls_stream = match tokio::time::timeout(
                                     HANDSHAKE_TIMEOUT,
-                                    acceptor.accept(tcp),
+                                    acceptor.accept_with(tcp, |conn| {
+                                        conn.set_buffer_limit(Some(WRITE_BATCH));
+                                    }),
                                 ).await {
                                     Ok(Ok(s)) => s,
                                     Ok(Err(e)) => {
@@ -211,7 +619,7 @@ pub async fn spawn_server(
 }
 
 struct StreamEntry {
-    tx: mpsc::Sender<Vec<u8>>,
+    tx: mpsc::Sender<UpChunk>,
     cancel: Arc<Cancel>,
 }
 
@@ -220,7 +628,7 @@ where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let (rd, mut wr) = tokio::io::split(stream);
-    let mut reader = BufReader::with_capacity(2048, rd);
+    let mut reader = SessionReader::new(rd);
 
     // 1. Read 34-byte auth header: 32B SHA-256(password) + 2B BE padlen.
     //    Decided on the first read, like the reference: a client writes the
@@ -228,7 +636,7 @@ where
     //    for 34 bytes instead made anything shorter (a 31-byte HTTP request) sit
     //    for the whole handshake timeout before reaching the fallback site.
     let mut head = [0u8; 34];
-    let first = tokio::time::timeout(HANDSHAKE_TIMEOUT, reader.read(&mut head)).await;
+    let first = tokio::time::timeout(HANDSHAKE_TIMEOUT, reader.read_some(&mut head)).await;
     let (mut read_n, silent) = match first {
         Ok(res) => (res?, false),
         Err(_) => (0, true),
@@ -241,7 +649,11 @@ where
     if (32..34).contains(&read_n) {
         let hash: [u8; 32] = head[..32].try_into().unwrap();
         if cfg.users.get_by_sha256(&hash).is_some() {
-            let rest = tokio::time::timeout(HANDSHAKE_TIMEOUT, reader.read_exact(&mut head[read_n..])).await;
+            let rest = tokio::time::timeout(
+                HANDSHAKE_TIMEOUT,
+                reader.read_exact_raw(&mut head[read_n..]),
+            )
+            .await;
             if !matches!(rest, Ok(Ok(_))) {
                 close_tls(&mut wr).await;
                 return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "short auth header"));
@@ -256,7 +668,10 @@ where
         // left to answer.
         if read_n > 0 || silent {
             if let Some(fb) = &cfg.fallback_dest {
-                return run_fallback(reader, wr, &head[..read_n], fb).await;
+                let (rd, rem) = reader.into_parts();
+                let mut prefix = head[..read_n].to_vec();
+                prefix.extend_from_slice(&rem);
+                return run_fallback(rd, wr, &prefix, fb).await;
             }
         }
         close_tls(&mut wr).await;
@@ -266,7 +681,10 @@ where
     let hash: [u8; 32] = head[..32].try_into().unwrap();
     let Some(user) = cfg.users.get_by_sha256(&hash) else {
         if let Some(fb) = &cfg.fallback_dest {
-            return run_fallback(reader, wr, &head, fb).await;
+            let (rd, rem) = reader.into_parts();
+            let mut prefix = head.to_vec();
+            prefix.extend_from_slice(&rem);
+            return run_fallback(rd, wr, &prefix, fb).await;
         }
         close_tls(&mut wr).await;
         return Err(io::Error::new(io::ErrorKind::PermissionDenied, "invalid user"));
@@ -274,64 +692,28 @@ where
 
     let padlen = u16::from_be_bytes([head[32], head[33]]) as usize;
     if padlen > 0 {
-        discard_exact(&mut reader, padlen).await?;
+        let mut sink = [0u8; 1024];
+        let mut rem = padlen;
+        while rem > 0 {
+            let take = rem.min(sink.len());
+            reader.read_exact_raw(&mut sink[..take]).await?;
+            rem -= take;
+        }
     }
 
-    // 2. Spawn single writer task so all streams push frames lock-free with coalesced flushes.
-    let (frame_tx, mut frame_rx) = mpsc::channel::<OutFrame>(SESSION_QUEUE_FRAMES);
+    // 2. Direct serialized TLS writer shared by streams (0 queue RAM, 0 cross-thread hops).
     let session_closed = Arc::new(Cancel::new());
-    let writer_closed = session_closed.clone();
     // Downlink progress, in ms since `session_start`. The read loop counts it as
     // liveness: a one-way download sends no client frames at all, and must not
     // look idle while the client is still taking data.
     let session_start = Instant::now();
     let last_write_ms = Arc::new(AtomicU64::new(0));
-    let writer_last_write = last_write_ms.clone();
-    let writer_task = tokio::spawn(async move {
-        let mut wr = wr;
-        // Frames waiting to go out together. Empty, with no allocation, whenever
-        // the queue is drained: an idle session holds no write buffer.
-        let mut batch: Vec<u8> = Vec::new();
-        // Every write is bounded: a client that vanished or stopped reading would
-        // otherwise park this task (and, through the full queue, every stream and
-        // the heartbeat) until the kernel gives up retransmitting, or forever on a
-        // zero window. `timeout` polls the write first, so a write that completes
-        // at once never touches the timer wheel.
-        'session: while let Some(frame) = frame_rx.recv().await {
-            let mut next = Some(frame);
-            while let Some(f) = next.take() {
-                next = frame_rx.try_recv().ok();
-                let res = if batch.is_empty()
-                    && f.cmd == FRAME_PREBUILT
-                    && (next.is_none() || f.data.len() >= WRITE_BATCH)
-                {
-                    // Already in wire form, and nothing to batch it with (or a
-                    // full bulk frame): the buffer the target socket was read
-                    // into goes to TLS as is.
-                    tokio::time::timeout(DEFAULT_CONN_IDLE, wr.write_all(&f.data)).await
-                } else {
-                    append_frame(&mut batch, &f);
-                    if next.is_some() && batch.len() < WRITE_BATCH {
-                        continue;
-                    }
-                    let res = tokio::time::timeout(DEFAULT_CONN_IDLE, wr.write_all(&batch)).await;
-                    batch.clear();
-                    res
-                };
-                if !matches!(res, Ok(Ok(()))) {
-                    break 'session;
-                }
-                writer_last_write
-                    .store(session_start.elapsed().as_millis() as u64, Ordering::Relaxed);
-            }
-            batch = Vec::new();
-            if !matches!(tokio::time::timeout(DEFAULT_CONN_IDLE, wr.flush()).await, Ok(Ok(()))) {
-                break;
-            }
-        }
-        let _ = tokio::time::timeout(Duration::from_secs(5), wr.shutdown()).await;
-        writer_closed.cancel();
-    });
+    let writer = Arc::new(SessionWriter::new(
+        wr,
+        session_closed.clone(),
+        session_start,
+        last_write_ms.clone(),
+    ));
 
     // 3. Session read loop: NEVER dials, NEVER sniffs, NEVER sleeps on rate-limit.
     //    All per-stream I/O runs in dedicated lightweight tasks to eliminate HOL blocking.
@@ -366,7 +748,7 @@ where
             tokio::select! {
                 biased;
                 _ = &mut closed => return Ok(()),
-                res = reader.read(&mut fhdr[hdr_n..]) => {
+                res = reader.read_some(&mut fhdr[hdr_n..]) => {
                     let n = res?;
                     if n == 0 {
                         return Err(io::ErrorKind::UnexpectedEof.into());
@@ -411,15 +793,7 @@ where
             // could not even be queued, and the heartbeat deadline never started.
             let queued = tokio::time::timeout(
                 HEARTBEAT_TIMEOUT,
-                send_frame_or_closed(
-                    &frame_tx,
-                    &session_closed,
-                    OutFrame {
-                        cmd: CMD_HEART_REQUEST,
-                        sid: 0,
-                        data: Vec::new(),
-                    },
-                ),
+                writer.write_control(CMD_HEART_REQUEST, 0, &[]),
             )
             .await;
             match queued {
@@ -438,13 +812,13 @@ where
         match cmd {
             CMD_WASTE => {
                 if len > 0 {
-                    read_discard(&mut reader, len, &mut idle).await?;
+                    reader.read_discard(len, &mut idle).await?;
                 }
             }
             CMD_SETTINGS => {
                 let mut data = vec![0u8; len];
                 if len > 0 {
-                    read_body(&mut reader, &mut data, &mut idle).await?;
+                    reader.read_body_slice(&mut data, &mut idle).await?;
                 }
                 if handshake_done {
                     continue;
@@ -466,63 +840,37 @@ where
                     }
                 }
                 if peer_version >= 2
-                    && !send_frame_or_closed(
-                        &frame_tx,
-                        &session_closed,
-                        OutFrame {
-                            cmd: CMD_SERVER_SETTINGS,
-                            sid: 0,
-                            data: b"v=2".to_vec(),
-                        },
-                    )
-                    .await
+                    && !writer.write_control(CMD_SERVER_SETTINGS, 0, b"v=2").await
                 {
                     break Ok(());
                 }
                 if !cfg.padding_scheme.is_empty() && cfg.padding_md5 != client_padding_md5 {
-                    let _ = send_frame_or_closed(
-                        &frame_tx,
-                        &session_closed,
-                        OutFrame {
-                            cmd: CMD_UPDATE_PADDING_SCHEME,
-                            sid: 0,
-                            data: cfg.padding_scheme.as_bytes().to_vec(),
-                        },
-                    )
-                    .await;
+                    let _ = writer
+                        .write_control(CMD_UPDATE_PADDING_SCHEME, 0, cfg.padding_scheme.as_bytes())
+                        .await;
                 }
                 handshake_done = true;
             }
             CMD_HEART_REQUEST => {
                 if len > 0 {
-                    read_discard(&mut reader, len, &mut idle).await?;
+                    reader.read_discard(len, &mut idle).await?;
                 }
-                let _ = send_frame_or_closed(
-                    &frame_tx,
-                    &session_closed,
-                    OutFrame {
-                        cmd: CMD_HEART_RESPONSE,
-                        sid: 0,
-                        data: Vec::new(),
-                    },
+                let _ = tokio::time::timeout(
+                    HEARTBEAT_TIMEOUT,
+                    writer.write_control(CMD_HEART_RESPONSE, 0, &[]),
                 )
                 .await;
             }
             CMD_HEART_RESPONSE => {
                 if len > 0 {
-                    read_discard(&mut reader, len, &mut idle).await?;
+                    reader.read_discard(len, &mut idle).await?;
                 }
             }
             CMD_SYN => {
                 if !handshake_done {
-                    let _ = send_frame_or_closed(
-                        &frame_tx,
-                        &session_closed,
-                        OutFrame {
-                            cmd: CMD_ALERT,
-                            sid: 0,
-                            data: b"client did not send its settings".to_vec(),
-                        },
+                    let _ = tokio::time::timeout(
+                        Duration::from_secs(5),
+                        writer.write_control(CMD_ALERT, 0, b"client did not send its settings"),
                     )
                     .await;
                     break Err(io::Error::new(
@@ -531,17 +879,25 @@ where
                     ));
                 }
                 if len > 0 {
-                    read_discard(&mut reader, len, &mut idle).await?;
-                    reject_stream(&frame_tx, peer_version, sid, "unexpected syn body").await;
+                    reader.read_discard(len, &mut idle).await?;
+                    let _ = tokio::time::timeout(
+                        Duration::from_secs(5),
+                        reject_stream(&writer, peer_version, sid, "unexpected syn body"),
+                    )
+                    .await;
                     continue;
                 }
                 streams.retain(|_, e| !e.tx.is_closed());
                 if streams.len() >= MAX_STREAMS_PER_SESSION {
-                    reject_stream(&frame_tx, peer_version, sid, "too many streams").await;
+                    let _ = tokio::time::timeout(
+                        Duration::from_secs(5),
+                        reject_stream(&writer, peer_version, sid, "too many streams"),
+                    )
+                    .await;
                     continue;
                 }
                 if !streams.contains_key(&sid) {
-                    let (st_tx, st_rx) = mpsc::channel::<Vec<u8>>(STREAM_QUEUE_FRAMES);
+                    let (st_tx, st_rx) = mpsc::channel::<UpChunk>(STREAM_QUEUE_FRAMES);
                     let st_cancel = Arc::new(Cancel::new());
                     streams.insert(
                         sid,
@@ -552,7 +908,7 @@ where
                     );
                     let s_cfg = cfg.clone();
                     let s_user = user.clone();
-                    let s_frame_tx = frame_tx.clone();
+                    let s_writer = writer.clone();
                     let s_sess_closed = session_closed.clone();
                     tokio::spawn(async move {
                         run_stream_task(
@@ -562,7 +918,7 @@ where
                             s_user,
                             s_cfg,
                             st_rx,
-                            s_frame_tx,
+                            s_writer,
                             st_cancel,
                             s_sess_closed,
                         )
@@ -575,7 +931,7 @@ where
                 if len == 0 {
                     continue;
                 }
-                let payload = read_body_vec(&mut reader, len, &mut idle).await?;
+                let payload = reader.read_psh_chunk(len, &mut idle).await?;
 
                 if let Some(entry) = streams.get(&sid) {
                     // Fast path: queue has room (no timer, no sender clone).
@@ -599,7 +955,7 @@ where
             }
             CMD_FIN => {
                 if len > 0 {
-                    read_discard(&mut reader, len, &mut idle).await?;
+                    reader.read_discard(len, &mut idle).await?;
                 }
                 if let Some(e) = streams.remove(&sid) {
                     // Dropping `e.tx` signals clean EOF to the stream task without aborting in-flight downlink.
@@ -608,7 +964,7 @@ where
             }
             _ => {
                 if len > 0 {
-                    read_discard(&mut reader, len, &mut idle).await?;
+                    reader.read_discard(len, &mut idle).await?;
                 }
             }
         }
@@ -620,20 +976,19 @@ where
     for (_, e) in streams.drain() {
         e.cancel.cancel();
     }
-    drop(frame_tx);
-    crate::copy::join_or_abort(writer_task, crate::copy::RELAY_TASK_GRACE).await;
+    writer.shutdown().await;
     loop_res
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn run_stream_task(
+async fn run_stream_task<W: AsyncWrite + Unpin + Send + 'static>(
     sid: u32,
     client_ip: IpAddr,
     peer_version: u8,
     user: Arc<UserSlot>,
     cfg: Arc<SharedCfg>,
-    mut up_rx: mpsc::Receiver<Vec<u8>>,
-    frame_tx: mpsc::Sender<OutFrame>,
+    mut up_rx: mpsc::Receiver<UpChunk>,
+    writer: Arc<SessionWriter<W>>,
     st_cancel: Arc<Cancel>,
     session_closed: Arc<Cancel>,
 ) {
@@ -647,18 +1002,18 @@ async fn run_stream_task(
         }
     };
 
-    let (host, port, consumed) = match parse_socksaddr(&first_psh) {
+    let (host, port, consumed) = match parse_socksaddr(first_psh.as_slice()) {
         Ok(v) => v,
         Err(e) => {
-            reject_stream(&frame_tx, peer_version, sid, &format!("bad socksaddr: {e}")).await;
+            reject_stream(&writer, peer_version, sid, &format!("bad socksaddr: {e}")).await;
             return;
         }
     };
-    let mut initial = first_psh[consumed..].to_vec();
+    let mut initial = first_psh.as_slice()[consumed..].to_vec();
 
     // 1. Verify user is still active in UserTable, then check limiter
     if cfg.users.get_by_uid(user.uid).is_none() {
-        reject_stream(&frame_tx, peer_version, sid, "limited: unknown_user").await;
+        reject_stream(&writer, peer_version, sid, "limited: unknown_user").await;
         return;
     }
     let (bucket, guard, lim_cancel) =
@@ -669,7 +1024,7 @@ async fn run_stream_task(
                 cancel,
             } => (bucket, guard, cancel),
             LimitCheck::Rejected(reason) => {
-                reject_stream(&frame_tx, peer_version, sid, &format!("limited: {reason}")).await;
+                reject_stream(&writer, peer_version, sid, &format!("limited: {reason}")).await;
                 return;
             }
         };
@@ -677,7 +1032,7 @@ async fn run_stream_task(
         // User removed or password reset since this session authenticated:
         // the whole multiplexed session runs on a revoked credential.
         drop(guard);
-        reject_stream(&frame_tx, peer_version, sid, "credential revoked").await;
+        reject_stream(&writer, peer_version, sid, "credential revoked").await;
         session_closed.cancel();
         return;
     }
@@ -686,7 +1041,7 @@ async fn run_stream_task(
     // 2. UoT v2 UDP stream
     if let Host::Domain(ref d) = host {
         if d == "sp.v2.udp-over-tcp.arpa" {
-            send_synack(&frame_tx, peer_version, sid, "").await;
+            send_synack(&writer, peer_version, sid, "").await;
             run_uot_v2_stream(
                 sid,
                 client_ip,
@@ -696,7 +1051,7 @@ async fn run_stream_task(
                 guard,
                 cfg,
                 up_rx,
-                frame_tx,
+                writer,
                 lim_cancel,
                 st_cancel,
                 session_closed,
@@ -704,14 +1059,14 @@ async fn run_stream_task(
             .await;
             return;
         } else if d.contains("udp-over-tcp.arpa") {
-            reject_stream(&frame_tx, peer_version, sid, "unsupported udp-over-tcp").await;
+            reject_stream(&writer, peer_version, sid, "unsupported udp-over-tcp").await;
             return;
         }
     }
 
     // 3. Immediately acknowledge stream open (v2 SYNACK) so clients waiting for SYNACK
     //    proceed to send TLS ClientHello / HTTP payload without stalling on sniff/dial.
-    send_synack(&frame_tx, peer_version, sid, "").await;
+    send_synack(&writer, peer_version, sid, "").await;
 
     let mut dest = Destination::tcp(host, port);
 
@@ -726,15 +1081,9 @@ async fn run_stream_task(
             res = tokio::time::timeout(SNIFF_TIMEOUT, up_rx.recv()) => res,
         };
         match peeked {
-            Ok(Some(chunk)) => initial = chunk,
+            Ok(Some(chunk)) => initial = chunk.as_slice().to_vec(),
             Ok(None) => {
-                let _ = frame_tx
-                    .send(OutFrame {
-                        cmd: CMD_FIN,
-                        sid,
-                        data: Vec::new(),
-                    })
-                    .await;
+                let _ = writer.write_control(CMD_FIN, sid, &[]).await;
                 return;
             }
             Err(_) => {} // Server-speaks-first protocol (e.g. SSH/SMTP): proceed to dial directly.
@@ -752,7 +1101,7 @@ async fn run_stream_task(
                 res = tokio::time::timeout_at(deadline, up_rx.recv()) => res,
             };
             match more {
-                Ok(Some(chunk)) => initial.extend_from_slice(&chunk),
+                Ok(Some(chunk)) => initial.extend_from_slice(chunk.as_slice()),
                 _ => break,
             }
         }
@@ -773,23 +1122,11 @@ async fn run_stream_task(
             if sniff.protocol == "bittorrent" && !cfg.limiter.allow_bt() {
                 cfg.limiter
                     .ban_bittorrent(user.uid, &client_ip_str, &dest.to_string());
-                let _ = frame_tx
-                    .send(OutFrame {
-                        cmd: CMD_FIN,
-                        sid,
-                        data: Vec::new(),
-                    })
-                    .await;
+                let _ = writer.write_control(CMD_FIN, sid, &[]).await;
                 return;
             }
             if cfg.limiter.check_protocol_rule(sniff.protocol) {
-                let _ = frame_tx
-                    .send(OutFrame {
-                        cmd: CMD_FIN,
-                        sid,
-                        data: Vec::new(),
-                    })
-                    .await;
+                let _ = writer.write_control(CMD_FIN, sid, &[]).await;
                 return;
             }
             if let Some(dom) = sniff.domain {
@@ -801,23 +1138,11 @@ async fn run_stream_task(
     // 6. Domain rule, SSH port-22 guard & ip_watch monitoring
     let target_host = dest.host_str();
     if cfg.limiter.check_domain_rule(&target_host) {
-        let _ = frame_tx
-            .send(OutFrame {
-                cmd: CMD_FIN,
-                sid,
-                data: Vec::new(),
-            })
-            .await;
+        let _ = writer.write_control(CMD_FIN, sid, &[]).await;
         return;
     }
     if dest.port == SSH_PORT && cfg.limiter.check_ssh(user.uid, &client_ip_str, &target_host) {
-        let _ = frame_tx
-            .send(OutFrame {
-                cmd: CMD_FIN,
-                sid,
-                data: Vec::new(),
-            })
-            .await;
+        let _ = writer.write_control(CMD_FIN, sid, &[]).await;
         return;
     }
     // ip_watch after block rules (V2bX-pro order): rejected attempts never count.
@@ -835,7 +1160,7 @@ async fn run_stream_task(
                 initial,
                 resp,
                 &mut up_rx,
-                &frame_tx,
+                &writer,
                 &lim_cancel,
                 &session_closed,
             )
@@ -848,13 +1173,7 @@ async fn run_stream_task(
     let Ok((override_outbound, live_out)) =
         crate::live::route(&cfg.limiter, user.uid, &target_host, orig_ip, dest.port)
     else {
-        let _ = frame_tx
-            .send(OutFrame {
-                cmd: CMD_FIN,
-                sid,
-                data: Vec::new(),
-            })
-            .await;
+        let _ = writer.write_control(CMD_FIN, sid, &[]).await;
         return;
     };
     user.live_open("tcp", &dest, proto, live_out);
@@ -868,7 +1187,7 @@ async fn run_stream_task(
             Ok(s) => s,
             Err(e) => {
                 debug!(%dest, "anytls dial failed: {e}");
-                let _ = frame_tx.send(OutFrame { cmd: CMD_FIN, sid, data: Vec::new() }).await;
+                let _ = writer.write_control(CMD_FIN, sid, &[]).await;
                 return;
             }
         }
@@ -881,13 +1200,7 @@ async fn run_stream_task(
             bh.wait(initial.len()).await;
         }
         if wr.write_all(&initial).await.is_err() {
-            let _ = frame_tx
-                .send(OutFrame {
-                    cmd: CMD_FIN,
-                    sid,
-                    data: Vec::new(),
-                })
-                .await;
+            let _ = writer.write_control(CMD_FIN, sid, &[]).await;
             return;
         }
     }
@@ -916,7 +1229,7 @@ async fn run_stream_task(
             }
         };
         tokio::pin!(stop);
-        let mut batch: Vec<Vec<u8>> = Vec::new();
+        let mut batch: Vec<UpChunk> = Vec::new();
         loop {
             let first = tokio::select! {
                 biased;
@@ -938,7 +1251,7 @@ async fn run_stream_task(
                         }
                     }
                 }
-                let total: usize = batch.iter().map(Vec::len).sum();
+                let total: usize = batch.iter().map(UpChunk::len).sum();
                 up_act.touch();
                 up_user.add_up(total as u64);
                 if let Some(bh) = &up_bucket {
@@ -982,13 +1295,20 @@ async fn run_stream_task(
         FRAME_HEADER_LEN,
         DOWNLINK_CHUNK,
         DOWNLINK_CHUNK_BULK,
-        |chunk: Vec<u8>| {
-            // The chunk was read with room for the frame header in front of it,
-            // so it becomes the frame, and later the TLS record, without a copy.
-            let send = frame_tx.send(psh_frame(sid, chunk));
+        |mut buf: PooledBuf, total_len: usize| {
+            // Frame in place on the reader's own worker thread and write straight
+            // to TLS (0 channel queue RAM, 0 cross-thread pool/cache bounce).
+            let payload_len = (total_len - FRAME_HEADER_LEN) as u16;
+            buf[0] = CMD_PSH;
+            buf[1..5].copy_from_slice(&sid.to_be_bytes());
+            buf[5..7].copy_from_slice(&payload_len.to_be_bytes());
+            let writer = writer.clone();
             async move {
-                send.await
-                    .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "session closed"))
+                if writer.write_slice(&buf[..total_len]).await {
+                    Ok(())
+                } else {
+                    Err(io::Error::new(io::ErrorKind::BrokenPipe, "session closed"))
+                }
             }
         },
     )
@@ -996,23 +1316,17 @@ async fn run_stream_task(
 
     done_cancel.cancel();
     crate::copy::join_or_abort(up_task, crate::copy::RELAY_TASK_GRACE).await;
-    let _ = frame_tx
-        .send(OutFrame {
-            cmd: CMD_FIN,
-            sid,
-            data: Vec::new(),
-        })
-        .await;
+    let _ = writer.write_control(CMD_FIN, sid, &[]).await;
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn run_probe_keepalive(
+async fn run_probe_keepalive<W: AsyncWrite + Unpin>(
     sid: u32,
     target_host: &str,
     mut pending: Vec<u8>,
     first_resp: Vec<u8>,
-    up_rx: &mut mpsc::Receiver<Vec<u8>>,
-    frame_tx: &mpsc::Sender<OutFrame>,
+    up_rx: &mut mpsc::Receiver<UpChunk>,
+    writer: &SessionWriter<W>,
     lim_cancel: &Arc<Cancel>,
     session_closed: &Arc<Cancel>,
 ) {
@@ -1022,15 +1336,7 @@ async fn run_probe_keepalive(
     } else {
         pending.clear();
     }
-    if frame_tx
-        .send(OutFrame {
-            cmd: CMD_PSH,
-            sid,
-            data: first_resp,
-        })
-        .await
-        .is_err()
-    {
+    if !writer.write_control(CMD_PSH, sid, &first_resp).await {
         return;
     }
 
@@ -1042,15 +1348,7 @@ async fn run_probe_keepalive(
                 break;
             };
             pending.drain(..end + 4);
-            if frame_tx
-                .send(OutFrame {
-                    cmd: CMD_PSH,
-                    sid,
-                    data: resp,
-                })
-                .await
-                .is_err()
-            {
+            if !writer.write_control(CMD_PSH, sid, &resp).await {
                 break;
             }
             continue;
@@ -1064,21 +1362,15 @@ async fn run_probe_keepalive(
             res = tokio::time::timeout(PROBE_IDLE_TIMEOUT, up_rx.recv()) => res,
         };
         match next {
-            Ok(Some(chunk)) => pending.extend_from_slice(&chunk),
+            Ok(Some(chunk)) => pending.extend_from_slice(chunk.as_slice()),
             _ => break,
         }
     }
-    let _ = frame_tx
-        .send(OutFrame {
-            cmd: CMD_FIN,
-            sid,
-            data: Vec::new(),
-        })
-        .await;
+    let _ = writer.write_control(CMD_FIN, sid, &[]).await;
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn run_uot_v2_stream(
+async fn run_uot_v2_stream<W: AsyncWrite + Unpin + Send + 'static>(
     sid: u32,
     client_ip: IpAddr,
     mut buf: Vec<u8>,
@@ -1086,8 +1378,8 @@ async fn run_uot_v2_stream(
     bucket: Option<Arc<BucketHolder>>,
     _guard: ConnGuard,
     cfg: Arc<SharedCfg>,
-    mut up_rx: mpsc::Receiver<Vec<u8>>,
-    frame_tx: mpsc::Sender<OutFrame>,
+    mut up_rx: mpsc::Receiver<UpChunk>,
+    writer: Arc<SessionWriter<W>>,
     lim_cancel: Arc<Cancel>,
     st_cancel: Arc<Cancel>,
     session_closed: Arc<Cancel>,
@@ -1105,25 +1397,13 @@ async fn run_uot_v2_stream(
                 }
                 Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {}
                 Err(_) => {
-                    let _ = frame_tx
-                        .send(OutFrame {
-                            cmd: CMD_FIN,
-                            sid,
-                            data: Vec::new(),
-                        })
-                        .await;
+                    let _ = writer.write_control(CMD_FIN, sid, &[]).await;
                     return;
                 }
             }
         }
         if buf.len() > MAX_UOT_BUF {
-            let _ = frame_tx
-                .send(OutFrame {
-                    cmd: CMD_FIN,
-                    sid,
-                    data: Vec::new(),
-                })
-                .await;
+            let _ = writer.write_control(CMD_FIN, sid, &[]).await;
             return;
         }
         let chunk = tokio::select! {
@@ -1135,30 +1415,18 @@ async fn run_uot_v2_stream(
                 _ => return,
             }
         };
-        buf.extend_from_slice(&chunk);
+        buf.extend_from_slice(chunk.as_slice());
     };
 
     let user_egress = match cfg.limiter.resolve_user_egress(user.uid) {
         Ok(ob) => ob,
         Err(()) => {
-            let _ = frame_tx
-                .send(OutFrame {
-                    cmd: CMD_FIN,
-                    sid,
-                    data: Vec::new(),
-                })
-                .await;
+            let _ = writer.write_control(CMD_FIN, sid, &[]).await;
             return;
         }
     };
     let Ok(transport) = OutUdpTransport::bind_for(user_egress.as_ref(), &cfg.dial_cfg).await else {
-        let _ = frame_tx
-            .send(OutFrame {
-                cmd: CMD_FIN,
-                sid,
-                data: Vec::new(),
-            })
-            .await;
+        let _ = writer.write_control(CMD_FIN, sid, &[]).await;
         return;
     };
     let transport = Arc::new(transport);
@@ -1170,7 +1438,7 @@ async fn run_uot_v2_stream(
     let done = Arc::new(Cancel::new());
     let down_done = done.clone();
     let down_tr = transport.clone();
-    let down_tx = frame_tx.clone();
+    let down_wr = writer.clone();
     let down_user = user.clone();
     let down_bucket = bucket.clone();
     let down_lim = lim_cancel.clone();
@@ -1225,23 +1493,8 @@ async fn run_uot_v2_stream(
             }
             frame_body.extend_from_slice(&(n as u16).to_be_bytes());
             frame_body.extend_from_slice(&payload);
-            // Nearly always one frame: move the body instead of copying it again.
-            if frame_body.len() <= MAX_FRAME_PAYLOAD {
-                if down_tx.send(OutFrame { cmd: CMD_PSH, sid, data: frame_body }).await.is_err() {
-                    return;
-                }
-                continue;
-            }
             for part in frame_body.chunks(MAX_FRAME_PAYLOAD) {
-                if down_tx
-                    .send(OutFrame {
-                        cmd: CMD_PSH,
-                        sid,
-                        data: part.to_vec(),
-                    })
-                    .await
-                    .is_err()
-                {
+                if !down_wr.write_control(CMD_PSH, sid, part).await {
                     return;
                 }
             }
@@ -1333,7 +1586,7 @@ async fn run_uot_v2_stream(
         match next {
             Ok(Some(chunk)) => {
                 act.touch();
-                buf.extend_from_slice(&chunk);
+                buf.extend_from_slice(chunk.as_slice());
             }
             Err(_) if !act.is_idle(DEFAULT_CONN_IDLE) => continue,
             _ => break,
@@ -1343,23 +1596,15 @@ async fn run_uot_v2_stream(
     done.cancel();
     router.shutdown().await;
     crate::copy::join_or_abort(down_task, crate::copy::RELAY_TASK_GRACE).await;
-    let _ = frame_tx
-        .send(OutFrame {
-            cmd: CMD_FIN,
-            sid,
-            data: Vec::new(),
-        })
-        .await;
+    let _ = writer.write_control(CMD_FIN, sid, &[]).await;
 }
 
-/// Write every buffer of `batch`, in order, with as few syscalls as the
-/// socket allows (one `writev` when it takes them all).
-async fn write_all_batch(wr: &mut tokio::net::tcp::OwnedWriteHalf, batch: &[Vec<u8>]) -> io::Result<()> {
-    if let [one] = batch {
-        return wr.write_all(one).await;
-    }
-    let mut slices: Vec<io::IoSlice<'_>> = batch.iter().map(|b| io::IoSlice::new(b)).collect();
-    let mut rest = &mut slices[..];
+/// Write `slices` completely using `write_vectored` (one syscall/TLS pass when
+/// the writer accepts them all).
+async fn write_all_slices<W: AsyncWrite + Unpin>(
+    wr: &mut W,
+    mut rest: &mut [io::IoSlice<'_>],
+) -> io::Result<()> {
     while !rest.is_empty() {
         let n = wr.write_vectored(rest).await?;
         if n == 0 {
@@ -1370,148 +1615,47 @@ async fn write_all_batch(wr: &mut tokio::net::tcp::OwnedWriteHalf, batch: &[Vec<
     Ok(())
 }
 
-async fn send_frame_or_closed(
-    tx: &mpsc::Sender<OutFrame>,
-    closed: &Cancel,
-    frame: OutFrame,
-) -> bool {
-    tokio::select! {
-        _ = closed.cancelled() => false,
-        res = tx.send(frame) => res.is_ok(),
+/// Write every chunk of `batch`, in order, with as few syscalls as the
+/// socket allows (one `writev` when it takes them all).
+async fn write_all_batch(wr: &mut tokio::net::tcp::OwnedWriteHalf, batch: &[UpChunk]) -> io::Result<()> {
+    if let [one] = batch {
+        return wr.write_all(one.as_slice()).await;
     }
+    let mut slices = [io::IoSlice::new(&[]); UPLINK_BATCH];
+    for (dst, chunk) in slices.iter_mut().zip(batch.iter()) {
+        *dst = io::IoSlice::new(chunk.as_slice());
+    }
+    write_all_slices(wr, &mut slices[..batch.len()]).await
 }
 
-async fn send_synack(tx: &mpsc::Sender<OutFrame>, peer_version: u8, sid: u32, err_msg: &str) {
+async fn send_synack<W: AsyncWrite + Unpin>(
+    writer: &SessionWriter<W>,
+    peer_version: u8,
+    sid: u32,
+    err_msg: &str,
+) {
     if peer_version < 2 {
         return;
     }
-    let _ = tx
-        .send(OutFrame {
-            cmd: CMD_SYNACK,
-            sid,
-            data: err_msg.as_bytes().to_vec(),
-        })
-        .await;
+    let _ = writer.write_control(CMD_SYNACK, sid, err_msg.as_bytes()).await;
 }
 
-async fn reject_stream(tx: &mpsc::Sender<OutFrame>, peer_version: u8, sid: u32, reason: &str) {
+async fn reject_stream<W: AsyncWrite + Unpin>(
+    writer: &SessionWriter<W>,
+    peer_version: u8,
+    sid: u32,
+    reason: &str,
+) {
     if peer_version >= 2 {
-        send_synack(tx, peer_version, sid, reason).await;
+        send_synack(writer, peer_version, sid, reason).await;
     } else {
-        let _ = tx
-            .send(OutFrame {
-                cmd: CMD_FIN,
-                sid,
-                data: Vec::new(),
-            })
-            .await;
+        let _ = writer.write_control(CMD_FIN, sid, &[]).await;
     }
-}
-
-/// Append `frame` in wire form to `out`.
-fn append_frame(out: &mut Vec<u8>, frame: &OutFrame) {
-    if frame.cmd != FRAME_PREBUILT {
-        out.push(frame.cmd);
-        out.extend_from_slice(&frame.sid.to_be_bytes());
-        out.extend_from_slice(&(frame.data.len() as u16).to_be_bytes());
-    }
-    out.extend_from_slice(&frame.data);
 }
 
 /// A frame body that makes no progress for this long kills the session (a peer
 /// that sends a header and then stalls would otherwise pin it until TCP gives up).
 const FRAME_BODY_STALL: Duration = Duration::from_secs(30);
-
-/// `read_exact` bounded by the session's shared timer. With data already
-/// buffered (the common case) the timer is not even polled.
-/// `read_body` into a new `Vec` of exactly `len` bytes, without zeroing it
-/// first: the bytes are read straight into its spare capacity.
-async fn read_body_vec<R: AsyncRead + Unpin>(
-    r: &mut R,
-    len: usize,
-    idle: &mut std::pin::Pin<&mut tokio::time::Sleep>,
-) -> io::Result<Vec<u8>> {
-    let mut buf = Vec::with_capacity(len);
-    let mut last = tokio::time::Instant::now();
-    while buf.len() < len {
-        let mut limited = (&mut *r).take((len - buf.len()) as u64);
-        tokio::select! {
-            biased;
-            res = limited.read_buf(&mut buf) => {
-                if res? == 0 {
-                    return Err(io::ErrorKind::UnexpectedEof.into());
-                }
-                if buf.len() < len {
-                    last = tokio::time::Instant::now();
-                }
-            }
-            _ = idle.as_mut() => {
-                let deadline = last + FRAME_BODY_STALL;
-                if tokio::time::Instant::now() >= deadline {
-                    return Err(io::Error::new(io::ErrorKind::TimedOut, "anytls frame body stalled"));
-                }
-                idle.as_mut().reset(deadline);
-            }
-        }
-    }
-    Ok(buf)
-}
-
-async fn read_body<R: AsyncRead + Unpin>(
-    r: &mut R,
-    buf: &mut [u8],
-    idle: &mut std::pin::Pin<&mut tokio::time::Sleep>,
-) -> io::Result<()> {
-    let mut n = 0usize;
-    let mut last = tokio::time::Instant::now();
-    while n < buf.len() {
-        tokio::select! {
-            biased;
-            res = r.read(&mut buf[n..]) => {
-                let k = res?;
-                if k == 0 {
-                    return Err(io::ErrorKind::UnexpectedEof.into());
-                }
-                n += k;
-                if n < buf.len() {
-                    last = tokio::time::Instant::now();
-                }
-            }
-            _ = idle.as_mut() => {
-                let deadline = last + FRAME_BODY_STALL;
-                if tokio::time::Instant::now() >= deadline {
-                    return Err(io::Error::new(io::ErrorKind::TimedOut, "anytls frame body stalled"));
-                }
-                idle.as_mut().reset(deadline);
-            }
-        }
-    }
-    Ok(())
-}
-
-async fn read_discard<R: AsyncRead + Unpin>(
-    r: &mut R,
-    mut remaining: usize,
-    idle: &mut std::pin::Pin<&mut tokio::time::Sleep>,
-) -> io::Result<()> {
-    let mut sink = [0u8; 1024];
-    while remaining > 0 {
-        let take = remaining.min(sink.len());
-        read_body(r, &mut sink[..take], idle).await?;
-        remaining -= take;
-    }
-    Ok(())
-}
-
-async fn discard_exact<R: AsyncRead + Unpin>(r: &mut R, mut remaining: usize) -> io::Result<()> {
-    let mut sink = [0u8; 1024];
-    while remaining > 0 {
-        let take = remaining.min(sink.len());
-        r.read_exact(&mut sink[..take]).await?;
-        remaining -= take;
-    }
-    Ok(())
-}
 
 /// End a rejected connection the way a TLS server does, with close_notify,
 /// rather than dropping the socket mid-stream.
@@ -1521,7 +1665,7 @@ async fn close_tls<W: AsyncWrite + Unpin>(wr: &mut W) {
 
 /// Forward an unauthenticated probe (including already-read head bytes) to the local fallback site.
 async fn run_fallback<R, W>(
-    mut client_rd: BufReader<R>,
+    mut client_rd: R,
     mut client_wr: W,
     head: &[u8],
     fallback_dest: &str,
@@ -1565,4 +1709,33 @@ where
     };
     let _ = tokio::try_join!(c2f, f2c);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn session_writer_cancels_session_on_mid_write_timeout() {
+        // Tiny duplex (4 bytes) so a 16-byte frame stalls mid-write after acquiring the lock.
+        let (client, _server) = tokio::io::duplex(4);
+        let closed = Arc::new(Cancel::new());
+        let writer = SessionWriter::new(
+            client,
+            closed.clone(),
+            Instant::now(),
+            Arc::new(AtomicU64::new(0)),
+        );
+        let timed_out = tokio::time::timeout(
+            Duration::from_millis(30),
+            writer.write_control(CMD_PSH, 1, b"0123456789abcdef"),
+        )
+        .await;
+        assert!(timed_out.is_err(), "write should stall on full 4-byte pipe");
+        assert!(
+            closed.is_cancelled(),
+            "dropping a write future mid-frame must cancel the session to prevent torn frames"
+        );
+        assert!(!writer.write_control(CMD_FIN, 1, &[]).await);
+    }
 }

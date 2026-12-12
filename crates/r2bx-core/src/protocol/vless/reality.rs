@@ -25,6 +25,7 @@ use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::TcpStream;
 
 use r2bx_common::addr::{Destination, Host};
+use r2bx_common::buf_pool::PooledBuf;
 use r2bx_common::types::{RealityExtraConfig, TlsSettings};
 
 use crate::copy::{relay_tcp_fallback, DEFAULT_CONN_IDLE};
@@ -50,7 +51,9 @@ const MAX_CLIENT_HELLO_BYTES: usize = 16 * 1024;
 const MAX_HANDSHAKE_CCS: usize = 4;
 const MAX_USELESS_RECORDS: usize = 32;
 
-const TLS_SCRATCH_CAP: usize = MAX_TLS_RECORD_CIPHERTEXT + 5;
+/// Up to four full TLS 1.3 records coalesced into a single TCP write syscall.
+const WRITE_COALESCE_RECORDS: usize = 4;
+const TLS_SCRATCH_CAP: usize = WRITE_COALESCE_RECORDS * (MAX_TLS_RECORD_PLAINTEXT + 22);
 const TLS_SCRATCH_POOL_MAX: usize = 2;
 
 thread_local! {
@@ -583,8 +586,12 @@ pub async fn accept_reality(
             tcp: tcp_rd,
             cipher: app_reader,
             direct: false,
+            peer_eof: false,
             pending_plain: Vec::new(),
             plain_pos: 0,
+            wire_buf: None,
+            wire_pos: 0,
+            wire_len: 0,
         },
         writer: RealityWriteHalf {
             tcp: tcp_wr,
@@ -611,8 +618,15 @@ pub struct RealityReadHalf {
     tcp: OwnedReadHalf,
     cipher: RecordCipher,
     direct: bool,
+    peer_eof: bool,
     pending_plain: Vec<u8>,
     plain_pos: usize,
+    /// On-demand 64 KiB pooled read-ahead buffer for ciphertext records: reads
+    /// up to ~4 TLS 1.3 records in one syscall, decrypts in place, and returns
+    /// to the pool as soon as drained (0 bytes idle RAM).
+    wire_buf: Option<PooledBuf>,
+    wire_pos: usize,
+    wire_len: usize,
 }
 
 impl RealityReadHalf {
@@ -621,18 +635,76 @@ impl RealityReadHalf {
         self.direct = true;
     }
 
-    /// Wait until either buffered plaintext or underlying TCP bytes are ready to read.
+    #[inline]
+    fn wire_remaining(&self) -> usize {
+        self.wire_len - self.wire_pos
+    }
+
+    #[inline]
+    fn release_wire_if_empty(&mut self) {
+        if self.wire_pos >= self.wire_len {
+            self.wire_buf = None;
+            self.wire_pos = 0;
+            self.wire_len = 0;
+        }
+    }
+
+    /// Ensure at least `min_bytes` of raw TCP bytes are buffered in `wire_buf`.
+    /// Returns `Ok(false)` on clean EOF at a record boundary (`wire_remaining == 0`).
+    async fn fill_wire(&mut self, min_bytes: usize) -> io::Result<bool> {
+        while self.wire_remaining() < min_bytes {
+            let buf = self.wire_buf.get_or_insert_with(PooledBuf::acquire_large);
+            let avail = self.wire_len - self.wire_pos;
+            if buf.len() - self.wire_pos < min_bytes {
+                if avail > 0 && self.wire_pos > 0 {
+                    buf.copy_within(self.wire_pos..self.wire_len, 0);
+                }
+                self.wire_pos = 0;
+                self.wire_len = avail;
+            }
+            let n = self.tcp.read(&mut buf[self.wire_len..]).await?;
+            if n == 0 {
+                if self.wire_remaining() == 0 {
+                    self.release_wire_if_empty();
+                    return Ok(false);
+                }
+                self.release_wire_if_empty();
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "truncated TLS 1.3 record",
+                ));
+            }
+            self.wire_len += n;
+        }
+        Ok(true)
+    }
+
+    /// Wait until either buffered plaintext/wire bytes or underlying TCP bytes are ready to read.
     /// Calling this before `PooledBuf::acquire()` ensures 0 bytes of idle buffer RAM per connection
     /// in BOTH encrypted and direct modes!
     pub async fn wait_readable(&self) -> io::Result<()> {
-        if self.plain_pos < self.pending_plain.len() {
+        if self.plain_pos < self.pending_plain.len() || self.wire_pos < self.wire_len {
             return Ok(());
         }
         self.tcp.readable().await
     }
 
-    /// Read next chunk of application data (decrypted while `!direct`, raw TCP bytes once `direct`).
+    /// Read next chunk of application data (one TLS record at a time while
+    /// `!direct`, or raw TCP bytes once `direct`). Safe to use during Vision
+    /// padding because it never decrypts past a `CMD_PADDING_DIRECT` record.
     pub async fn read_chunk(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        self.read_chunk_inner(out, false).await
+    }
+
+    /// Like [`read_chunk`], but when `!direct` also drains any additional
+    /// complete TLS records already sitting in `wire_buf` into `out` so bulk
+    /// encrypted streams coalesce up to 64 KiB per write syscall.
+    /// MUST NOT be called while XTLS-Vision may still switch to direct mode.
+    pub async fn read_chunk_coalesced(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        self.read_chunk_inner(out, true).await
+    }
+
+    async fn read_chunk_inner(&mut self, out: &mut [u8], coalesce: bool) -> io::Result<usize> {
         if self.plain_pos < self.pending_plain.len() {
             let rem = &self.pending_plain[self.plain_pos..];
             let n = rem.len().min(out.len());
@@ -646,49 +718,92 @@ impl RealityReadHalf {
             return Ok(n);
         }
 
+        if self.peer_eof {
+            return Ok(0);
+        }
         if self.direct {
+            // Drain any raw bytes already pulled past the last encrypted record before
+            // reading straight from the socket (or handing off to `splice`).
+            if self.wire_pos < self.wire_len {
+                let n = self.wire_remaining().min(out.len());
+                out[..n].copy_from_slice(
+                    &self.wire_buf.as_ref().unwrap()[self.wire_pos..self.wire_pos + n],
+                );
+                self.wire_pos += n;
+                self.release_wire_if_empty();
+                return Ok(n);
+            }
             return self.tcp.read(out).await;
         }
 
         let mut useless_records = 0usize;
-        let mut scratch = TlsScratch::acquire();
+        let mut written = 0usize;
         loop {
-            let mut hdr = [0u8; 5];
-            match self.tcp.read_exact(&mut hdr).await {
-                Ok(_) => {}
-                Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(0),
-                Err(e) => return Err(e),
+            if written > 0 {
+                // Only coalesce records that are ALREADY fully buffered in `wire_buf`
+                // and fit in `out`, so we never block waiting for more records.
+                if !coalesce || self.wire_remaining() < 5 || out.len() - written < MAX_TLS_RECORD_PLAINTEXT {
+                    self.release_wire_if_empty();
+                    return Ok(written);
+                }
+                let buf = self.wire_buf.as_ref().unwrap();
+                let next_rlen = u16::from_be_bytes([buf[self.wire_pos + 3], buf[self.wire_pos + 4]]) as usize;
+                if self.wire_remaining() < 5 + next_rlen {
+                    return Ok(written);
+                }
+            } else if !self.fill_wire(5).await? {
+                return Ok(0);
             }
+
+            let hdr: [u8; 5] = {
+                let b = &self.wire_buf.as_ref().unwrap()[self.wire_pos..self.wire_pos + 5];
+                [b[0], b[1], b[2], b[3], b[4]]
+            };
             let rtype = hdr[0];
             let rlen = u16::from_be_bytes([hdr[3], hdr[4]]) as usize;
             if rlen > MAX_TLS_RECORD_CIPHERTEXT {
+                self.release_wire_if_empty();
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "oversized TLS 1.3 record",
                 ));
             }
-            scratch.0.resize(rlen, 0);
-            self.tcp.read_exact(&mut scratch.0[..rlen]).await?;
+            if !self.fill_wire(5 + rlen).await? {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "truncated TLS 1.3 record",
+                ));
+            }
 
             if rtype == TLS_REC_ALERT {
-                return Ok(0);
+                self.wire_pos += 5 + rlen;
+                self.release_wire_if_empty();
+                self.peer_eof = true;
+                return Ok(written);
             }
             if rtype != TLS_REC_APPLICATION_DATA {
                 // RFC 8446 §5: ChangeCipherSpec is forbidden after ClientFinished
+                self.release_wire_if_empty();
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     format!("unexpected post-handshake TLS record type {rtype}"),
                 ));
             }
-            let (inner_type, plain_len) = self
-                .cipher
-                .decrypt_record_in_place(&hdr, &mut scratch.0[..rlen])?;
-            let plain = &scratch.0[..plain_len];
+
+            let body_start = self.wire_pos + 5;
+            let body_end = body_start + rlen;
+            self.wire_pos = body_end;
+
+            let (inner_type, plain_len) = {
+                let body = &mut self.wire_buf.as_mut().unwrap()[body_start..body_end];
+                self.cipher.decrypt_record_in_place(&hdr, body)?
+            };
             match inner_type {
                 TLS_REC_APPLICATION_DATA => {
-                    if plain.is_empty() {
+                    if plain_len == 0 {
                         useless_records += 1;
                         if useless_records > MAX_USELESS_RECORDS {
+                            self.release_wire_if_empty();
                             return Err(io::Error::new(
                                 io::ErrorKind::InvalidData,
                                 "too many empty TLS 1.3 records",
@@ -696,23 +811,32 @@ impl RealityReadHalf {
                         }
                         continue;
                     }
-                    let n = plain.len().min(out.len());
-                    out[..n].copy_from_slice(&plain[..n]);
+                    let plain = &self.wire_buf.as_ref().unwrap()[body_start..body_start + plain_len];
+                    let n = plain.len().min(out.len() - written);
+                    out[written..written + n].copy_from_slice(&plain[..n]);
+                    written += n;
                     if n < plain.len() {
                         self.pending_plain.clear();
                         self.pending_plain.extend_from_slice(&plain[n..]);
                         self.plain_pos = 0;
+                        self.release_wire_if_empty();
+                        return Ok(written);
                     }
-                    return Ok(n);
+                    if !coalesce {
+                        self.release_wire_if_empty();
+                        return Ok(written);
+                    }
                 }
                 TLS_REC_HANDSHAKE => {
                     // RFC 8446 §4.6.3: Handle TLS 1.3 KeyUpdate (msg_type == 24) so long-lived
                     // non-Vision streams re-key seamlessly instead of failing AEAD decryption!
+                    let plain = &self.wire_buf.as_ref().unwrap()[body_start..body_start + plain_len];
                     if plain.len() >= 5 && plain[0] == 24 {
                         self.cipher.update_traffic_secret();
                     }
                     useless_records += 1;
                     if useless_records > MAX_USELESS_RECORDS {
+                        self.release_wire_if_empty();
                         return Err(io::Error::new(
                             io::ErrorKind::InvalidData,
                             "too many post-handshake TLS 1.3 records",
@@ -722,11 +846,14 @@ impl RealityReadHalf {
                 }
                 TLS_REC_ALERT => {
                     // close_notify or fatal alert -> clean EOF
-                    return Ok(0);
+                    self.release_wire_if_empty();
+                    self.peer_eof = true;
+                    return Ok(written);
                 }
                 _ => {
                     useless_records += 1;
                     if useless_records > MAX_USELESS_RECORDS {
+                        self.release_wire_if_empty();
                         return Err(io::Error::new(
                             io::ErrorKind::InvalidData,
                             "too many unknown inner TLS 1.3 records",
@@ -750,13 +877,13 @@ impl RealityReadHalf {
         Ok(())
     }
 
-    /// Expose underlying `OwnedReadHalf` when in direct mode for zero-idle-buffer `readable()` polling.
+    /// Expose underlying `OwnedReadHalf` when in direct mode for zero-idle-buffer `readable()` / `splice`.
     pub fn inner_tcp(&self) -> &OwnedReadHalf {
         &self.tcp
     }
 
     pub fn is_direct(&self) -> bool {
-        self.direct && self.plain_pos >= self.pending_plain.len()
+        self.direct && self.plain_pos >= self.pending_plain.len() && self.wire_pos >= self.wire_len
     }
 }
 
@@ -774,6 +901,15 @@ impl RealityWriteHalf {
         self.direct = true;
     }
 
+    pub fn is_direct(&self) -> bool {
+        self.direct
+    }
+
+    /// Expose underlying `OwnedWriteHalf` once in direct mode (for Linux `splice(2)`).
+    pub fn inner_tcp(&mut self) -> &mut OwnedWriteHalf {
+        &mut self.tcp
+    }
+
     pub async fn write_all_data(&mut self, data: &[u8]) -> io::Result<()> {
         if data.is_empty() {
             return Ok(());
@@ -782,10 +918,12 @@ impl RealityWriteHalf {
             return self.tcp.write_all(data).await;
         }
         let mut wire = TlsScratch::acquire();
-        for chunk in data.chunks(MAX_TLS_RECORD_PLAINTEXT) {
+        for batch in data.chunks(WRITE_COALESCE_RECORDS * MAX_TLS_RECORD_PLAINTEXT) {
             wire.0.clear();
-            self.cipher
-                .encrypt_record(TLS_REC_APPLICATION_DATA, chunk, &mut wire.0)?;
+            for chunk in batch.chunks(MAX_TLS_RECORD_PLAINTEXT) {
+                self.cipher
+                    .encrypt_record(TLS_REC_APPLICATION_DATA, chunk, &mut wire.0)?;
+            }
             self.tcp.write_all(&wire.0).await?;
         }
         Ok(())
@@ -2078,8 +2216,12 @@ pub mod test_client {
                 tcp: rd,
                 cipher: RecordCipher::new(suite, &s_ap),
                 direct: false,
+                peer_eof: false,
                 pending_plain: Vec::new(),
                 plain_pos: 0,
+                wire_buf: None,
+                wire_pos: 0,
+                wire_len: 0,
             },
             RealityWriteHalf {
                 tcp: wr,

@@ -602,7 +602,47 @@ async fn handle_reality_vless(
     let up_act = act.clone();
 
     let up_task = tokio::spawn(async move {
+        let mut up_filter_done = !is_vision;
+        #[cfg(target_os = "linux")]
+        let mut try_splice = true;
         loop {
+            // Once XTLS-Vision has finished filtering, switched to raw direct TCP,
+            // and drained all buffered bytes, move data kernel-to-kernel via `splice(2)`.
+            #[cfg(target_os = "linux")]
+            if try_splice && up_filter_done && r_rd.is_direct() && (!is_vision || !unpadder.within_padding) {
+                use crate::copy::linux_splice::{splice_tcp_half, SpliceOutcome};
+                let stop = async {
+                    tokio::select! {
+                        _ = up_cancel.cancelled() => {}
+                        _ = up_done.cancelled() => {}
+                    }
+                };
+                match splice_tcp_half(
+                    r_rd.inner_tcp(),
+                    &mut tcp_wr,
+                    &up_act,
+                    |n| up_user.add_up(n),
+                    up_bucket.as_deref(),
+                    stop,
+                    DEFAULT_CONN_IDLE,
+                )
+                .await
+                {
+                    SpliceOutcome::Eof => {
+                        let _ = tcp_wr.shutdown().await;
+                        break;
+                    }
+                    SpliceOutcome::Stopped => break,
+                    SpliceOutcome::Err => {
+                        up_err_tx.cancel();
+                        break;
+                    }
+                    SpliceOutcome::Unsupported => {
+                        try_splice = false;
+                    }
+                }
+            }
+
             // Wait for socket/plaintext readiness BEFORE borrowing PooledBuf (0 idle RAM in BOTH
             // encrypted and direct modes!)
             let ready = tokio::select! {
@@ -615,9 +655,9 @@ async fn handle_reality_vless(
                 up_err_tx.cancel();
                 break;
             }
-            // Past the Vision switch this is a raw TCP-to-TCP copy with no TLS
-            // record bounding a read, so take bigger bites: fewer syscalls per byte.
-            let mut buf = if r_rd.is_direct() {
+            let can_coalesce = !is_vision || !unpadder.within_padding;
+            // Past Vision padding (or non-Vision), take 64 KiB bites: fewer syscalls per byte.
+            let mut buf = if can_coalesce || r_rd.is_direct() {
                 PooledBuf::acquire_large()
             } else {
                 PooledBuf::acquire()
@@ -626,7 +666,13 @@ async fn handle_reality_vless(
                 biased;
                 _ = up_cancel.cancelled() => break,
                 _ = up_done.cancelled() => break,
-                r = r_rd.read_chunk(&mut buf) => r,
+                r = async {
+                    if can_coalesce {
+                        r_rd.read_chunk_coalesced(&mut buf).await
+                    } else {
+                        r_rd.read_chunk(&mut buf).await
+                    }
+                } => r,
             };
             up_act.touch();
             let n = match res {
@@ -650,7 +696,11 @@ async fn handle_reality_vless(
                     r_rd.switch_to_direct();
                 }
                 if !plain.is_empty() {
-                    up_filter.lock().filter(&plain);
+                    if !up_filter_done {
+                        let mut f = up_filter.lock();
+                        f.filter(&plain);
+                        up_filter_done = f.packets_remaining <= 0;
+                    }
                     up_user.add_up(plain.len() as u64);
                     if let Some(bh) = &up_bucket {
                         bh.wait(plain.len()).await;
@@ -671,8 +721,10 @@ async fn handle_reality_vless(
                     }
                 }
             } else {
-                if is_vision {
-                    up_filter.lock().filter(&buf[..n]);
+                if !up_filter_done {
+                    let mut f = up_filter.lock();
+                    f.filter(&buf[..n]);
+                    up_filter_done = f.packets_remaining <= 0;
                 }
                 up_user.add_up(n as u64);
                 if let Some(bh) = &up_bucket {
@@ -689,9 +741,41 @@ async fn handle_reality_vless(
     // Downlink: buffer-on-read + VLESS response header + XTLS-Vision padding & direct switch
     let mut padder = VisionPadder::new(req.uuid);
     let mut sent_resp_hdr = false;
+    #[cfg(target_os = "linux")]
+    let mut try_down_splice = true;
     let idle = act.idle(DEFAULT_CONN_IDLE);
     tokio::pin!(idle);
     loop {
+        // Once VLESS header & Vision padding finished and switched to direct TCP,
+        // splice kernel-to-kernel directly on Linux (0 user-space copies, 0 idle FDs).
+        #[cfg(target_os = "linux")]
+        if try_down_splice && sent_resp_hdr && (!is_vision || !padder.is_padding) && r_wr.is_direct()
+        {
+            use crate::copy::linux_splice::{splice_tcp_half, SpliceOutcome};
+            let stop = async {
+                tokio::select! {
+                    _ = cancel.cancelled() => {}
+                    _ = up_err.cancelled() => {}
+                }
+            };
+            match splice_tcp_half(
+                &tcp_rd,
+                r_wr.inner_tcp(),
+                &act,
+                |n| user.add_down(n),
+                bucket.as_deref(),
+                stop,
+                DEFAULT_CONN_IDLE,
+            )
+            .await
+            {
+                SpliceOutcome::Eof | SpliceOutcome::Stopped | SpliceOutcome::Err => break,
+                SpliceOutcome::Unsupported => {
+                    try_down_splice = false;
+                }
+            }
+        }
+
         tokio::select! {
             biased;
             _ = cancel.cancelled() => break,
@@ -703,15 +787,10 @@ async fn handle_reality_vless(
                 }
             }
         }
-        // Vision reads big from the start. After the switch it is a raw copy
-        // (see the uplink). Before it, the switch needs one read holding only
-        // whole TLS records, and a full-size record (16406 B) never fits the
-        // 16 KiB default: a target that kept the socket full was never switched.
-        let mut buf = if is_vision {
-            PooledBuf::acquire_large()
-        } else {
-            PooledBuf::acquire()
-        };
+        // Always read 64 KiB on downlink (dropped while idle -> 0 idle RAM):
+        // - Vision needs whole 16406 B TLS records to trigger direct switch.
+        // - Non-Vision / encrypted REALITY coalesces 4 TLS records into 1 write syscall.
+        let mut buf = PooledBuf::acquire_large();
         let n = match tcp_rd.try_read(&mut buf) {
             Ok(0) => break,
             Ok(n) => n,

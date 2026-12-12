@@ -12,12 +12,13 @@ const MIN_ACK_RATE: f64 = 0.8;
 /// Reference Hysteria (quic-go) enforces the rate with its own pacer at
 /// `bps / ack_rate` and uses `2 × BDP` only as headroom. Quinn has no pluggable
 /// pacer: it paces at `1.25 × cwnd / srtt` and caps in-flight at `cwnd`, so the
-/// window *is* the rate limit. With 2.0 we sent ≈ 2 × target / ack_rate (up to
-/// 2.5× the configured bandwidth), which on a link near capacity causes loss,
-/// which Brutal answers with an even larger window: a retransmission spiral that
-/// burns bandwidth and CPU. 1.0 makes `cwnd / srtt = bps / ack_rate`, matching
-/// the reference sending rate.
-const CWND_MULTIPLIER: f64 = 1.0;
+/// window *is* the rate limit. Using `2.0` caused a 2.5× oversend spiral on
+/// lossy links; using `rtt.get()` (smoothed RTT, avoiding single-ACK jitter
+/// bursts on mobile/WiFi) with a 1.03× protocol-overhead factor respects the
+/// negotiated rate on WAN links, while clamping RTT to `MIN_BRUTAL_RTT` prevents
+/// sub-ms LAN GSO/scheduling jitter from starving the window.
+const CWND_MULTIPLIER: f64 = 1.03;
+const MIN_BRUTAL_RTT: Duration = Duration::from_micros(1200);
 
 #[derive(Clone, Copy, Default)]
 struct PktSlot {
@@ -106,12 +107,9 @@ impl AdaptiveBrutalController {
     }
 
     fn brutal_cwnd(&self, bps: u64) -> u64 {
-        let rtt_secs = self.last_rtt.as_secs_f64();
-        if rtt_secs <= 0.0 {
-            return 10 * self.mtu;
-        }
+        let rtt_secs = self.last_rtt.max(MIN_BRUTAL_RTT).as_secs_f64();
         let cwnd = (bps as f64) * rtt_secs * CWND_MULTIPLIER / self.ack_rate;
-        (cwnd as u64).max(self.mtu * 2)
+        (cwnd.round() as u64).max(self.mtu * 4)
     }
 }
 
@@ -130,6 +128,8 @@ impl Controller for AdaptiveBrutalController {
         app_limited: bool,
         rtt: &RttEstimator,
     ) {
+        // Smoothed RTT (`get()`) matches reference Hysteria and avoids cwnd
+        // spikes from single-ACK WiFi/mobile jitter; `MIN_BRUTAL_RTT` covers sub-ms LANs.
         self.last_rtt = rtt.get();
         let pkts = (bytes / self.mtu.max(1)).max(1);
         self.record_slot(now, pkts, 0);
@@ -242,14 +242,18 @@ mod tests {
             ack_rate: 1.0,
             last_rtt: Duration::from_millis(100),
         };
-        // 10 MB/s * 0.1s / 1.0 = 1_000_000: window / rtt == target rate
-        assert_eq!(ctrl.window(), 1_000_000);
-        // 20% loss -> ack_rate = 0.8 -> cwnd = 1_250_000 (rate = bps / ack_rate)
+        // 10 MB/s * 0.1s * 1.03 / 1.0 = 1_030_000
+        assert_eq!(ctrl.window(), 1_030_000);
+        // 20% loss -> ack_rate = 0.8 -> cwnd = 1_287_500
         ctrl.record_slot(now, 80, 20);
         assert!((ctrl.ack_rate - 0.8).abs() < 1e-6);
-        assert_eq!(ctrl.window(), 1_250_000);
+        assert_eq!(ctrl.window(), 1_287_500);
         // 50% loss -> clamped to 0.8
         ctrl.record_slot(now + Duration::from_secs(1), 50, 50);
         assert!((ctrl.ack_rate - 0.8).abs() < 1e-6);
+        // Sub-ms LAN RTT clamps to MIN_BRUTAL_RTT (1.2ms) so GSO bursts don't starve.
+        ctrl.last_rtt = Duration::from_micros(300);
+        ctrl.ack_rate = 1.0;
+        assert_eq!(ctrl.window(), 12_360);
     }
 }
