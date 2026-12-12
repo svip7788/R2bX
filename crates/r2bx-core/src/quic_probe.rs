@@ -31,7 +31,9 @@ const PROBE_TIMEOUT: Duration = Duration::from_millis(800);
 /// The probe is sent again after this, in case one datagram is lost.
 const PROBE_RESEND: Duration = Duration::from_millis(250);
 const ALIVE_TTL: Duration = Duration::from_secs(30 * 60);
-const DEAD_TTL: Duration = Duration::from_secs(10 * 60);
+/// Unlock SNI proxies take no QUIC for good: rechecking them often only
+/// delays a client now and then. A restart checks again at once.
+const DEAD_TTL: Duration = Duration::from_secs(6 * 60 * 60);
 const MAX_ENTRIES: usize = 8192;
 /// Reserved version (RFC 9000 §15, 0x?a?a?a?a): no endpoint speaks it.
 const GREASE_VERSION: [u8; 4] = [0x1a, 0x2a, 0x3a, 0x4a];
