@@ -9,15 +9,15 @@ pub const DEFAULT_BUF_SIZE: usize = 16 * 1024;
 /// Maximum number of buffers cached per worker thread to keep idle RSS tiny.
 const MAX_LOCAL_POOL: usize = 16;
 /// Global overflow pool so cross-thread producer→consumer pipelines (e.g. AnyTLS
-/// stream reader → session writer) reuse buffers without hitting the heap
-/// allocator or bloating mimalloc cross-thread free lists. Bounded to 512 KiB.
-const MAX_SHARED_POOL: usize = 32;
+/// session reader → stream uplink) reuse buffers without hitting the heap
+/// allocator or bloating mimalloc cross-thread free lists. Bounded to 128 KiB.
+const MAX_SHARED_POOL: usize = 8;
 /// Chunk size for raw TCP-to-TCP copying and bulk frames, where no single TLS
 /// record bounds a chunk: a quarter of the syscalls per byte of the default size.
 pub const LARGE_BUF_SIZE: usize = 64 * 1024;
-const MAX_LOCAL_LARGE_POOL: usize = 8;
-/// Global overflow pool for 64 KiB buffers (bounded to 2 MiB across the process).
-const MAX_SHARED_LARGE_POOL: usize = 32;
+const MAX_LOCAL_LARGE_POOL: usize = 4;
+/// Global overflow pool for 64 KiB buffers (bounded to 512 KiB across the process).
+const MAX_SHARED_LARGE_POOL: usize = 8;
 
 thread_local! {
     static LOCAL_POOL: RefCell<Vec<Box<[u8]>>> = const { RefCell::new(Vec::new()) };

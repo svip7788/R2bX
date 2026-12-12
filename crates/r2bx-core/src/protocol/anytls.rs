@@ -49,10 +49,9 @@ const CMD_HEART_RESPONSE: u8 = 9;
 const CMD_SERVER_SETTINGS: u8 = 10;
 
 const MAX_FRAME_PAYLOAD: usize = 0xffff;
-/// Per-stream uplink queue depth (frames). 16 × ≤64 KiB gives deeper `writev`
-/// batching and smooth pipelining on multi-stream / high-RTT uploads while
-/// holding 0 bytes when idle.
-const STREAM_QUEUE_FRAMES: usize = 16;
+/// Per-stream uplink queue depth (frames). 8 × ≤64 KiB (512 KiB) keeps high-RTT
+/// uploads pipelined while capping memory when a target reads slowly.
+const STREAM_QUEUE_FRAMES: usize = 8;
 /// Most queued uplink frames written to the target in one `writev`.
 const UPLINK_BATCH: usize = STREAM_QUEUE_FRAMES;
 /// Downlink read sizes: frame header + payload fill exactly one TLS record
@@ -196,25 +195,70 @@ impl<W: AsyncWrite + Unpin> SessionWriter<W> {
 
     /// Write a control or UoT frame with zero heap allocation.
     async fn write_control(&self, cmd: u8, sid: u32, payload: &[u8]) -> bool {
+        self.write_control_inner(cmd, sid, payload, None).await
+    }
+
+    /// Like [`write_control`], but gives up without closing the session if the
+    /// writer lock stays busy for `lock_wait` (e.g. another stream stalled on a
+    /// slow downlink). Once the lock is acquired the frame is written to
+    /// completion under `DEFAULT_CONN_IDLE`, so it never tears a frame or kills
+    /// a live session over a best-effort control reply.
+    async fn write_control_bounded(
+        &self,
+        cmd: u8,
+        sid: u32,
+        payload: &[u8],
+        lock_wait: Duration,
+    ) -> bool {
+        self.write_control_inner(cmd, sid, payload, Some(lock_wait))
+            .await
+    }
+
+    async fn write_control_inner(
+        &self,
+        cmd: u8,
+        sid: u32,
+        payload: &[u8],
+        lock_wait: Option<Duration>,
+    ) -> bool {
         let mut hdr = [0u8; FRAME_HEADER_LEN];
         hdr[0] = cmd;
         hdr[1..5].copy_from_slice(&sid.to_be_bytes());
         hdr[5..7].copy_from_slice(&(payload.len() as u16).to_be_bytes());
-        if payload.len() <= 256 - FRAME_HEADER_LEN {
-            let mut stack = [0u8; 256];
-            stack[..FRAME_HEADER_LEN].copy_from_slice(&hdr);
-            stack[FRAME_HEADER_LEN..FRAME_HEADER_LEN + payload.len()].copy_from_slice(payload);
-            return self.write_slice(&stack[..FRAME_HEADER_LEN + payload.len()]).await;
-        }
-        let mut guard = tokio::select! {
-            biased;
-            _ = self.closed.cancelled() => return false,
-            g = self.inner.lock() => g,
+        let mut guard = match lock_wait {
+            Some(wait) => tokio::select! {
+                biased;
+                _ = self.closed.cancelled() => return false,
+                res = tokio::time::timeout(wait, self.inner.lock()) => match res {
+                    Ok(g) => g,
+                    Err(_) => return false,
+                },
+            },
+            None => tokio::select! {
+                biased;
+                _ = self.closed.cancelled() => return false,
+                g = self.inner.lock() => g,
+            },
         };
         if self.closed.is_cancelled() {
             return false;
         }
         let SessionWriterInner { wr, idle } = &mut *guard;
+        if payload.len() <= 256 - FRAME_HEADER_LEN {
+            let mut stack = [0u8; 256];
+            stack[..FRAME_HEADER_LEN].copy_from_slice(&hdr);
+            stack[FRAME_HEADER_LEN..FRAME_HEADER_LEN + payload.len()].copy_from_slice(payload);
+            let total = FRAME_HEADER_LEN + payload.len();
+            return self
+                .run_guarded(
+                    async move {
+                        wr.write_all(&stack[..total]).await?;
+                        wr.flush().await
+                    },
+                    idle,
+                )
+                .await;
+        }
         self.run_guarded(
             async move {
                 let mut iovs = [io::IoSlice::new(&hdr), io::IoSlice::new(payload)];
@@ -855,11 +899,9 @@ where
                 if len > 0 {
                     reader.read_discard(len, &mut idle).await?;
                 }
-                let _ = tokio::time::timeout(
-                    HEARTBEAT_TIMEOUT,
-                    writer.write_control(CMD_HEART_RESPONSE, 0, &[]),
-                )
-                .await;
+                let _ = writer
+                    .write_control_bounded(CMD_HEART_RESPONSE, 0, &[], HEARTBEAT_TIMEOUT)
+                    .await;
             }
             CMD_HEART_RESPONSE => {
                 if len > 0 {
@@ -880,18 +922,24 @@ where
                 }
                 if len > 0 {
                     reader.read_discard(len, &mut idle).await?;
-                    let _ = tokio::time::timeout(
+                    reject_stream_bounded(
+                        &writer,
+                        peer_version,
+                        sid,
+                        "unexpected syn body",
                         Duration::from_secs(5),
-                        reject_stream(&writer, peer_version, sid, "unexpected syn body"),
                     )
                     .await;
                     continue;
                 }
                 streams.retain(|_, e| !e.tx.is_closed());
                 if streams.len() >= MAX_STREAMS_PER_SESSION {
-                    let _ = tokio::time::timeout(
+                    reject_stream_bounded(
+                        &writer,
+                        peer_version,
+                        sid,
+                        "too many streams",
                         Duration::from_secs(5),
-                        reject_stream(&writer, peer_version, sid, "too many streams"),
                     )
                     .await;
                     continue;
@@ -1653,6 +1701,24 @@ async fn reject_stream<W: AsyncWrite + Unpin>(
     }
 }
 
+async fn reject_stream_bounded<W: AsyncWrite + Unpin>(
+    writer: &SessionWriter<W>,
+    peer_version: u8,
+    sid: u32,
+    reason: &str,
+    lock_wait: Duration,
+) {
+    if peer_version >= 2 {
+        let _ = writer
+            .write_control_bounded(CMD_SYNACK, sid, reason.as_bytes(), lock_wait)
+            .await;
+    } else {
+        let _ = writer
+            .write_control_bounded(CMD_FIN, sid, &[], lock_wait)
+            .await;
+    }
+}
+
 /// A frame body that makes no progress for this long kills the session (a peer
 /// that sends a header and then stalls would otherwise pin it until TCP gives up).
 const FRAME_BODY_STALL: Duration = Duration::from_secs(30);
@@ -1737,5 +1803,34 @@ mod tests {
             "dropping a write future mid-frame must cancel the session to prevent torn frames"
         );
         assert!(!writer.write_control(CMD_FIN, 1, &[]).await);
+    }
+
+    #[tokio::test]
+    async fn write_control_bounded_skips_reply_without_closing_session_when_busy() {
+        let (client, mut server) = tokio::io::duplex(256);
+        let closed = Arc::new(Cancel::new());
+        let writer = Arc::new(SessionWriter::new(
+            client,
+            closed.clone(),
+            Instant::now(),
+            Arc::new(AtomicU64::new(0)),
+        ));
+        // Hold the writer lock to simulate another stream stalled on a slow downlink.
+        let guard = writer.inner.lock().await;
+        let sent = writer
+            .write_control_bounded(CMD_SYNACK, 99, b"too many streams", Duration::from_millis(20))
+            .await;
+        assert!(!sent, "should give up once lock_wait expires");
+        assert!(
+            !closed.is_cancelled(),
+            "giving up on a busy lock must not close the live session"
+        );
+        drop(guard);
+
+        // Session must still accept subsequent frames cleanly.
+        assert!(writer.write_control(CMD_FIN, 1, &[]).await);
+        let mut hdr = [0u8; FRAME_HEADER_LEN];
+        server.read_exact(&mut hdr).await.unwrap();
+        assert_eq!(hdr[0], CMD_FIN);
     }
 }
