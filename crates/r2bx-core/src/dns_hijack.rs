@@ -113,6 +113,27 @@ struct Health {
 
 static HEALTH: LazyLock<Mutex<FxHashMap<(SocketAddr, Proto), Health>>> = LazyLock::new(Mutex::default);
 
+struct CheckingGuard {
+    key: (SocketAddr, Proto),
+    done: bool,
+}
+
+impl CheckingGuard {
+    fn disarm(mut self) {
+        self.done = true;
+    }
+}
+
+impl Drop for CheckingGuard {
+    fn drop(&mut self) {
+        if !self.done
+            && let Some(h) = HEALTH.lock().get_mut(&self.key)
+        {
+            h.checking = false;
+        }
+    }
+}
+
 /// The node's resolver if client DNS over `proto` should go to it: it answers
 /// over `proto`. Some unlock resolvers answer UDP only: TCP queries hijacked
 /// there (sing-box `tcp://8.8.8.8`, our own client's default) hung until the
@@ -124,18 +145,45 @@ static HEALTH: LazyLock<Mutex<FxHashMap<(SocketAddr, Proto), Health>>> = LazyLoc
 pub fn usable_nameserver(proto: Proto) -> Option<SocketAddr> {
     let ns = nameserver()?;
     let now = Instant::now();
-    let mut map = HEALTH.lock();
-    let h = map.entry((ns, proto)).or_insert(Health { good: false, until: now, checking: false });
-    let good = h.good;
-    if now >= h.until && !h.checking {
-        h.checking = true;
+    let (good, should_spawn) = {
+        let mut map = HEALTH.lock();
+        let h = map.entry((ns, proto)).or_insert(Health { good: false, until: now, checking: false });
+        let spawn = now >= h.until && !h.checking;
+        if spawn {
+            h.checking = true;
+        }
+        (h.good, spawn)
+    };
+    if should_spawn {
+        let guard = CheckingGuard { key: (ns, proto), done: false };
         if let Ok(rt) = tokio::runtime::Handle::try_current() {
-            rt.spawn(check(ns, proto));
-        } else {
-            h.checking = false;
+            rt.spawn(async move {
+                let guard = guard;
+                check(ns, proto).await;
+                guard.disarm();
+            });
         }
     }
     good.then_some(ns)
+}
+
+/// Kick off UDP and TCP health checks for `/etc/resolv.conf` (and pre-probe its
+/// port 443 QUIC liveness, since datacenter DNS unlockers commonly host the
+/// TCP-only SNI proxy on the same IP) so the very first client query hits the
+/// node's unlock DNS and gets 0ms QUIC-to-TCP downgrade.
+pub fn warmup() {
+    let _ = usable_nameserver(Proto::Udp);
+    let _ = usable_nameserver(Proto::Tcp);
+    if !cfg!(test)
+        && let Some(ns) = nameserver()
+        && let crate::quic_probe::Known::Unknown(p) =
+            crate::quic_probe::known(SocketAddr::new(ns.ip(), QUIC_PORT))
+        && let Ok(rt) = tokio::runtime::Handle::try_current()
+    {
+        rt.spawn(async move {
+            let _ = p.wait(None).await;
+        });
+    }
 }
 
 /// Record that `ns` failed a client's query over `proto` (stop using it now).
@@ -486,6 +534,22 @@ mod tests {
         // A failure seen in use stops it at once.
         mark_bad(both, Proto::Tcp);
         assert!(!HEALTH.lock()[&(both, Proto::Tcp)].good);
+    }
+
+    #[tokio::test]
+    async fn warmup_populates_health_before_first_query() {
+        let _lock = TEST_NAMESERVER_LOCK.lock().await;
+        let ns = resolver(true, true).await;
+        set_test_nameserver(Some(ns));
+        warmup();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while usable_nameserver(Proto::Udp).is_none() || usable_nameserver(Proto::Tcp).is_none() {
+            assert!(tokio::time::Instant::now() < deadline, "warmup did not complete");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(usable_nameserver(Proto::Udp), Some(ns));
+        assert_eq!(usable_nameserver(Proto::Tcp), Some(ns));
+        set_test_nameserver(None);
     }
 
     #[tokio::test]

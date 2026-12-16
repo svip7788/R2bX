@@ -897,7 +897,11 @@ impl OutUdpTransport {
         }
     }
 
-    pub async fn send_dest(&self, dest: &Destination, payload: &[u8]) -> Result<usize> {
+    async fn send_dest_target(
+        &self,
+        dest: &Destination,
+        payload: &[u8],
+    ) -> Result<(usize, Option<SocketAddr>)> {
         match self {
             Self::Direct {
                 sock,
@@ -909,16 +913,28 @@ impl OutUdpTransport {
                 if let Some(ip) = bind_ip {
                     check_bind_family(*ip, target)?;
                 }
-                Ok(sock.send_direct(payload, target).await?)
+                let n = sock.send_direct(payload, target).await?;
+                Ok((
+                    n,
+                    Some(SocketAddr::new(normalize_ip(target.ip()), target.port())),
+                ))
             }
-            Self::Socks5(relay) => relay.send_dest(dest, payload).await,
-            Self::Shadowsocks(relay) => relay.send_dest(dest, payload).await,
-            Self::DnsHijack(h) => Ok(h.send_dest(dest, payload).await?),
+            Self::Socks5(relay) => Ok((relay.send_dest(dest, payload).await?, None)),
+            Self::Shadowsocks(relay) => Ok((relay.send_dest(dest, payload).await?, None)),
+            Self::DnsHijack(h) => Ok((h.send_dest(dest, payload).await?, None)),
             Self::QuicRemap { sock, .. } => match dest.host {
-                Host::Ip(ip) => Ok(sock.send_direct(payload, SocketAddr::new(ip, dest.port)).await?),
+                Host::Ip(ip) => {
+                    let target = SocketAddr::new(ip, dest.port);
+                    let n = sock.send_direct(payload, target).await?;
+                    Ok((n, Some(SocketAddr::new(normalize_ip(ip), dest.port))))
+                }
                 Host::Domain(_) => bail!("QUIC remap target must be an address"),
             },
         }
+    }
+
+    pub async fn send_dest(&self, dest: &Destination, payload: &[u8]) -> Result<usize> {
+        self.send_dest_target(dest, payload).await.map(|(n, _)| n)
     }
 
     /// Answer the client as `from` with `pkt`, read back like any reply.
@@ -935,6 +951,8 @@ impl OutUdpTransport {
     /// another client address: replies could not be told apart.
     fn quic_remap(&self, node: SocketAddr, client: SocketAddr) -> bool {
         let Self::QuicRemap { back, .. } = self else { return false };
+        let node = SocketAddr::new(normalize_ip(node.ip()), node.port());
+        let client = SocketAddr::new(normalize_ip(client.ip()), client.port());
         let mut back = back.lock();
         *back.entry(node).or_insert(client) == client
     }
@@ -1205,7 +1223,7 @@ impl SessionUdpRouter {
         done: &Arc<Cancel>,
         cancel: &Arc<Cancel>,
         act: &Arc<Activity>,
-    ) {
+    ) -> Option<SocketAddr> {
         let quic_key = match dest.host {
             Host::Ip(ip) if self.sniff_quic && !self.user_egress_pinned && dest.port == self.quic_port => {
                 Some(SocketAddr::new(ip, dest.port))
@@ -1218,8 +1236,15 @@ impl SessionUdpRouter {
         let flow = match self.quic.get_mut(&key) {
             Some(flow) => flow,
             None => {
-                if self.quic.len() >= MAX_QUIC_FLOWS || !crate::quic_sniff::QuicHello::is_initial(payload) {
+                if !crate::quic_sniff::QuicHello::is_initial(payload) {
                     return self.send_routed(dest, payload, limiter, dial_cfg, done, cancel, act).await;
+                }
+                if self.quic.len() >= MAX_QUIC_FLOWS {
+                    // Reclaim settled non-remapped flows so long-lived sessions keep sniffing QUIC SNI.
+                    self.quic.retain(|_, f| matches!(f, QuicFlow::Remap(_) | QuicFlow::Pending { .. }));
+                    if self.quic.len() >= MAX_QUIC_FLOWS {
+                        return self.send_routed(dest, payload, limiter, dial_cfg, done, cancel, act).await;
+                    }
                 }
                 self.quic.entry(key).or_insert(QuicFlow::Pending {
                     hello: Default::default(),
@@ -1232,15 +1257,15 @@ impl SessionUdpRouter {
             QuicFlow::AsIs => self.send_routed(dest, payload, limiter, dial_cfg, done, cancel, act).await,
             // Told at once, so the client does not wait out its QUIC timeout.
             QuicFlow::Drop => {
-                if let Some(vn) = crate::quic_probe::version_negotiation(payload) {
-                    let _ = self.relay_tx.try_send((dest.clone(), vn));
-                }
+                self.reject_quic(dest, payload);
+                None
             }
             QuicFlow::Remap(to) => {
                 let to = *to;
                 if let Some(tr) = self.relay_cache.get(QUIC_REMAP_KEY) {
                     let _ = tr.send_dest(&Destination::udp(Host::Ip(to.ip()), to.port()), payload).await;
                 }
+                Some(SocketAddr::new(normalize_ip(key.ip()), key.port()))
             }
             QuicFlow::Pending { hello, held, since } => {
                 use crate::quic_sniff::QuicSniff;
@@ -1251,19 +1276,29 @@ impl SessionUdpRouter {
                 };
                 held.push(payload.to_vec());
                 let route = match verdict {
-                    QuicSniff::NeedMore if since.elapsed() < QUIC_SNIFF_WAIT => return,
+                    QuicSniff::NeedMore if since.elapsed() < QUIC_SNIFF_WAIT => return None,
                     QuicSniff::Sni(sni) => {
                         self.quic_route(key, &sni, limiter, dial_cfg, done, cancel, act).await
                     }
                     _ => QuicFlow::AsIs,
                 };
                 let Some(QuicFlow::Pending { held, .. }) = self.quic.insert(key, route) else {
-                    return;
+                    return None;
                 };
+                let mut sent = None;
                 for pkt in held {
-                    Box::pin(self.send(dest, &pkt, limiter, dial_cfg, done, cancel, act)).await;
+                    sent = Box::pin(self.send(dest, &pkt, limiter, dial_cfg, done, cancel, act)).await.or(sent);
                 }
+                sent
             }
+        }
+    }
+
+    pub(crate) fn reject_quic(&self, dest: &Destination, payload: &[u8]) {
+        if dest.port == self.quic_port
+            && let Some(vn) = crate::quic_probe::version_negotiation(payload)
+        {
+            let _ = self.relay_tx.try_send((dest.clone(), vn));
         }
     }
 
@@ -1282,8 +1317,15 @@ impl SessionUdpRouter {
         let node_addr = match quic_sni_route(sni, client_addr, limiter, dial_cfg).await {
             QuicSniRoute::Drop => return QuicFlow::Drop,
             QuicSniRoute::AsIs => return QuicFlow::AsIs,
-            QuicSniRoute::To(addr) => addr,
+            QuicSniRoute::To(addr) => SocketAddr::new(normalize_ip(addr.ip()), addr.port()),
         };
+        // Unlock SNI proxies that are already known not to speak QUIC need no remap
+        // socket at all: tell the client to move to TCP at once, with zero IP collision.
+        if crate::quic_probe::checked_port(node_addr.port())
+            && crate::quic_probe::is_known_dead(node_addr)
+        {
+            return QuicFlow::Drop;
+        }
         let make = async {
             match OutUdpTransport::bind_for(None, dial_cfg).await? {
                 OutUdpTransport::Direct { sock, .. } => Ok(OutUdpTransport::QuicRemap {
@@ -1293,9 +1335,12 @@ impl SessionUdpRouter {
                 _ => bail!("no direct UDP socket"),
             }
         };
+        // Never fall back to AsIs when remap collides (e.g. multiple unlocked domains
+        // sharing one SNI proxy IP): sending QUIC to client_addr leaks the node's own IP
+        // and bypasses DNS unlock. Drop sends a Version Negotiation so the client uses TCP.
         match self.cached_transport(QUIC_REMAP_KEY.to_string(), make, done, cancel, act).await {
             Some(tr) if tr.quic_remap(node_addr, client_addr) => QuicFlow::Remap(node_addr),
-            _ => QuicFlow::AsIs,
+            _ => QuicFlow::Drop,
         }
     }
 
@@ -1309,7 +1354,7 @@ impl SessionUdpRouter {
         done: &Arc<Cancel>,
         cancel: &Arc<Cancel>,
         act: &Arc<Activity>,
-    ) {
+    ) -> Option<SocketAddr> {
         let ob = if self.user_egress_pinned || !limiter.has_relay_rules() {
             None
         } else {
@@ -1337,11 +1382,15 @@ impl SessionUdpRouter {
                     .await;
                 if let Some(tr) = hijack {
                     let _ = tr.send_dest(dest, payload).await;
-                    return;
+                    return None;
                 }
             }
-            let _ = self.primary.send_dest(dest, payload).await;
-            return;
+            return self
+                .primary
+                .send_dest_target(dest, payload)
+                .await
+                .ok()
+                .and_then(|(_, addr)| addr);
         };
         let key = match &ob {
             ParsedOutbound::Socks5 {
@@ -1363,8 +1412,11 @@ impl SessionUdpRouter {
             } => format!("ss:{method}:{password}@{server}:{port}"),
             ParsedOutbound::Dns(server) => format!("dns:{server}"),
             // Non-UDP proxy (`http://`) or unusable outbound matched by a relay rule:
-            // drop the packet so the host IP never leaks.
-            ParsedOutbound::Http { .. } | ParsedOutbound::Invalid(_) => return,
+            // drop the packet so the host IP never leaks, and nudge QUIC to TCP at once.
+            ParsedOutbound::Http { .. } | ParsedOutbound::Invalid(_) => {
+                self.reject_quic(dest, payload);
+                return None;
+            }
         };
         // Unavailable: drop rather than leaking the node IP; QUIC falls back to
         // TCP, which the same rule sends through the proxy.
@@ -1378,7 +1430,14 @@ impl SessionUdpRouter {
             )
             .await
         {
-            let _ = transport.send_dest(dest, payload).await;
+            transport
+                .send_dest_target(dest, payload)
+                .await
+                .ok()
+                .and_then(|(_, addr)| addr)
+        } else {
+            self.reject_quic(dest, payload);
+            None
         }
     }
 
@@ -2165,5 +2224,108 @@ mod tests {
         // Later packets of the session are dropped too; Initials answered again.
         assert!(matches!(q.feed(&flight[0], &dest, &limiter, &cfg).await, QuicSingleStep::Drop(Some(_))));
         assert!(matches!(q.feed(b"\x40x", &dest, &limiter, &cfg).await, QuicSingleStep::Drop(None)));
+    }
+
+    #[tokio::test]
+    async fn domain_udp_reports_resolved_peer_and_http_relay_rejects_quic() {
+        use r2bx_common::config::LimitConfig;
+        use r2bx_common::types::{NodeRules, RelayRule};
+        let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let port = server.local_addr().unwrap().port();
+        let cfg = DialConfig::default();
+        let primary = Arc::new(OutUdpTransport::bind_for(None, &cfg).await.unwrap());
+        let (mut router, mut rx) = SessionUdpRouter::new(primary, false, Duration::from_secs(5));
+        router.quic_port = port;
+        let limiter = NodeLimiter::new(&LimitConfig::default());
+        let (done, cancel, act) = (Arc::new(Cancel::new()), Arc::new(Cancel::new()), Activity::new());
+
+        // Direct domain target returns its resolved peer addr (used by VLESS XUDP reply routing).
+        let named = Destination::udp(Host::Domain("localhost".into()), port);
+        let peer = router.send(&named, b"ping", &limiter, &cfg, &done, &cancel, &act).await;
+        assert_eq!(peer, Some(SocketAddr::new("127.0.0.1".parse().unwrap(), port)));
+
+        // Domain-targeted QUIC hitting an HTTP-only relay gets an immediate Version Negotiation.
+        limiter.update_rules(&NodeRules {
+            relay: vec![RelayRule {
+                id: 1,
+                matches: vec!["domain:unlock.example".into()],
+                outbound: "http://127.0.0.1:8080".into(),
+            }],
+            ..NodeRules::default()
+        });
+        let flight = crate::quic_sniff::test_client_initials("unlock.example", 1).await;
+        let blocked = Destination::udp(Host::Domain("unlock.example".into()), port);
+        let peer = router.send(&blocked, &flight[0], &limiter, &cfg, &done, &cancel, &act).await;
+        assert_eq!(peer, None);
+        let (from, vn) = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(from, blocked);
+        assert_eq!(&vn[1..5], &[0, 0, 0, 0]);
+        router.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn multiple_unlocked_domains_sharing_one_sni_proxy_all_move_to_tcp() {
+        use r2bx_common::config::LimitConfig;
+        // Two distinct client-resolved IPs whose SNIs both resolve to the same
+        // silent SNI-proxy IP (127.0.0.1:port): the second flow collides in
+        // QuicRemap's back map and MUST get a Version Negotiation instead of
+        // falling back to AsIs (which would bypass DNS unlock).
+        let (mut router, mut rx, flight1, server) = quic_setup("localhost").await;
+        let port = server.local_addr().unwrap().port();
+        crate::quic_probe::check_port_in_tests(port);
+        let flight2 = crate::quic_sniff::test_client_initials("localhost", 120).await;
+        let limiter = NodeLimiter::new(&LimitConfig::default());
+        let cfg = DialConfig::default();
+        let (done, cancel, act) = (Arc::new(Cancel::new()), Arc::new(Cancel::new()), Activity::new());
+
+        let client1 = Destination::udp(Host::Ip("203.0.113.21".parse().unwrap()), port);
+        let client2 = Destination::udp(Host::Ip("203.0.113.22".parse().unwrap()), port);
+
+        for d in &flight1 {
+            router.send(&client1, d, &limiter, &cfg, &done, &cancel, &act).await;
+        }
+        // Second flow arrives immediately while client1's probe is still running (or already Dead).
+        for d in &flight2 {
+            router.send(&client2, d, &limiter, &cfg, &done, &cancel, &act).await;
+        }
+
+        let mut got_c1 = false;
+        let mut got_c2 = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while (!got_c1 || !got_c2) && tokio::time::Instant::now() < deadline {
+            if let Ok(Some((src, vn))) =
+                tokio::time::timeout_at(deadline, rx.recv()).await
+            {
+                assert_eq!(&vn[1..5], &[0, 0, 0, 0], "expected Version Negotiation");
+                if src == client1 {
+                    got_c1 = true;
+                } else if src == client2 {
+                    got_c2 = true;
+                }
+            }
+        }
+        assert!(got_c1, "first flow must receive Version Negotiation");
+        assert!(got_c2, "colliding second flow must receive Version Negotiation, not fall back to AsIs");
+        // Drain any additional Version Negotiations queued for multi-packet Initial flights.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        while rx.try_recv().is_ok() {}
+
+        // Once the SNI proxy is cached Dead, a third flow gets instant 0ms VN without remapping.
+        assert!(crate::quic_probe::is_known_dead(server.local_addr().unwrap()));
+        let flight3 = crate::quic_sniff::test_client_initials("localhost", 0).await;
+        let client3 = Destination::udp(Host::Ip("203.0.113.23".parse().unwrap()), port);
+        let t = std::time::Instant::now();
+        router.send(&client3, &flight3[0], &limiter, &cfg, &done, &cancel, &act).await;
+        let (src, vn) = tokio::time::timeout(Duration::from_millis(200), rx.recv())
+            .await
+            .expect("cached dead SNI proxy must reply immediately")
+            .unwrap();
+        assert_eq!(src, client3);
+        assert_eq!(&vn[1..5], &[0, 0, 0, 0]);
+        assert!(t.elapsed() < Duration::from_millis(100));
+        router.shutdown().await;
     }
 }

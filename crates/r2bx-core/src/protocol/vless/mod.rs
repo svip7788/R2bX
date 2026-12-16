@@ -1234,6 +1234,18 @@ async fn handle_reality_xudp(
                 ) {
                     UdpVerdict::Forward => {}
                     UdpVerdict::Drop => continue,
+                    UdpVerdict::RejectQuic => {
+                        last_sid.store(frame.session_id, Ordering::Relaxed);
+                        if let Host::Ip(ip) = target_dest.host {
+                            let mut peers = peer_sessions.lock();
+                            if peers.len() >= MAX_XUDP_SESSIONS {
+                                peers.clear();
+                            }
+                            peers.insert(SocketAddr::new(normalize_ip(ip), target_dest.port), frame.session_id);
+                        }
+                        router.reject_quic(&target_dest, &payload);
+                        continue;
+                    }
                     UdpVerdict::Ban => {
                         done.cancel();
                         router.shutdown().await;
@@ -1262,7 +1274,7 @@ async fn handle_reality_xudp(
                 if let Some(bh) = &bucket {
                     bh.wait(payload.len()).await;
                 }
-                router
+                if let Some(peer) = router
                     .send(
                         &target_dest,
                         &payload,
@@ -1272,7 +1284,14 @@ async fn handle_reality_xudp(
                         &cancel,
                         &act,
                     )
-                    .await;
+                    .await
+                {
+                    let mut peers = peer_sessions.lock();
+                    if peers.len() >= MAX_XUDP_SESSIONS {
+                        peers.clear();
+                    }
+                    peers.insert(peer, frame.session_id);
+                }
             }
         }
         pending.drain(..off);
@@ -1802,6 +1821,18 @@ where
                 ) {
                     UdpVerdict::Forward => {}
                     UdpVerdict::Drop => continue,
+                    UdpVerdict::RejectQuic => {
+                        last_sid.store(frame.session_id, Ordering::Relaxed);
+                        if let Host::Ip(ip) = target_dest.host {
+                            let mut peers = peer_sessions.lock();
+                            if peers.len() >= MAX_XUDP_SESSIONS {
+                                peers.clear();
+                            }
+                            peers.insert(SocketAddr::new(normalize_ip(ip), target_dest.port), frame.session_id);
+                        }
+                        router.reject_quic(&target_dest, &payload);
+                        continue;
+                    }
                     UdpVerdict::Ban => {
                         done.cancel();
                         router.shutdown().await;
@@ -1830,7 +1861,7 @@ where
                 if let Some(bh) = &bucket {
                     bh.wait(payload.len()).await;
                 }
-                router
+                if let Some(peer) = router
                     .send(
                         &target_dest,
                         &payload,
@@ -1840,7 +1871,14 @@ where
                         &cancel,
                         &act,
                     )
-                    .await;
+                    .await
+                {
+                    let mut peers = peer_sessions.lock();
+                    if peers.len() >= MAX_XUDP_SESSIONS {
+                        peers.clear();
+                    }
+                    peers.insert(peer, frame.session_id);
+                }
             }
         }
         pending.drain(..off);

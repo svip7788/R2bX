@@ -252,11 +252,12 @@ pub struct NodeOptions {
     /// services bound to 127.0.0.1 on the node or to the provider's metadata API.
     #[serde(rename = "AllowPrivateOutbound", default)]
     pub allow_private_outbound: bool,
-    /// Relay QUIC (UDP 443) to IP targets. On by default: blocking it made
-    /// every TUN-mode client wait out its QUIC attempt before falling back to
-    /// TCP (slow video starts, speed tests that never ramp up). Off, a client
-    /// that resolved the name with its own DNS cannot bypass the node's (unlock)
-    /// DNS over QUIC; it falls back to TCP, whose TLS SNI is resolved on the node.
+    /// Relay QUIC (UDP 443) to IP targets. Off by default: exit-node DNS unlock
+    /// SNI proxies do not speak QUIC, and rejecting IP-addressed QUIC with a
+    /// GREASE Version Negotiation sends clients straight to TCP in 1 RTT (where
+    /// TLS SNI / domain resolution uses the node's unlock DNS). Domain-addressed
+    /// QUIC (FakeDNS / system proxy) is still resolved via the node's DNS and
+    /// probed per target IP. Set `true` to allow IP-addressed QUIC pass-through.
     #[serde(rename = "AllowQUIC", default = "default_allow_quic")]
     pub allow_quic: bool,
     #[serde(rename = "LimitConfig", default)]
@@ -274,7 +275,7 @@ fn default_device_online_min() -> i64 {
 }
 
 fn default_allow_quic() -> bool {
-    true
+    false
 }
 
 fn default_dns_type() -> String {
@@ -602,12 +603,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn quic_is_allowed_unless_turned_off() {
+    fn quic_to_ip_is_rejected_unless_turned_on() {
         let o: NodeOptions = serde_json::from_str("{}").unwrap();
-        assert!(o.allow_quic);
-        assert!(NodeOptions::default().allow_quic);
-        let o: NodeOptions = serde_json::from_str(r#"{"AllowQUIC": false}"#).unwrap();
         assert!(!o.allow_quic);
+        assert!(!NodeOptions::default().allow_quic);
+        let o: NodeOptions = serde_json::from_str(r#"{"AllowQUIC": true}"#).unwrap();
+        assert!(o.allow_quic);
     }
 
     #[test]

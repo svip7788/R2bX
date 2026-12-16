@@ -115,6 +115,7 @@ impl Engine {
         options: &NodeOptions,
         limiter: Arc<NodeLimiter>,
     ) -> Result<Arc<UserTable>> {
+        crate::dns_hijack::warmup();
         let listen_ip: IpAddr = options
             .listen_ip
             .parse()

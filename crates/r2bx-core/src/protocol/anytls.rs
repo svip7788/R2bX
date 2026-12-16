@@ -1595,6 +1595,10 @@ async fn run_uot_v2_stream<W: AsyncWrite + Unpin + Send + 'static>(
             ) {
                 UdpVerdict::Forward => {}
                 UdpVerdict::Drop => continue,
+                UdpVerdict::RejectQuic => {
+                    router.reject_quic(pkt_dest, payload);
+                    continue;
+                }
                 UdpVerdict::Ban => {
                     malformed = true;
                     break;

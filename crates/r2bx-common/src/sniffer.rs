@@ -50,10 +50,10 @@ pub fn sniff_tcp(data: &[u8]) -> Option<SniffResult> {
     if is_bittorrent_tcp(data) {
         return Some(SniffResult::bittorrent(None, false));
     }
-    if let Some(sni) = sniff_tls_sni(data) {
+    if let Some((sni, is_ech)) = sniff_tls_sni_info(data) {
         return Some(SniffResult {
             protocol: "tls",
-            domain: Some(sni),
+            domain: if is_ech { None } else { sni },
             weak_bt: false,
         });
     }
@@ -292,46 +292,67 @@ pub fn tls_sni_needs_more(data: &[u8]) -> bool {
     !complete && sniff_tls_sni(data).is_none()
 }
 
+/// Extract TLS SNI and whether Encrypted Client Hello (`0xfe0d`) is present.
+/// Returns `Some((sni, is_ech))` when `data` starts with a TLS ClientHello whose
+/// SNI or ECH extension is parsed.
+fn sniff_tls_sni_info(data: &[u8]) -> Option<(Option<String>, bool)> {
+    let hs = tls_handshake_bytes(data)?;
+    let (sni, is_ech) = client_hello_sni_info(&hs);
+    if is_ech || sni.is_some() {
+        Some((sni, is_ech))
+    } else {
+        None
+    }
+}
+
 pub fn sniff_tls_sni(data: &[u8]) -> Option<String> {
     client_hello_sni(&tls_handshake_bytes(data)?)
 }
 
 /// SNI of a ClientHello handshake message (header included), outside any TLS
 /// record: as carried in QUIC CRYPTO frames. `None` while the extension has not
-/// arrived yet, or when there is none.
+/// arrived yet, when there is none, or when ECH (`0xfe0d`) is present (its
+/// plaintext SNI is an outer cover name such as `cloudflare-ech.com`).
 pub fn client_hello_sni(payload: &[u8]) -> Option<String> {
+    let (sni, is_ech) = client_hello_sni_info(payload);
+    if is_ech { None } else { sni }
+}
+
+fn client_hello_sni_info(payload: &[u8]) -> (Option<String>, bool) {
     // Handshake header: 0x01 (ClientHello), 3B length
     if payload.len() < 4 || payload[0] != 0x01 {
-        return None;
+        return (None, false);
     }
     let mut pos = 4;
     // client_version (2) + random (32)
     pos += 34;
     if pos >= payload.len() {
-        return None;
+        return (None, false);
     }
     // session_id
     let sid_len = payload[pos] as usize;
     pos += 1 + sid_len;
     if pos + 2 > payload.len() {
-        return None;
+        return (None, false);
     }
     // cipher_suites
     let cs_len = u16::from_be_bytes([payload[pos], payload[pos + 1]]) as usize;
     pos += 2 + cs_len;
     if pos + 1 > payload.len() {
-        return None;
+        return (None, false);
     }
     // compression_methods
     let comp_len = payload[pos] as usize;
     pos += 1 + comp_len;
     if pos + 2 > payload.len() {
-        return None;
+        return (None, false);
     }
     // extensions
     let ext_total = u16::from_be_bytes([payload[pos], payload[pos + 1]]) as usize;
     pos += 2;
     let ext_end = (pos + ext_total).min(payload.len());
+    let mut sni: Option<String> = None;
+    let mut is_ech = false;
     while pos + 4 <= ext_end {
         let ext_type = u16::from_be_bytes([payload[pos], payload[pos + 1]]);
         let ext_len = u16::from_be_bytes([payload[pos + 2], payload[pos + 3]]) as usize;
@@ -339,32 +360,37 @@ pub fn client_hello_sni(payload: &[u8]) -> Option<String> {
         if pos + ext_len > ext_end {
             break;
         }
-        if ext_type == 0x0000 {
+        if ext_type == 0xfe0d {
+            is_ech = true;
+            break;
+        }
+        if ext_type == 0x0000 && sni.is_none() {
             // server_name extension
             let sni_data = &payload[pos..pos + ext_len];
-            if sni_data.len() < 5 {
-                return None;
-            }
-            let list_len = u16::from_be_bytes([sni_data[0], sni_data[1]]) as usize;
-            let mut sp = 2;
-            let send = (2 + list_len).min(sni_data.len());
-            while sp + 3 <= send {
-                let name_type = sni_data[sp];
-                let name_len = u16::from_be_bytes([sni_data[sp + 1], sni_data[sp + 2]]) as usize;
-                sp += 3;
-                if sp + name_len > send {
-                    break;
+            if sni_data.len() >= 5 {
+                let list_len = u16::from_be_bytes([sni_data[0], sni_data[1]]) as usize;
+                let mut sp = 2;
+                let send = (2 + list_len).min(sni_data.len());
+                while sp + 3 <= send {
+                    let name_type = sni_data[sp];
+                    let name_len = u16::from_be_bytes([sni_data[sp + 1], sni_data[sp + 2]]) as usize;
+                    sp += 3;
+                    if sp + name_len > send {
+                        break;
+                    }
+                    if name_type == 0 {
+                        if let Ok(s) = std::str::from_utf8(&sni_data[sp..sp + name_len]) {
+                            sni = Some(s.to_ascii_lowercase());
+                        }
+                        break;
+                    }
+                    sp += name_len;
                 }
-                if name_type == 0 {
-                    let s = std::str::from_utf8(&sni_data[sp..sp + name_len]).ok()?;
-                    return Some(s.to_ascii_lowercase());
-                }
-                sp += name_len;
             }
         }
         pos += ext_len;
     }
-    None
+    (sni, is_ech)
 }
 
 fn sniff_http_host(data: &[u8]) -> Option<String> {
@@ -495,6 +521,45 @@ mod tests {
         // An absurd declared length is not waited for.
         let huge = [0x16, 0x03, 0x01, 0x40, 0x00, 0x01, 0xff, 0xff, 0xff];
         assert!(!tls_sni_needs_more(&huge));
+    }
+
+    #[test]
+    fn ech_outer_sni_does_not_overwrite_destination_domain() {
+        for ech_before_sni in [false, true] {
+            let mut sni_ext = Vec::new();
+            let name = b"cloudflare-ech.com";
+            sni_ext.extend_from_slice(&0u16.to_be_bytes());
+            sni_ext.extend_from_slice(&((name.len() + 5) as u16).to_be_bytes());
+            sni_ext.extend_from_slice(&((name.len() + 3) as u16).to_be_bytes());
+            sni_ext.push(0);
+            sni_ext.extend_from_slice(&(name.len() as u16).to_be_bytes());
+            sni_ext.extend_from_slice(name);
+            // TLS ECH extension (0xfe0d)
+            let ech_ext = vec![0xfe, 0x0d, 0x00, 0x04, 0x00, 0x01, 0x02, 0x03];
+            let exts = if ech_before_sni {
+                [ech_ext, sni_ext].concat()
+            } else {
+                [sni_ext, ech_ext].concat()
+            };
+            let mut body = vec![0x03, 0x03];
+            body.extend_from_slice(&[7u8; 32]);
+            body.push(0);
+            body.extend_from_slice(&2u16.to_be_bytes());
+            body.extend_from_slice(&[0x13, 0x01]);
+            body.extend_from_slice(&[1, 0]);
+            body.extend_from_slice(&(exts.len() as u16).to_be_bytes());
+            body.extend_from_slice(&exts);
+            let len = body.len();
+            let mut hs = vec![0x01, (len >> 16) as u8, (len >> 8) as u8, len as u8];
+            hs.extend_from_slice(&body);
+            let rec = records(&hs, 16384);
+
+            assert_eq!(client_hello_sni(&hs), None);
+            assert_eq!(sniff_tls_sni(&rec), None);
+            let r = sniff_tcp(&rec).expect("still recognized as TLS");
+            assert_eq!(r.protocol, "tls");
+            assert_eq!(r.domain, None, "outer ECH SNI must not be returned as domain");
+        }
     }
 
     #[test]

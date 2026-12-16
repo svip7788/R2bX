@@ -92,6 +92,17 @@ impl Probe {
     }
 }
 
+/// Whether `target` is already cached as not answering QUIC (never inserts or probes).
+pub fn is_known_dead(target: SocketAddr) -> bool {
+    let target = SocketAddr::new(r2bx_common::addr::normalize_ip(target.ip()), target.port());
+    let map = CACHE.lock();
+    let now = Instant::now();
+    matches!(
+        map.get(&target).and_then(|c| c.get()),
+        Some(&(false, at)) if now.duration_since(at) < DEAD_TTL
+    )
+}
+
 /// The cached verdict for `target`, or the probe that will give it.
 pub fn known(target: SocketAddr) -> Known {
     let mut map = CACHE.lock();

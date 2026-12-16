@@ -62,6 +62,10 @@ pub(crate) enum UdpVerdict {
     Forward,
     /// Drop this datagram (blocked destination), keep the session.
     Drop,
+    /// QUIC to a client-resolved IP blocked by `AllowQUIC = false`: drop and
+    /// answer Initial packets with a GREASE Version Negotiation so the client
+    /// falls back to TCP immediately instead of waiting out its QUIC timeout.
+    RejectQuic,
     /// BitTorrent detected: the user was banned and reported; end the session.
     Ban,
 }
@@ -92,7 +96,7 @@ pub(crate) fn check_udp_packet(
         return UdpVerdict::Ban;
     }
     if blocked_quic(dest, allow_quic) {
-        return UdpVerdict::Drop;
+        return UdpVerdict::RejectQuic;
     }
     let rules = limiter.has_domain_rules();
     let watch = first && limiter.has_ip_watch();
@@ -228,7 +232,7 @@ mod tests {
         let q = |allow, d: &Destination, seen: &mut SeenDests| {
             check_udp_packet(&l, true, allow, seen, 3, "1.2.3.4", d, b"\xc0quic")
         };
-        assert_eq!(q(false, &ip443, &mut seen), UdpVerdict::Drop);
+        assert_eq!(q(false, &ip443, &mut seen), UdpVerdict::RejectQuic);
         // A name is resolved on the node: its QUIC is fine.
         assert_eq!(q(false, &named443, &mut seen), UdpVerdict::Forward);
         assert_eq!(q(false, &dest("203.0.113.9", 4433), &mut seen), UdpVerdict::Forward);

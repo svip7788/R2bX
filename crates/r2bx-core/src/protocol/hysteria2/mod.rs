@@ -1036,6 +1036,10 @@ async fn run_udp_session_worker(
         ) {
             UdpVerdict::Forward => {}
             UdpVerdict::Drop => continue,
+            UdpVerdict::RejectQuic => {
+                router.reject_quic(&dest, &payload);
+                continue;
+            }
             UdpVerdict::Ban => break,
         }
         crate::live::open_udp(&user, &cfg.limiter, user_egress.is_some(), &dest, &payload);
