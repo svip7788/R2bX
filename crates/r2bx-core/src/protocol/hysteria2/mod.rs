@@ -544,6 +544,7 @@ async fn handle_tcp_stream(
     let client_ip_str = client_ip.to_string();
 
     let mut proto = "";
+    let mut ech_sni: Option<String> = None;
     if !cfg.disable_sniffing && !initial.is_empty() {
         if let Some(sniff) = sniff_tcp(&initial) {
             proto = sniff.protocol;
@@ -557,14 +558,20 @@ async fn handle_tcp_stream(
                 let _ = send.finish();
                 return;
             }
-            if let Some(dom) = sniff.domain {
-                dest.host = Host::Domain(dom);
+            if let Some(dom) = sniff.override_domain() {
+                dest.host = Host::Domain(dom.to_string());
+            } else {
+                // ECH (GREASE or real: indistinguishable): the requested host
+                // (name or IP) stays the identity; the plaintext SNI may be a cover
+                // name, so it can only add a block, never pick an address or outbound.
+                ech_sni = sniff.ech_policy_name().map(str::to_string);
             }
         }
     }
 
     let target_host = dest.host_str();
-    if cfg.limiter.check_domain_rule(&target_host) {
+    if cfg.limiter.check_domain_rule(&target_host)
+        || ech_sni.as_deref().is_some_and(|n| cfg.limiter.check_domain_rule(n)) {
         let _ = send.finish();
         return;
     }

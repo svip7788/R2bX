@@ -9,7 +9,7 @@
 use rustls::quic::{Keys, Version};
 use rustls::Side;
 
-use r2bx_common::sniffer::client_hello_sni;
+use r2bx_common::sniffer::client_hello_sni_info;
 
 /// Largest ClientHello reassembled; anything bigger is not worth holding for.
 const MAX_HELLO: usize = 16 * 1024;
@@ -22,8 +22,13 @@ const VERSION_2: u32 = 0x6b33_43cf;
 /// What the datagrams of a flow fed so far say.
 #[derive(Debug, PartialEq, Eq)]
 pub enum QuicSniff {
-    /// The ClientHello is complete (or far enough along) and names this host.
+    /// The ClientHello is complete, names this host and carries no ECH.
     Sni(String),
+    /// The ClientHello names this host in plaintext but carries ECH (`0xfe0d`), or
+    /// could not be read whole to rule ECH out. GREASE ECH (name = real host) and
+    /// real ECH (name = outer cover host) look the same, so the name must not be
+    /// used to re-address the flow: only to match rules.
+    EchSni(String),
     /// A ClientHello is being reassembled; more Initial packets are needed.
     NeedMore,
     /// Not a client Initial, undecryptable, or a ClientHello without SNI.
@@ -38,7 +43,31 @@ pub struct QuicHello {
     packets: usize,
 }
 
+/// Destination connection ID of the QUIC v1/v2 long-header packet `datagram`
+/// starts with (Initial, 0-RTT, Handshake). A client keeps the ID it picked on
+/// every Initial and 0-RTT packet until the server answers, so it tells the
+/// connections to one address apart while their ClientHellos are read.
+pub fn long_header_dcid(datagram: &[u8]) -> Option<&[u8]> {
+    if datagram.len() < 6 || datagram[0] & 0x80 == 0 {
+        return None;
+    }
+    match u32::from_be_bytes([datagram[1], datagram[2], datagram[3], datagram[4]]) {
+        VERSION_1 | VERSION_2 => {}
+        _ => return None,
+    }
+    let len = usize::from(datagram[5]);
+    if len > 20 {
+        return None;
+    }
+    datagram.get(6..6 + len)
+}
+
 impl QuicHello {
+    /// Whether any CRYPTO data was read (a ClientHello, whole or in part).
+    pub fn has_crypto(&self) -> bool {
+        !self.chunks.is_empty()
+    }
+
     /// Whether `datagram` starts with a QUIC v1/v2 Initial packet (long header).
     pub fn is_initial(datagram: &[u8]) -> bool {
         initial_version(datagram).is_some()
@@ -74,15 +103,31 @@ impl QuicHello {
             return if hello.is_empty() { QuicSniff::NeedMore } else { QuicSniff::Unknown };
         }
         let total = 4 + (usize::from(hello[1]) << 16 | usize::from(hello[2]) << 8 | usize::from(hello[3]));
-        // The SNI may sit in the first part already (extension order varies).
-        if let Some(sni) = client_hello_sni(&hello) {
-            return QuicSniff::Sni(sni);
+        let complete = hello.len() >= total;
+        // The SNI may sit in the first part already (extension order varies, and
+        // Chrome randomizes it), but an ECH extension may still follow: only a
+        // complete ClientHello rules ECH out.
+        let (sni, ech) = client_hello_sni_info(&hello);
+        if let Some(sni) = sni {
+            return if ech || (!complete && total > MAX_HELLO) {
+                QuicSniff::EchSni(sni)
+            } else if complete {
+                QuicSniff::Sni(sni)
+            } else {
+                QuicSniff::NeedMore
+            };
         }
-        if hello.len() >= total || total > MAX_HELLO {
+        if complete || total > MAX_HELLO {
             QuicSniff::Unknown
         } else {
             QuicSniff::NeedMore
         }
+    }
+
+    /// The plaintext SNI read so far, ECH or not and whether or not the
+    /// ClientHello is complete: for deny checks only.
+    pub fn sni_so_far(&mut self) -> Option<String> {
+        client_hello_sni_info(&self.contiguous()).0
     }
 
     /// CRYPTO bytes from offset 0 up to the first gap.
@@ -282,6 +327,76 @@ pub(crate) async fn test_client_initials(sni: &str, alpn_count: usize) -> Vec<Ve
 }
 
 #[cfg(test)]
+fn put_varint(out: &mut Vec<u8>, v: u64) {
+    if v < 64 {
+        out.push(v as u8);
+    } else if v < 16384 {
+        out.extend_from_slice(&(0x4000 | v as u16).to_be_bytes());
+    } else {
+        out.extend_from_slice(&(0x8000_0000 | v as u32).to_be_bytes());
+    }
+}
+
+#[cfg(test)]
+/// QUIC v1 client Initial datagrams carrying the ClientHello handshake message
+/// `hs` (e.g. a real browser's, from the shared fixtures) as CRYPTO data, cut at
+/// `cuts` (offsets) into one packet per part, under connection ID `dcid`.
+pub(crate) fn test_initials_from_hello(hs: &[u8], cuts: &[usize], dcid: [u8; 8]) -> Vec<Vec<u8>> {
+    let (suite, quic) = initial_suite().unwrap();
+    let keys = Keys::initial(Version::V1, suite, quic, &dcid, Side::Client);
+    let mut bounds = vec![0];
+    bounds.extend_from_slice(cuts);
+    bounds.push(hs.len());
+    let mut out = Vec::new();
+    for (pn, w) in bounds.windows(2).enumerate() {
+        let (off, end) = (w[0], w[1]);
+        let mut payload = vec![0x06];
+        put_varint(&mut payload, off as u64);
+        put_varint(&mut payload, (end - off) as u64);
+        payload.extend_from_slice(&hs[off..end]);
+        // PADDING up to a full-size client Initial.
+        if payload.len() < 1150 {
+            payload.resize(1150, 0);
+        }
+        let tag_len = 16;
+        let mut header = vec![0xc0, 0, 0, 0, 1, dcid.len() as u8];
+        header.extend_from_slice(&dcid);
+        header.push(0); // SCID length
+        header.push(0); // token length
+        put_varint(&mut header, (1 + payload.len() + tag_len) as u64);
+        let pn_offset = header.len();
+        header.push(pn as u8);
+        let tag = keys.local.packet.encrypt_in_place(pn as u64, &header, &mut payload).unwrap();
+        payload.extend_from_slice(tag.as_ref());
+        let sample = payload[3..3 + keys.local.header.sample_len()].to_vec();
+        let (first, rest) = header.split_at_mut(1);
+        keys.local
+            .header
+            .encrypt_in_place(&sample, &mut first[0], &mut rest[pn_offset - 1..pn_offset])
+            .unwrap();
+        header.extend_from_slice(&payload);
+        out.push(header);
+    }
+    out
+}
+
+#[cfg(test)]
+pub(crate) fn test_fixture_hello(name: &str) -> Vec<u8> {
+    let text = match name {
+        "chrome" => include_str!("../../r2bx-common/testdata/client_hello/chrome133_grease_ech_www.netflix.com.hex"),
+        "firefox" => include_str!("../../r2bx-common/testdata/client_hello/firefox120_grease_ech_www.netflix.com.hex"),
+        "safari" => include_str!("../../r2bx-common/testdata/client_hello/safari16_no_ech_www.netflix.com.hex"),
+        "real_ech" => include_str!(
+            "../../r2bx-common/testdata/client_hello/go_real_ech_inner_chatgpt.com_outer_cloudflare-ech.com.hex"
+        ),
+        _ => panic!("no fixture {name}"),
+    };
+    let t = text.trim();
+    let rec: Vec<u8> = (0..t.len()).step_by(2).map(|i| u8::from_str_radix(&t[i..i + 2], 16).unwrap()).collect();
+    rec[5..].to_vec() // the bare handshake message, as QUIC CRYPTO frames carry it
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -356,6 +471,56 @@ mod tests {
         let mut h = QuicHello::default();
         h.chunks.push((0, no_sni));
         assert_eq!(h.verdict(), QuicSniff::Unknown);
+    }
+
+    /// Byte offset just after the SNI extension of `hs` (to cut a packet there).
+    fn after_sni(hs: &[u8], sni: &str) -> usize {
+        let n = sni.as_bytes();
+        hs.windows(n.len()).position(|w| w == n).unwrap() + n.len()
+    }
+
+    #[test]
+    fn real_client_hellos_over_quic_report_ech_and_never_a_plain_sni() {
+        for (fx, name) in [("chrome", "www.netflix.com"), ("firefox", "www.netflix.com"), ("real_ech", "cloudflare-ech.com")] {
+            let hs = test_fixture_hello(fx);
+            let mut h = QuicHello::default();
+            let mut last = QuicSniff::NeedMore;
+            for d in test_initials_from_hello(&hs, &[], [1; 8]) {
+                assert!(QuicHello::is_initial(&d));
+                last = h.feed(&d);
+            }
+            assert_eq!(last, QuicSniff::EchSni(name.into()), "{fx}");
+        }
+        let hs = test_fixture_hello("safari");
+        let mut h = QuicHello::default();
+        let d = test_initials_from_hello(&hs, &[], [2; 8]);
+        assert_eq!(h.feed(&d[0]), QuicSniff::Sni("www.netflix.com".into()));
+    }
+
+    #[test]
+    fn sni_in_the_first_packet_waits_for_the_rest_before_ruling_ech_out() {
+        // Chrome randomizes extension order: the SNI may arrive first and the ECH
+        // extension in a later packet. Until the ClientHello is whole it is unknown.
+        let hs = test_fixture_hello("chrome");
+        let cut = after_sni(&hs, "www.netflix.com");
+        let ech_at = hs.windows(2).position(|w| w == [0xfe, 0x0d]).unwrap();
+        let pkts = test_initials_from_hello(&hs, &[cut], [3; 8]);
+        let mut h = QuicHello::default();
+        let first = h.feed(&pkts[0]);
+        if ech_at > cut {
+            assert_eq!(first, QuicSniff::NeedMore, "ECH not seen yet: must wait");
+        } else {
+            assert_eq!(first, QuicSniff::EchSni("www.netflix.com".into()), "ECH already seen");
+        }
+        assert_eq!(h.sni_so_far().as_deref(), Some("www.netflix.com"), "visible for deny checks");
+        assert_eq!(h.feed(&pkts[1]), QuicSniff::EchSni("www.netflix.com".into()));
+        // A plain ClientHello cut after its SNI also waits, then is a plain SNI.
+        let hs = test_fixture_hello("safari");
+        let cut = after_sni(&hs, "www.netflix.com");
+        let pkts = test_initials_from_hello(&hs, &[cut], [4; 8]);
+        let mut h = QuicHello::default();
+        assert_eq!(h.feed(&pkts[0]), QuicSniff::NeedMore);
+        assert_eq!(h.feed(&pkts[1]), QuicSniff::Sni("www.netflix.com".into()));
     }
 
     #[tokio::test]

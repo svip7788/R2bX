@@ -1046,21 +1046,49 @@ pub struct SessionUdpRouter {
     sniff_quic: bool,
     /// QUIC flows of this session by the address the client sent to.
     quic: rustc_hash::FxHashMap<SocketAddr, QuicFlow>,
+    /// Further QUIC connections to a settled address, by (address, client
+    /// connection ID): each is judged by its own ClientHello.
+    quic_conns: rustc_hash::FxHashMap<(SocketAddr, Vec<u8>), ConnCheck>,
     quic_port: u16,
 }
 
-/// Route of one QUIC flow (client → address) in a UDP session.
-enum QuicFlow {
-    /// Reading the ClientHello; its packets wait in `held`.
-    Pending {
+/// Verdict on one QUIC connection to an address whose flow is already settled.
+enum ConnCheck {
+    /// Its ClientHello is being read; its packets wait.
+    Reading {
         hello: crate::quic_sniff::QuicHello,
         held: Vec<Vec<u8>>,
         since: std::time::Instant,
     },
+    /// It may take the flow's route.
+    Pass(std::time::Instant),
+    /// Denied (blocked name, or it needs a route the flow cannot give it): every
+    /// packet of it, 0-RTT data included, gets a Version Negotiation or is dropped.
+    Deny(std::time::Instant),
+}
+
+/// What [`SessionUdpRouter::recheck`] decided for a packet of a settled flow.
+enum Recheck {
+    Route,
+    Hold,
+    Deny(Vec<Vec<u8>>),
+    Release(Vec<Vec<u8>>),
+}
+
+/// Route of one QUIC flow (client → address) in a UDP session.
+enum QuicFlow {
+    /// Reading the ClientHello of the connection `dcid`; its packets (and any
+    /// other connection's to the same address) wait in `held`.
+    Pending {
+        hello: crate::quic_sniff::QuicHello,
+        held: Vec<Vec<u8>>,
+        since: std::time::Instant,
+        dcid: Option<Vec<u8>>,
+    },
     /// Routed as addressed (no SNI, or the node resolves it the same).
     AsIs,
-    /// Sent to the address the node resolved for the SNI.
-    Remap(SocketAddr),
+    /// Sent to the address the node resolved for the plain SNI `sni`.
+    Remap { to: SocketAddr, sni: String },
     /// The SNI matched a proxy rule: dropped so the client retries over TCP,
     /// whose SNI the rule routes, instead of leaving from the node's IP.
     Drop,
@@ -1083,6 +1111,11 @@ pub(crate) async fn quic_sni_route(
     limiter: &NodeLimiter,
     dial_cfg: &DialConfig,
 ) -> QuicSniRoute {
+    // A plain (non-ECH) SNI names the flow as on TCP, where it re-addresses the
+    // request and meets the block rules: QUIC must not bypass them.
+    if limiter.has_domain_rules() && limiter.check_domain_rule(sni) {
+        return QuicSniRoute::Drop;
+    }
     let mut dns = None;
     if limiter.has_relay_rules() {
         match limiter.match_relay_outbound(sni, None, client_addr.port()) {
@@ -1107,6 +1140,23 @@ pub(crate) async fn quic_sni_route(
     // instead ([`OutUdp::send_direct`]), so it moves to TCP, which the proxy
     // carries.
     node.map_or(QuicSniRoute::AsIs, route)
+}
+
+/// Route of QUIC to a client-resolved IP whose ClientHello carries ECH (or could
+/// not be read whole). GREASE ECH (SNI = real name) and real ECH (SNI = outer
+/// cover name) cannot be told apart, and no DNS evidence (shared IPs, stale or
+/// other clients' answers) authenticates the inner name, so the address the
+/// client chose stays the identity: the flow is never re-addressed, sent through
+/// a relay or resolved with an unlock DNS because of `sni`; the relay rules of
+/// its IP still apply as addressed ([`SessionUdpRouter::send_routed`]). The name
+/// may only deny: if it matches a block rule the flow is dropped (with a Version
+/// Negotiation; its TCP retry meets the same block). That can over-block real ECH
+/// whose cover name is blocked, and cannot block a real-ECH inner name.
+pub(crate) fn quic_ech_route(sni: &str, limiter: &NodeLimiter) -> QuicSniRoute {
+    if limiter.has_domain_rules() && limiter.check_domain_rule(sni) {
+        return QuicSniRoute::Drop;
+    }
+    QuicSniRoute::AsIs
 }
 
 /// QUIC sniffing for a single-destination UDP session (plain VLESS UDP): the
@@ -1157,6 +1207,15 @@ impl QuicSingle {
         self.held.push(payload.to_vec());
         let to = match verdict {
             QuicSniff::NeedMore if since.elapsed() < QUIC_SNIFF_WAIT => return QuicSingleStep::Hold,
+            QuicSniff::EchSni(sni) => match quic_ech_route(&sni, limiter) {
+                QuicSniRoute::Drop => {
+                    self.dropped = true;
+                    let held = std::mem::take(&mut self.held);
+                    let vn = held.iter().find_map(|p| crate::quic_probe::version_negotiation(p));
+                    return QuicSingleStep::Drop(vn);
+                }
+                _ => None,
+            },
             QuicSniff::Sni(sni) => {
                 match quic_sni_route(&sni, SocketAddr::new(ip, dest.port), limiter, dial_cfg).await {
                     QuicSniRoute::Drop => {
@@ -1169,7 +1228,15 @@ impl QuicSingle {
                     QuicSniRoute::To(a) => Some(Destination::udp(Host::Ip(normalize_ip(a.ip())), a.port())),
                 }
             }
-            _ => None,
+            // ClientHello still incomplete after the wait: the SNI (and so the node's
+            // unlock DNS answer) is unknown. Move the client to TCP, which is sniffed.
+            QuicSniff::NeedMore => {
+                self.dropped = true;
+                let held = std::mem::take(&mut self.held);
+                let vn = held.iter().find_map(|p| crate::quic_probe::version_negotiation(p));
+                return QuicSingleStep::Drop(vn);
+            }
+            QuicSniff::Unknown => None,
         };
         QuicSingleStep::Flush { packets: std::mem::take(&mut self.held), to }
     }
@@ -1177,8 +1244,15 @@ impl QuicSingle {
 
 /// Longest a QUIC flow's first packets are held while its ClientHello arrives.
 pub(crate) const QUIC_SNIFF_WAIT: Duration = Duration::from_millis(300);
-/// QUIC flows tracked per UDP session; later ones are routed as addressed.
+/// QUIC flows tracked per UDP session. When full after reclaiming settled flows,
+/// a new QUIC flow gets a Version Negotiation (TCP fallback), never blind relay.
 const MAX_QUIC_FLOWS: usize = 64;
+/// Per-connection QUIC checks a session remembers (see [`ConnCheck`]); when full,
+/// a new connection to a settled address is sent to TCP.
+const MAX_QUIC_CONNS: usize = 256;
+/// How long a connection verdict is kept: Initial retransmits and 0-RTT come
+/// within the handshake, long before this.
+const QUIC_CONN_MEMORY: Duration = Duration::from_secs(30);
 /// `relay_cache` key of the session's socket for re-addressed QUIC.
 const QUIC_REMAP_KEY: &str = "quic-remap";
 pub(crate) const QUIC_PORT: u16 = 443;
@@ -1201,6 +1275,7 @@ impl SessionUdpRouter {
                 idle_timeout,
                 sniff_quic: false,
                 quic: Default::default(),
+                quic_conns: Default::default(),
                 quic_port: QUIC_PORT,
             },
             relay_rx,
@@ -1233,23 +1308,76 @@ impl SessionUdpRouter {
         let Some(key) = quic_key else {
             return self.send_routed(dest, payload, limiter, dial_cfg, done, cancel, act).await;
         };
+        use crate::quic_sniff::{QuicHello, QuicSniff};
+        let initial = QuicHello::is_initial(payload);
+        let dcid = crate::quic_sniff::long_header_dcid(payload).map(<[u8]>::to_vec);
+        // A denied connection gets nothing through: Initial retransmits are answered
+        // again, 0-RTT data is dropped.
+        if let Some(id) = &dcid
+            && matches!(self.quic_conns.get(&(key, id.clone())), Some(ConnCheck::Deny(_)))
+        {
+            self.reject_quic(dest, payload);
+            return None;
+        }
+        // A dropped flow never reached its server, so nothing depends on it: a new
+        // Initial (another connection to the same address, or a retransmit) is read
+        // afresh rather than inheriting a denial meant for another name.
+        if matches!(self.quic.get(&key), Some(QuicFlow::Drop)) && initial {
+            self.quic.remove(&key);
+        }
+        // Flows are keyed by destination, so later QUIC connections to a settled
+        // address (shared IP: competing names, CDN fronts, ECH cover and unrelated
+        // hosts) are judged one by one, by client connection ID: each must meet the
+        // block rules, and one whose own name needs another route than the flow's
+        // moves to TCP (routed per connection there) instead of inheriting it.
+        if let Some(id) = &dcid
+            && matches!(self.quic.get(&key), Some(QuicFlow::AsIs | QuicFlow::Remap { .. }))
+        {
+            match self.recheck(key, id, initial, payload, limiter, dial_cfg).await {
+                Recheck::Route => {}
+                Recheck::Hold => return None,
+                Recheck::Deny(held) => {
+                    for pkt in held.iter().chain(std::iter::once(&payload.to_vec())) {
+                        self.reject_quic(dest, pkt);
+                    }
+                    return None;
+                }
+                Recheck::Release(held) => {
+                    let mut sent = None;
+                    for pkt in held.iter().chain(std::iter::once(&payload.to_vec())) {
+                        sent = Box::pin(self.send(dest, pkt, limiter, dial_cfg, done, cancel, act)).await.or(sent);
+                    }
+                    return sent;
+                }
+            }
+        }
         let flow = match self.quic.get_mut(&key) {
             Some(flow) => flow,
             None => {
-                if !crate::quic_sniff::QuicHello::is_initial(payload) {
+                if !initial {
                     return self.send_routed(dest, payload, limiter, dial_cfg, done, cancel, act).await;
                 }
                 if self.quic.len() >= MAX_QUIC_FLOWS {
-                    // Reclaim settled non-remapped flows so long-lived sessions keep sniffing QUIC SNI.
-                    self.quic.retain(|_, f| matches!(f, QuicFlow::Remap(_) | QuicFlow::Pending { .. }));
+                    // Reclaim settled flows so long-lived sessions keep sniffing QUIC SNI:
+                    // flows routed as addressed first (nothing is lost), then dropped ones
+                    // (a retransmitted Initial is sniffed and dropped again). Remapped and
+                    // pending flows hold reply mappings and held packets, so they stay.
+                    self.quic.retain(|_, f| !matches!(f, QuicFlow::AsIs));
                     if self.quic.len() >= MAX_QUIC_FLOWS {
-                        return self.send_routed(dest, payload, limiter, dial_cfg, done, cancel, act).await;
+                        self.quic.retain(|_, f| !matches!(f, QuicFlow::Drop));
+                    }
+                    if self.quic.len() >= MAX_QUIC_FLOWS {
+                        // Unsniffed QUIC to a client-resolved IP could leave from the node's
+                        // IP past the unlock DNS: send it to TCP (sniffed there) instead.
+                        self.reject_quic(dest, payload);
+                        return None;
                     }
                 }
                 self.quic.entry(key).or_insert(QuicFlow::Pending {
                     hello: Default::default(),
                     held: Vec::new(),
                     since: std::time::Instant::now(),
+                    dcid: dcid.clone(),
                 })
             }
         };
@@ -1260,37 +1388,176 @@ impl SessionUdpRouter {
                 self.reject_quic(dest, payload);
                 None
             }
-            QuicFlow::Remap(to) => {
+            QuicFlow::Remap { to, .. } => {
                 let to = *to;
                 if let Some(tr) = self.relay_cache.get(QUIC_REMAP_KEY) {
                     let _ = tr.send_dest(&Destination::udp(Host::Ip(to.ip()), to.port()), payload).await;
                 }
                 Some(SocketAddr::new(normalize_ip(key.ip()), key.port()))
             }
-            QuicFlow::Pending { hello, held, since } => {
-                use crate::quic_sniff::QuicSniff;
-                let verdict = if crate::quic_sniff::QuicHello::is_initial(payload) {
-                    hello.feed(payload)
-                } else {
-                    QuicSniff::NeedMore
-                };
+            QuicFlow::Pending { hello, held, since, dcid: first } => {
+                // Only the first connection's Initials are read: another connection's
+                // CRYPTO data at the same offsets would garble its ClientHello. Others
+                // wait, then are judged on their own once the flow settles.
+                if first.is_none() && initial {
+                    *first = dcid.clone();
+                }
+                let own = initial && dcid.is_some() && *first == dcid;
+                let verdict = if own || (initial && dcid.is_none()) { hello.feed(payload) } else { QuicSniff::NeedMore };
                 held.push(payload.to_vec());
                 let route = match verdict {
                     QuicSniff::NeedMore if since.elapsed() < QUIC_SNIFF_WAIT => return None,
                     QuicSniff::Sni(sni) => {
                         self.quic_route(key, &sni, limiter, dial_cfg, done, cancel, act).await
                     }
-                    _ => QuicFlow::AsIs,
+                    QuicSniff::EchSni(sni) => match quic_ech_route(&sni, limiter) {
+                        QuicSniRoute::Drop => QuicFlow::Drop,
+                        _ => QuicFlow::AsIs,
+                    },
+                    // The ClientHello never completed in time (a lost part): its SNI is
+                    // unknown, so the node's unlock DNS could not be applied. TCP can.
+                    QuicSniff::NeedMore => QuicFlow::Drop,
+                    // A complete ClientHello without SNI: no name to resolve on the node.
+                    QuicSniff::Unknown => QuicFlow::AsIs,
                 };
-                let Some(QuicFlow::Pending { held, .. }) = self.quic.insert(key, route) else {
+                let dropped = matches!(route, QuicFlow::Drop);
+                let Some(QuicFlow::Pending { held, dcid: first, .. }) = self.quic.insert(key, route) else {
                     return None;
                 };
+                let now = std::time::Instant::now();
+                if let Some(id) = first.clone() {
+                    let verdict = if dropped { ConnCheck::Deny(now) } else { ConnCheck::Pass(now) };
+                    self.remember_conn(key, id, verdict);
+                }
                 let mut sent = None;
                 for pkt in held {
+                    let mine = crate::quic_sniff::long_header_dcid(&pkt).map(<[u8]>::to_vec) == first;
+                    if dropped && mine {
+                        // Answered here: replayed through `send` the denied connection's
+                        // Initials would be read afresh as a new flow.
+                        self.reject_quic(dest, &pkt);
+                        continue;
+                    }
+                    // Other connections are judged on their own ClientHellos.
                     sent = Box::pin(self.send(dest, &pkt, limiter, dial_cfg, done, cancel, act)).await.or(sent);
                 }
                 sent
             }
+        }
+    }
+
+    /// Judge a packet of the QUIC connection `id` to `key`, whose flow is settled.
+    #[allow(clippy::too_many_arguments)]
+    async fn recheck(
+        &mut self,
+        key: SocketAddr,
+        id: &[u8],
+        initial: bool,
+        payload: &[u8],
+        limiter: &NodeLimiter,
+        dial_cfg: &DialConfig,
+    ) -> Recheck {
+        use crate::quic_sniff::{QuicHello, QuicSniff};
+        let ck = (key, id.to_vec());
+        let (verdict, name, since) = match self.quic_conns.get_mut(&ck) {
+            Some(ConnCheck::Pass(_)) => return Recheck::Route,
+            Some(ConnCheck::Deny(_)) => return Recheck::Deny(Vec::new()),
+            Some(ConnCheck::Reading { hello, held, since }) => {
+                let verdict = if initial { hello.feed(payload) } else { QuicSniff::NeedMore };
+                if !initial || verdict == QuicSniff::NeedMore {
+                    held.push(payload.to_vec());
+                }
+                (verdict, hello.sni_so_far(), *since)
+            }
+            None => {
+                // 0-RTT / Handshake of a connection whose Initial was not seen here
+                // (the one that settled the flow, or one already past its handshake).
+                if !initial {
+                    return Recheck::Route;
+                }
+                let mut hello = QuicHello::default();
+                let verdict = hello.feed(payload);
+                // An Initial without a ClientHello (ACKs under the server-chosen ID
+                // of a connection already accepted): nothing new to judge.
+                if !hello.has_crypto() {
+                    return Recheck::Route;
+                }
+                let name = hello.sni_so_far();
+                let since = std::time::Instant::now();
+                if verdict == QuicSniff::NeedMore {
+                    if !self.conn_room(key) {
+                        self.remember_conn(key, id.to_vec(), ConnCheck::Deny(since));
+                        return Recheck::Deny(Vec::new());
+                    }
+                    self.quic_conns.insert(
+                        ck.clone(),
+                        ConnCheck::Reading { hello, held: vec![payload.to_vec()], since },
+                    );
+                }
+                (verdict, name, since)
+            }
+        };
+        // Deny only: any plaintext name (plain or ECH, whole ClientHello or not).
+        let blocked = name.as_deref().is_some_and(|n| limiter.has_domain_rules() && limiter.check_domain_rule(n));
+        let flow_sni = match self.quic.get(&key) {
+            Some(QuicFlow::Remap { to, sni }) => Some((*to, sni.clone())),
+            _ => None,
+        };
+        let pass = if blocked {
+            false
+        } else {
+            match verdict {
+                QuicSniff::NeedMore if since.elapsed() < QUIC_SNIFF_WAIT => return Recheck::Hold,
+                // Never completed: its name (and ECH) unknown, the route unprovable.
+                QuicSniff::NeedMore => false,
+                // ECH or no SNI: identity is the address, which an as-addressed flow
+                // keeps; a remapped flow would re-address it by another's name.
+                QuicSniff::EchSni(_) | QuicSniff::Unknown => flow_sni.is_none(),
+                QuicSniff::Sni(sni) => match &flow_sni {
+                    Some((_, first)) if first.eq_ignore_ascii_case(&sni) => true,
+                    Some((to, _)) => matches!(
+                        quic_sni_route(&sni, key, limiter, dial_cfg).await,
+                        QuicSniRoute::To(addr) if SocketAddr::new(normalize_ip(addr.ip()), addr.port()) == *to
+                    ),
+                    None => matches!(quic_sni_route(&sni, key, limiter, dial_cfg).await, QuicSniRoute::AsIs),
+                },
+            }
+        };
+        let now = std::time::Instant::now();
+        let held = match self.quic_conns.remove(&ck) {
+            Some(ConnCheck::Reading { mut held, .. }) => {
+                // The current packet was pushed with the others; it is replayed
+                // (or answered) by the caller.
+                held.pop_if(|p| p.as_slice() == payload);
+                held
+            }
+            _ => Vec::new(),
+        };
+        if pass {
+            self.remember_conn(key, id.to_vec(), ConnCheck::Pass(now));
+            if held.is_empty() { Recheck::Route } else { Recheck::Release(held) }
+        } else {
+            self.remember_conn(key, id.to_vec(), ConnCheck::Deny(now));
+            Recheck::Deny(held)
+        }
+    }
+
+    /// Whether another connection check fits, after forgetting old ones.
+    fn conn_room(&mut self, _key: SocketAddr) -> bool {
+        if self.quic_conns.len() < MAX_QUIC_CONNS {
+            return true;
+        }
+        self.quic_conns.retain(|_, c| match c {
+            ConnCheck::Reading { since, .. } | ConnCheck::Pass(since) | ConnCheck::Deny(since) => {
+                since.elapsed() < QUIC_CONN_MEMORY
+            }
+        });
+        self.quic_conns.len() < MAX_QUIC_CONNS
+    }
+
+    fn remember_conn(&mut self, key: SocketAddr, id: Vec<u8>, verdict: ConnCheck) {
+        if self.conn_room(key) || self.quic_conns.contains_key(&(key, id.clone())) {
+            self.quic_conns.insert((key, id), verdict);
         }
     }
 
@@ -1339,7 +1606,10 @@ impl SessionUdpRouter {
         // sharing one SNI proxy IP): sending QUIC to client_addr leaks the node's own IP
         // and bypasses DNS unlock. Drop sends a Version Negotiation so the client uses TCP.
         match self.cached_transport(QUIC_REMAP_KEY.to_string(), make, done, cancel, act).await {
-            Some(tr) if tr.quic_remap(node_addr, client_addr) => QuicFlow::Remap(node_addr),
+            Some(tr) if tr.quic_remap(node_addr, client_addr) => QuicFlow::Remap {
+                to: node_addr,
+                sni: sni.to_string(),
+            },
             _ => QuicFlow::Drop,
         }
     }
@@ -2327,5 +2597,246 @@ mod tests {
         assert_eq!(&vn[1..5], &[0, 0, 0, 0]);
         assert!(t.elapsed() < Duration::from_millis(100));
         router.shutdown().await;
+    }
+
+    // ---- ECH over QUIC: the plaintext SNI (GREASE real name or real-ECH cover
+    // name, indistinguishable) never re-addresses, relays or picks a DNS; it may
+    // only deny. Real client ClientHellos come from the shared fixtures.
+
+    async fn ech_router(
+        limiter_rules: Vec<String>,
+    ) -> (SessionUdpRouter, mpsc::Receiver<(Destination, Vec<u8>)>, UdpSocket, Destination, Arc<NodeLimiter>) {
+        use r2bx_common::config::LimitConfig;
+        use r2bx_common::types::{NodeRules, RelayRule};
+        let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let cfg = DialConfig::default();
+        let primary = Arc::new(OutUdpTransport::bind_for(None, &cfg).await.unwrap());
+        let (mut router, rx) = SessionUdpRouter::new(primary, false, Duration::from_secs(5));
+        router.sniff_quic(true);
+        router.quic_port = server.local_addr().unwrap().port();
+        let limiter = NodeLimiter::new(&LimitConfig::default());
+        // Relay rules naming both the GREASE real name and the real-ECH cover: an
+        // unverified SNI must not route through them.
+        limiter.update_rules(&NodeRules {
+            regexp: limiter_rules,
+            relay: vec![RelayRule {
+                id: 9,
+                matches: vec!["domain:www.netflix.com".into(), "domain:cloudflare-ech.com".into()],
+                outbound: "http://127.0.0.1:9".into(),
+            }],
+            ..NodeRules::default()
+        });
+        let dest = Destination::udp(Host::Ip("127.0.0.1".parse().unwrap()), server.local_addr().unwrap().port());
+        (router, rx, server, dest, limiter)
+    }
+
+    async fn feed_all(router: &mut SessionUdpRouter, dest: &Destination, pkts: &[Vec<u8>], limiter: &NodeLimiter) {
+        let cfg = DialConfig::default();
+        let (done, cancel, act) = (Arc::new(Cancel::new()), Arc::new(Cancel::new()), Activity::new());
+        for p in pkts {
+            router.send(dest, p, limiter, &cfg, &done, &cancel, &act).await;
+        }
+    }
+
+    async fn received(server: &UdpSocket, want: usize) -> Vec<Vec<u8>> {
+        let mut got = Vec::new();
+        let mut buf = vec![0u8; 65536];
+        while got.len() < want {
+            match tokio::time::timeout(Duration::from_millis(400), server.recv_from(&mut buf)).await {
+                Ok(Ok((n, _))) => got.push(buf[..n].to_vec()),
+                _ => break,
+            }
+        }
+        got
+    }
+
+    fn initials(fx: &str, dcid: u8) -> Vec<Vec<u8>> {
+        crate::quic_sniff::test_initials_from_hello(&crate::quic_sniff::test_fixture_hello(fx), &[], [dcid; 8])
+    }
+
+    #[tokio::test]
+    async fn ech_quic_to_an_ip_keeps_its_address_despite_rules_on_its_sni() {
+        for fx in ["chrome", "firefox", "real_ech"] {
+            let (mut router, mut rx, server, dest, limiter) = ech_router(Vec::new()).await;
+            let pkts = initials(fx, 11);
+            feed_all(&mut router, &dest, &pkts, &limiter).await;
+            // Sent as addressed and unchanged: not re-addressed by a DNS answer for
+            // the SNI, not dropped toward the relay rule matching it.
+            assert_eq!(received(&server, pkts.len()).await, pkts, "{fx}");
+            assert!(rx.try_recv().is_err(), "{fx}: no Version Negotiation");
+            router.shutdown().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn ech_quic_sni_can_only_deny() {
+        // GREASE real name blocked: denied.
+        let (mut router, mut rx, server, dest, limiter) = ech_router(vec![r"(^|\.)netflix\.com$".into()]).await;
+        feed_all(&mut router, &dest, &initials("chrome", 21), &limiter).await;
+        let (from, vn) = tokio::time::timeout(Duration::from_secs(1), rx.recv()).await.unwrap().unwrap();
+        assert_eq!((from, &vn[1..5]), (dest.clone(), &[0u8, 0, 0, 0][..]));
+        assert!(received(&server, 1).await.is_empty());
+        router.shutdown().await;
+        // Real-ECH cover name blocked: denied too (over-block of every inner name
+        // behind that cover; the unavoidable cost of deny-only matching).
+        let (mut router, mut rx, server, dest, limiter) = ech_router(vec![r"cloudflare-ech\.com$".into()]).await;
+        feed_all(&mut router, &dest, &initials("real_ech", 22), &limiter).await;
+        assert!(tokio::time::timeout(Duration::from_secs(1), rx.recv()).await.unwrap().is_some());
+        assert!(received(&server, 1).await.is_empty());
+        router.shutdown().await;
+        // The real-ECH inner name is encrypted: a rule on it cannot match (limit).
+        let (mut router, mut rx, server, dest, limiter) = ech_router(vec![r"chatgpt\.com$".into()]).await;
+        let pkts = initials("real_ech", 23);
+        feed_all(&mut router, &dest, &pkts, &limiter).await;
+        assert_eq!(received(&server, pkts.len()).await, pkts);
+        assert!(rx.try_recv().is_err());
+        router.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn shared_ip_competing_names_each_meet_the_block_rules() {
+        let (mut router, mut rx, server, dest, limiter) = ech_router(vec![r"cloudflare-ech\.com$".into()]).await;
+        // 1st connection to the address: GREASE real name, allowed (flow settles as addressed).
+        let a = initials("chrome", 31);
+        feed_all(&mut router, &dest, &a, &limiter).await;
+        assert_eq!(received(&server, a.len()).await, a);
+        // 2nd connection to the same address, real ECH with a blocked cover name:
+        // the settled flow's route is not inherited past the block rule.
+        let b = initials("real_ech", 32);
+        feed_all(&mut router, &dest, &b, &limiter).await;
+        assert!(tokio::time::timeout(Duration::from_secs(1), rx.recv()).await.unwrap().is_some());
+        assert!(received(&server, 1).await.is_empty(), "blocked cover name must not pass");
+        // 3rd: another allowed connection still passes (no lingering decision).
+        let c = initials("firefox", 33);
+        feed_all(&mut router, &dest, &c, &limiter).await;
+        assert_eq!(received(&server, c.len()).await, c);
+        router.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn quic_ech_decisions_do_not_leak_across_clients() {
+        let (mut ra, mut rxa, server, dest, limiter) = ech_router(vec![r"cloudflare-ech\.com$".into()]).await;
+        let cfg = DialConfig::default();
+        let primary = Arc::new(OutUdpTransport::bind_for(None, &cfg).await.unwrap());
+        let (mut rb, mut rxb) = SessionUdpRouter::new(primary, false, Duration::from_secs(5));
+        rb.sniff_quic(true);
+        rb.quic_port = ra.quic_port;
+        // Client A is denied on its cover name; client B to the same IP is not
+        // affected, before or after, and nothing is remembered by name.
+        feed_all(&mut ra, &dest, &initials("real_ech", 41), &limiter).await;
+        assert!(tokio::time::timeout(Duration::from_secs(1), rxa.recv()).await.unwrap().is_some());
+        let b = initials("chrome", 42);
+        feed_all(&mut rb, &dest, &b, &limiter).await;
+        assert_eq!(received(&server, b.len()).await, b);
+        assert!(rxb.try_recv().is_err());
+        let a2 = initials("chrome", 43);
+        feed_all(&mut ra, &dest, &a2, &limiter).await;
+        assert_eq!(received(&server, a2.len()).await, a2);
+        ra.shutdown().await;
+        rb.shutdown().await;
+    }
+
+    /// Initials of fixture `fx` cut just before its plaintext SNI `name`, so the
+    /// first packet does not carry it (Chrome randomizes extension order, and a
+    /// post-quantum ClientHello spans two Initials).
+    fn initials_sni_in_second(fx: &str, name: &[u8], dcid: u8) -> Vec<Vec<u8>> {
+        let hs = crate::quic_sniff::test_fixture_hello(fx);
+        let at = hs.windows(name.len()).position(|w| w == name).unwrap() - 9;
+        let pkts = crate::quic_sniff::test_initials_from_hello(&hs, &[at], [dcid; 8]);
+        assert_eq!(pkts.len(), 2);
+        pkts
+    }
+
+    /// A client 0-RTT packet (long header type 1) on connection ID `dcid`.
+    fn zero_rtt(dcid: u8) -> Vec<u8> {
+        let mut p = vec![0xd0, 0, 0, 0, 1, 8];
+        p.extend_from_slice(&[dcid; 8]);
+        p.push(0); // SCID length
+        p.extend_from_slice(&[0x40, 40]); // length 40
+        p.extend_from_slice(&[0xab; 40]);
+        p
+    }
+
+    #[tokio::test]
+    async fn settled_flow_rechecks_a_blocked_sni_in_a_later_initial() {
+        let (mut router, mut rx, server, dest, limiter) = ech_router(vec![r"cloudflare-ech\.com$".into()]).await;
+        let a = initials("chrome", 61);
+        feed_all(&mut router, &dest, &a, &limiter).await;
+        assert_eq!(received(&server, a.len()).await, a);
+        // 2nd connection to the settled address names a blocked cover in its 2nd Initial.
+        let b = initials_sni_in_second("real_ech", b"cloudflare-ech.com", 62);
+        feed_all(&mut router, &dest, &b, &limiter).await;
+        // Its 0-RTT data must not reach the server either.
+        feed_all(&mut router, &dest, &[zero_rtt(62)], &limiter).await;
+        assert!(received(&server, 1).await.is_empty(), "blocked connection leaked to the server");
+        assert!(tokio::time::timeout(Duration::from_secs(1), rx.recv()).await.unwrap().is_some(), "VN expected");
+        // The first connection keeps flowing.
+        let more = zero_rtt(61);
+        feed_all(&mut router, &dest, &[more.clone()], &limiter).await;
+        assert_eq!(received(&server, 1).await, vec![more]);
+        router.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn settled_flow_does_not_hand_its_route_to_a_competing_plain_name() {
+        // 1st: real ECH whose cover matches a relay rule: kept as addressed (AsIs).
+        let (mut router, mut rx, server, dest, limiter) = ech_router(Vec::new()).await;
+        let a = initials("real_ech", 71);
+        feed_all(&mut router, &dest, &a, &limiter).await;
+        assert_eq!(received(&server, a.len()).await, a);
+        // 2nd: a plain SNI to the same IP that its own rules send through a relay:
+        // it must not inherit the direct route (TCP retry routes it by name).
+        let b = initials("safari", 72);
+        feed_all(&mut router, &dest, &b, &limiter).await;
+        assert!(received(&server, 1).await.is_empty(), "competing plain name inherited the route");
+        assert!(tokio::time::timeout(Duration::from_secs(1), rx.recv()).await.unwrap().is_some());
+        router.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn pending_flow_reads_each_connection_by_its_own_connection_id() {
+        let (mut router, mut rx, server, dest, limiter) = ech_router(vec![r"cloudflare-ech\.com$".into()]).await;
+        // A's ClientHello in two parts, B's whole Initial in between.
+        let a = initials_sni_in_second("firefox", b"www.netflix.com", 81);
+        let b = initials_sni_in_second("real_ech", b"cloudflare-ech.com", 82);
+        feed_all(&mut router, &dest, &[a[0].clone(), b[0].clone(), b[1].clone(), a[1].clone()], &limiter).await;
+        let got = received(&server, 4).await;
+        let ids: Vec<u8> = got.iter().map(|p| p[6]).collect();
+        assert_eq!(ids, vec![81, 81], "A passes whole, B (blocked cover) never reaches the server");
+        assert_eq!(got, a);
+        assert!(tokio::time::timeout(Duration::from_secs(1), rx.recv()).await.unwrap().is_some());
+        router.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn quic_whose_client_hello_never_completes_moves_to_tcp() {
+        // SNI visible in the first packet, the rest (possibly carrying ECH) lost:
+        // after the wait the flow gets a Version Negotiation instead of blind relay.
+        let (mut router, mut rx, server, dest, limiter) = ech_router(Vec::new()).await;
+        let hs = crate::quic_sniff::test_fixture_hello("safari");
+        let cut = hs.windows(15).position(|w| w == b"www.netflix.com").unwrap() + 15;
+        let pkts = crate::quic_sniff::test_initials_from_hello(&hs, &[cut], [51; 8]);
+        feed_all(&mut router, &dest, &pkts[..1], &limiter).await;
+        tokio::time::sleep(QUIC_SNIFF_WAIT + Duration::from_millis(50)).await;
+        feed_all(&mut router, &dest, &pkts[..1], &limiter).await; // retransmit
+        assert!(tokio::time::timeout(Duration::from_secs(1), rx.recv()).await.unwrap().is_some());
+        assert!(received(&server, 1).await.is_empty());
+        router.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn single_destination_ech_quic_keeps_its_address_and_only_denies() {
+        use r2bx_common::config::LimitConfig;
+        use r2bx_common::types::NodeRules;
+        let cfg = DialConfig::default();
+        let dest = Destination::udp(Host::Ip("127.0.0.1".parse().unwrap()), 443);
+        let limiter = NodeLimiter::new(&LimitConfig::default());
+        let mut q = QuicSingle::default();
+        let pkts = initials("chrome", 61);
+        assert!(matches!(q.feed(&pkts[0], &dest, &limiter, &cfg).await, QuicSingleStep::Flush { to: None, .. }));
+        limiter.update_rules(&NodeRules { regexp: vec![r"cloudflare-ech\.com$".into()], ..NodeRules::default() });
+        let mut q = QuicSingle::default();
+        let pkts = initials("real_ech", 62);
+        assert!(matches!(q.feed(&pkts[0], &dest, &limiter, &cfg).await, QuicSingleStep::Drop(Some(_))));
     }
 }

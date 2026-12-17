@@ -22,6 +22,11 @@ pub struct SniffResult {
     /// Weak BitTorrent signal (uTP SYN): must be confirmed with [`confirm_utp`]
     /// before banning, because a single 20-byte datagram can collide with game/VoIP traffic.
     pub weak_bt: bool,
+    /// The TLS ClientHello carries an `encrypted_client_hello` (`0xfe0d`) extension.
+    /// On the wire GREASE ECH (sent by Chrome/Firefox on every handshake without an
+    /// ECH config: `domain` is the real name) cannot be told from real ECH (`domain`
+    /// is the outer cover name such as `cloudflare-ech.com`): see [`Self::override_domain`].
+    pub ech: bool,
 }
 
 impl SniffResult {
@@ -35,7 +40,37 @@ impl SniffResult {
             protocol: BITTORRENT,
             domain,
             weak_bt,
+            ech: false,
         }
+    }
+
+    /// The name to re-address a TCP request to, replacing its requested host.
+    ///
+    /// Only without ECH. A ClientHello carrying `encrypted_client_hello` may be
+    /// GREASE (plaintext SNI = real name) or real ECH (plaintext SNI = outer cover
+    /// name, inner name encrypted); an unauthenticated outer ClientHello cannot
+    /// tell them apart. Re-addressing to a cover name could reach a different
+    /// front (split DNS, unlock DNS answers, another PoP) than the address the
+    /// client chose, so with ECH the requested host (name or IP) is kept and the
+    /// SNI may only deny: see [`Self::ech_policy_name`].
+    pub fn override_domain(&self) -> Option<&str> {
+        if self.ech {
+            return None;
+        }
+        self.domain.as_deref()
+    }
+
+    /// With ECH, the plaintext SNI for deny (block) checks only: never to
+    /// re-address, pick an outbound or choose a DNS. It is the real name under
+    /// GREASE ECH and the outer cover name under real ECH; the inner name is never
+    /// known here, and no DNS evidence (shared IPs, stale or other clients'
+    /// answers) authenticates it. Denying on it can over-block real ECH whose cover
+    /// name is blocked; an inner name cannot be blocked at all.
+    pub fn ech_policy_name(&self) -> Option<&str> {
+        if !self.ech {
+            return None;
+        }
+        self.domain.as_deref()
     }
 }
 
@@ -53,8 +88,9 @@ pub fn sniff_tcp(data: &[u8]) -> Option<SniffResult> {
     if let Some((sni, is_ech)) = sniff_tls_sni_info(data) {
         return Some(SniffResult {
             protocol: "tls",
-            domain: if is_ech { None } else { sni },
+            domain: sni,
             weak_bt: false,
+            ech: is_ech,
         });
     }
     if let Some(host) = sniff_http_host(data) {
@@ -62,6 +98,7 @@ pub fn sniff_tcp(data: &[u8]) -> Option<SniffResult> {
             protocol: "http",
             domain: Some(host),
             weak_bt: false,
+            ech: false,
         });
     }
     None
@@ -288,8 +325,11 @@ pub fn tls_sni_needs_more(data: &[u8]) -> bool {
     if hs.first().is_some_and(|&t| t != 0x01) {
         return false; // not a ClientHello
     }
+    // Wait for the whole ClientHello even once the SNI is in: an ECH extension
+    // may follow it (Chrome randomizes extension order), and it decides whether
+    // the name may re-address the request.
     let complete = handshake_len(&hs).is_some_and(|t| hs.len() >= t || t > MAX_CLIENT_HELLO);
-    !complete && sniff_tls_sni(data).is_none()
+    !complete
 }
 
 /// Extract TLS SNI and whether Encrypted Client Hello (`0xfe0d`) is present.
@@ -298,6 +338,9 @@ pub fn tls_sni_needs_more(data: &[u8]) -> bool {
 fn sniff_tls_sni_info(data: &[u8]) -> Option<(Option<String>, bool)> {
     let hs = tls_handshake_bytes(data)?;
     let (sni, is_ech) = client_hello_sni_info(&hs);
+    // A truncated ClientHello cannot rule ECH out (it may sit in the missing
+    // part): treat it as ECH so its name is never used to re-address.
+    let is_ech = is_ech || !handshake_len(&hs).is_some_and(|t| hs.len() >= t);
     if is_ech || sni.is_some() {
         Some((sni, is_ech))
     } else {
@@ -311,14 +354,16 @@ pub fn sniff_tls_sni(data: &[u8]) -> Option<String> {
 
 /// SNI of a ClientHello handshake message (header included), outside any TLS
 /// record: as carried in QUIC CRYPTO frames. `None` while the extension has not
-/// arrived yet, when there is none, or when ECH (`0xfe0d`) is present (its
-/// plaintext SNI is an outer cover name such as `cloudflare-ech.com`).
+/// arrived yet, or when there is none. Returned with or without ECH (`0xfe0d`):
+/// GREASE ECH, on every Chrome/Firefox handshake, carries the real name there;
+/// callers that must not trust a possible real-ECH cover name use
+/// [`client_hello_sni_info`].
 pub fn client_hello_sni(payload: &[u8]) -> Option<String> {
-    let (sni, is_ech) = client_hello_sni_info(payload);
-    if is_ech { None } else { sni }
+    client_hello_sni_info(payload).0
 }
 
-fn client_hello_sni_info(payload: &[u8]) -> (Option<String>, bool) {
+/// SNI of a ClientHello handshake message and whether it carries ECH (`0xfe0d`).
+pub fn client_hello_sni_info(payload: &[u8]) -> (Option<String>, bool) {
     // Handshake header: 0x01 (ClientHello), 3B length
     if payload.len() < 4 || payload[0] != 0x01 {
         return (None, false);
@@ -361,8 +406,8 @@ fn client_hello_sni_info(payload: &[u8]) -> (Option<String>, bool) {
             break;
         }
         if ext_type == 0xfe0d {
+            // Keep reading: the SNI may come after it (extension order varies).
             is_ech = true;
-            break;
         }
         if ext_type == 0x0000 && sni.is_none() {
             // server_name extension
@@ -489,10 +534,18 @@ mod tests {
         assert_eq!(sniff_tls_sni(&hello).as_deref(), Some("www.netflix.com"));
         assert!(!tls_sni_needs_more(&hello));
 
-        // SNI first: readable from the first segment already, no wait.
+        // SNI first: readable from the first segment already, but the rest is still
+        // awaited (an ECH extension may follow); until then it counts as ECH.
         let early = records(&client_hello("www.netflix.com", false), 16384);
         assert_eq!(sniff_tls_sni(&early[..1400]).as_deref(), Some("www.netflix.com"));
-        assert!(!tls_sni_needs_more(&early[..1400]));
+        assert!(tls_sni_needs_more(&early[..1400]));
+        let partial = sniff_tcp(&early[..1400]).unwrap();
+        assert!(partial.ech, "a truncated ClientHello cannot rule ECH out");
+        assert_eq!(partial.override_domain(), None);
+        assert!(!tls_sni_needs_more(&early));
+        let whole = sniff_tcp(&early).unwrap();
+        assert!(!whole.ech);
+        assert_eq!(whole.override_domain(), Some("www.netflix.com"));
     }
 
     #[test]
@@ -523,8 +576,64 @@ mod tests {
         assert!(!tls_sni_needs_more(&huge));
     }
 
+    fn hex_fixture(text: &str) -> Vec<u8> {
+        let t = text.trim();
+        (0..t.len()).step_by(2).map(|i| u8::from_str_radix(&t[i..i + 2], 16).unwrap()).collect()
+    }
+
+    /// Real client ClientHellos (shared with nexpath's sing-box sniff tests,
+    /// `common/sniff/testdata`): uTLS v1.8.7 Chrome 133 / Firefox 120 (GREASE ECH,
+    /// SNI www.netflix.com), Safari 16 (no ECH), and Go 1.26 crypto/tls with a real
+    /// ECHConfig (inner chatgpt.com encrypted, outer cover cloudflare-ech.com).
+    const CHROME_GREASE: &str = include_str!("../testdata/client_hello/chrome133_grease_ech_www.netflix.com.hex");
+    const FIREFOX_GREASE: &str = include_str!("../testdata/client_hello/firefox120_grease_ech_www.netflix.com.hex");
+    const SAFARI_PLAIN: &str = include_str!("../testdata/client_hello/safari16_no_ech_www.netflix.com.hex");
+    const REAL_ECH: &str =
+        include_str!("../testdata/client_hello/go_real_ech_inner_chatgpt.com_outer_cloudflare-ech.com.hex");
+
     #[test]
-    fn ech_outer_sni_does_not_overwrite_destination_domain() {
+    fn grease_ech_keeps_the_real_name_for_rules_but_never_readdresses() {
+        for fx in [CHROME_GREASE, FIREFOX_GREASE] {
+            let rec = hex_fixture(fx);
+            assert!(!tls_sni_needs_more(&rec));
+            let r = sniff_tcp(&rec).expect("TLS");
+            assert_eq!(r.protocol, "tls");
+            assert!(r.ech, "GREASE ECH looks like ECH on the wire");
+            assert_eq!(r.domain.as_deref(), Some("www.netflix.com"));
+            // Domain rules / accounting still see the real name...
+            assert_eq!(r.ech_policy_name(), Some("www.netflix.com"));
+            // ...but it is not trusted to re-address (it could be a cover name).
+            assert_eq!(r.override_domain(), None);
+            // QUIC CRYPTO frames carry the bare handshake message.
+            let (sni, ech) = client_hello_sni_info(&rec[5..]);
+            assert_eq!((sni.as_deref(), ech), (Some("www.netflix.com"), true));
+            assert_eq!(client_hello_sni(&rec[5..]).as_deref(), Some("www.netflix.com"));
+        }
+    }
+
+    #[test]
+    fn real_ech_exposes_only_the_cover_name_and_never_readdresses() {
+        let rec = hex_fixture(REAL_ECH);
+        let r = sniff_tcp(&rec).expect("TLS");
+        assert!(r.ech);
+        // The inner name is encrypted: only the cover name is visible, and it is
+        // not claimed to be the destination.
+        assert_eq!(r.domain.as_deref(), Some("cloudflare-ech.com"));
+        assert_eq!(r.override_domain(), None);
+        assert_eq!(r.ech_policy_name(), Some("cloudflare-ech.com"));
+        assert!(!rec.windows(b"chatgpt.com".len()).any(|w| w == b"chatgpt.com"));
+    }
+
+    #[test]
+    fn plain_client_hello_still_readdresses_by_sni() {
+        let r = sniff_tcp(&hex_fixture(SAFARI_PLAIN)).expect("TLS");
+        assert!(!r.ech);
+        assert_eq!(r.override_domain(), Some("www.netflix.com"));
+        assert_eq!(r.ech_policy_name(), None);
+    }
+
+    #[test]
+    fn ech_flag_is_found_before_or_after_the_sni_and_on_truncation() {
         for ech_before_sni in [false, true] {
             let mut sni_ext = Vec::new();
             let name = b"cloudflare-ech.com";
@@ -534,13 +643,8 @@ mod tests {
             sni_ext.push(0);
             sni_ext.extend_from_slice(&(name.len() as u16).to_be_bytes());
             sni_ext.extend_from_slice(name);
-            // TLS ECH extension (0xfe0d)
             let ech_ext = vec![0xfe, 0x0d, 0x00, 0x04, 0x00, 0x01, 0x02, 0x03];
-            let exts = if ech_before_sni {
-                [ech_ext, sni_ext].concat()
-            } else {
-                [sni_ext, ech_ext].concat()
-            };
+            let exts = if ech_before_sni { [ech_ext, sni_ext].concat() } else { [sni_ext, ech_ext].concat() };
             let mut body = vec![0x03, 0x03];
             body.extend_from_slice(&[7u8; 32]);
             body.push(0);
@@ -554,11 +658,17 @@ mod tests {
             hs.extend_from_slice(&body);
             let rec = records(&hs, 16384);
 
-            assert_eq!(client_hello_sni(&hs), None);
-            assert_eq!(sniff_tls_sni(&rec), None);
+            assert_eq!(client_hello_sni_info(&hs), (Some("cloudflare-ech.com".into()), true));
             let r = sniff_tcp(&rec).expect("still recognized as TLS");
             assert_eq!(r.protocol, "tls");
-            assert_eq!(r.domain, None, "outer ECH SNI must not be returned as domain");
+            assert!(r.ech);
+            assert_eq!(r.override_domain(), None, "ECH order {ech_before_sni}");
+            // Cut before the ECH extension (SNI first): unknown, so treated as ECH.
+            if !ech_before_sni {
+                let cut = &rec[..rec.len() - 4];
+                assert!(tls_sni_needs_more(cut));
+                assert!(sniff_tcp(cut).unwrap().ech);
+            }
         }
     }
 

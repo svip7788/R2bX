@@ -252,12 +252,14 @@ pub struct NodeOptions {
     /// services bound to 127.0.0.1 on the node or to the provider's metadata API.
     #[serde(rename = "AllowPrivateOutbound", default)]
     pub allow_private_outbound: bool,
-    /// Relay QUIC (UDP 443) to IP targets. Off by default: exit-node DNS unlock
-    /// SNI proxies do not speak QUIC, and rejecting IP-addressed QUIC with a
-    /// GREASE Version Negotiation sends clients straight to TCP in 1 RTT (where
-    /// TLS SNI / domain resolution uses the node's unlock DNS). Domain-addressed
-    /// QUIC (FakeDNS / system proxy) is still resolved via the node's DNS and
-    /// probed per target IP. Set `true` to allow IP-addressed QUIC pass-through.
+    /// Relay QUIC (UDP 443) to IP targets. On by default: QUIC to an IP the
+    /// client resolved is not passed through blindly. Its ClientHello SNI is read
+    /// (GREASE ECH included) and resolved with the node's (unlock) DNS; a flow
+    /// whose SNI resolves elsewhere is re-addressed, and one whose target (e.g. a
+    /// TCP-only unlock SNI proxy) takes no QUIC, matches a proxy rule, or whose
+    /// SNI cannot be read in time gets a Version Negotiation, so the client moves
+    /// to TCP in 1 RTT instead of waiting out its QUIC timeout. Off, every QUIC
+    /// packet to an IP gets that Version Negotiation (HTTP/3 to IPs is disabled).
     #[serde(rename = "AllowQUIC", default = "default_allow_quic")]
     pub allow_quic: bool,
     #[serde(rename = "LimitConfig", default)]
@@ -275,7 +277,7 @@ fn default_device_online_min() -> i64 {
 }
 
 fn default_allow_quic() -> bool {
-    false
+    true
 }
 
 fn default_dns_type() -> String {
@@ -603,10 +605,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn quic_to_ip_is_rejected_unless_turned_on() {
+    fn quic_is_allowed_unless_turned_off() {
+        // Unset keeps the documented default (the SNI-aware QUIC path); an explicit
+        // value always wins, so nodes that set it are unaffected by the default.
         let o: NodeOptions = serde_json::from_str("{}").unwrap();
+        assert!(o.allow_quic);
+        assert!(NodeOptions::default().allow_quic);
+        let o: NodeOptions = serde_json::from_str(r#"{"AllowQUIC": false}"#).unwrap();
         assert!(!o.allow_quic);
-        assert!(!NodeOptions::default().allow_quic);
         let o: NodeOptions = serde_json::from_str(r#"{"AllowQUIC": true}"#).unwrap();
         assert!(o.allow_quic);
     }
