@@ -11,6 +11,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use r2bx_common::config::ApiConfig;
+use r2bx_common::sniffer::BITTORRENT;
 use r2bx_common::types::{
     de_null_default, AnyTlsConfig, DynamicSpeedLimit, Hysteria2Config, IPWatch, NodeInfo,
     DnsRule, NodeRules, PanelCertConfig, ProtocolConfig, RealityExtraConfig, RelayRule, SecurityMode,
@@ -661,6 +662,10 @@ pub fn parse_node_info(node_id: i64, node_type: &str, body: &[u8]) -> Result<Nod
                 "block" => {
                     for m in matches {
                         if let Some(proto) = m.strip_prefix("protocol:") {
+                            // 节点放行 BT 时，审计规则里的 protocol:bittorrent 也不生效
+                            if rules.allow_bt && proto.eq_ignore_ascii_case(BITTORRENT) {
+                                continue;
+                            }
                             rules.protocol.push(proto.to_string());
                         } else {
                             rules
@@ -834,6 +839,19 @@ mod tests {
             assert!(parse_node_info(1, "anytls", body(bad).as_bytes()).is_err());
         }
         assert!(parse_node_info(1, "hysteria2", body("\"ws\"").as_bytes()).is_ok());
+    }
+
+    #[test]
+    fn allow_bt_node_drops_bittorrent_protocol_block_only() {
+        let body = |allow: bool| format!(
+            r#"{{"server_port":443,"allow_bt":{allow},"routes":[{{"id":1,"action":"block","match":["protocol:BitTorrent","protocol:quic","(torrent|xunlei)"]}}]}}"#
+        );
+        let r = parse_node_info(1, "hysteria2", body(true).as_bytes()).unwrap().rules;
+        assert!(r.allow_bt);
+        assert_eq!(r.protocol, vec!["quic".to_string()]);
+        assert_eq!(r.regexp, vec!["(torrent|xunlei)".to_string()]);
+        let r = parse_node_info(1, "hysteria2", body(false).as_bytes()).unwrap().rules;
+        assert_eq!(r.protocol, vec!["BitTorrent".to_string(), "quic".to_string()]);
     }
 
     #[test]
