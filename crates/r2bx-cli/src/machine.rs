@@ -490,11 +490,33 @@ async fn handle_command(
                     }
                 }
             }
+            "egress_probe" => {
+                let raw = cmd.params.get("outbound").and_then(|v| v.as_str()).unwrap_or("");
+                match r2bx_core::egress_probe::probe(raw).await {
+                    Ok(r) => reply(true, egress_probe_json(&r).to_string()),
+                    Err(e) => reply(false, format!("出口无法识别: {e:#}")),
+                }
+            }
             other => {
                 reply(false, format!("不支持的命令: {other}"));
             }
         }
     });
+}
+
+/// Panel side: `IpAddonController::exitProbe`.
+fn egress_probe_json(r: &r2bx_core::egress_probe::ProbeReport) -> Value {
+    let stage = |s: &r2bx_core::egress_probe::Stage| {
+        serde_json::json!({ "ok": s.ok, "ms": s.ms, "error": s.error })
+    };
+    serde_json::json!({
+        "kind": r.kind,
+        "server": r.server,
+        "proxy": stage(&r.proxy),
+        "tunnel": r.tunnel.as_ref().map(stage),
+        "exit_ip": r.exit_ip,
+        "udp": r.udp.as_ref().map(stage),
+    })
 }
 
 fn truncate_tail(s: &str) -> String {
