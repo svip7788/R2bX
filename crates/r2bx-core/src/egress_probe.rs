@@ -194,7 +194,9 @@ async fn fetch_ip(ob: &ParsedOutbound, cfg: &DialConfig, host: &str, port: u16, 
             break;
         }
         resp.extend_from_slice(&buf[..n]);
-        if resp.len() >= 16 * 1024 || ip_in_reply(&resp).is_some() {
+        // Stop early only once the reply is whole: a body cut mid-address
+        // ("203.0.113.9" of "203.0.113.95") would still parse as an IP.
+        if resp.len() >= 16 * 1024 || (reply_complete(&resp) && ip_in_reply(&resp).is_some()) {
             break;
         }
     }
@@ -210,6 +212,27 @@ async fn fetch_ip(ob: &ParsedOutbound, cfg: &DialConfig, host: &str, port: u16, 
         bail!("{host}: {status}");
     }
     ip_in_reply(&resp).ok_or_else(|| anyhow!("{host}: no IP in the reply"))
+}
+
+/// Whether the whole body has arrived: `Content-Length` bytes, the last chunk
+/// of a chunked body, or (no length given) a body ending at a line break.
+fn reply_complete(resp: &[u8]) -> bool {
+    let Some(at) = resp.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return false;
+    };
+    let head = String::from_utf8_lossy(&resp[..at]).to_ascii_lowercase();
+    let body = &resp[at + 4..];
+    let header = |name: &str| {
+        head.lines()
+            .find_map(|l| l.split_once(':').filter(|(k, _)| k.trim() == name).map(|(_, v)| v.trim().to_string()))
+    };
+    if let Some(len) = header("content-length").and_then(|v| v.parse::<usize>().ok()) {
+        return body.len() >= len;
+    }
+    if header("transfer-encoding").is_some_and(|v| v.contains("chunked")) {
+        return body.ends_with(b"0\r\n\r\n");
+    }
+    body.ends_with(b"\n")
 }
 
 /// The first IP address in the body of a complete enough HTTP reply.
@@ -353,6 +376,17 @@ mod tests {
         let s = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let a = s.local_addr().unwrap();
         (s, a)
+    }
+
+    #[test]
+    fn waits_for_the_whole_reply() {
+        assert!(!reply_complete(b"HTTP/1.1 200 OK\r\nContent-Length: 12\r\n\r\n203.0.113.9"));
+        assert!(reply_complete(b"HTTP/1.1 200 OK\r\nContent-Length: 12\r\n\r\n203.0.113.95"));
+        assert!(!reply_complete(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nc\r\n2001:db8::1"));
+        assert!(reply_complete(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nc\r\n2001:db8::1\r\n0\r\n\r\n"));
+        assert!(!reply_complete(b"HTTP/1.1 200 OK\r\n\r\n203.0.113.9"));
+        assert!(reply_complete(b"HTTP/1.1 200 OK\r\n\r\n203.0.113.95\n"));
+        assert!(!reply_complete(b"HTTP/1.1 200 OK\r\nContent-Length: 3"));
     }
 
     #[test]
