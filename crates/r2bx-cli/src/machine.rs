@@ -190,6 +190,11 @@ async fn run_machine_loop(
             _ = pull_tick.tick() => {
                 if ws_handle.is_none() {
                     let (h, rx) = try_connect_ws(&cfg, &client, &direct).await;
+                    if let Some(ws) = h.as_ref() {
+                        for rn in running.values() {
+                            rn.ctrl.attach_machine_ws(ws);
+                        }
+                    }
                     ws_handle = h;
                     ws_rx = rx;
                 }

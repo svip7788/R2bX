@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -10,14 +10,14 @@ use tokio::task::JoinHandle;
 use tracing::{error, info, warn};
 
 use r2bx_common::config::NodeConfig;
-use r2bx_common::limiter::NodeLimiter;
+use r2bx_common::limiter::{NodeLimiter, WsDeviceUpdate};
 use r2bx_common::types::{NodeInfo, UserInfo, UserTraffic};
 use rustc_hash::{FxHashMap, FxHashSet};
 use r2bx_core::Engine;
 use r2bx_panel::client::{to_fx_map, PanelClient, UserListUpdate};
 use r2bx_panel::ws::{
-    spawn_ws_client, WSDevicesData, WSEvent, WSSpeedLimitData, WSSpeedShareData, WSUserDeltaData,
-    WSUsersData, WSHandle,
+    spawn_ws_client, WSDevicesData, WSDevicesDeltaData, WSEvent, WSSpeedLimitData, WSSpeedShareData,
+    WSUserDeltaData, WSUsersData, WSHandle,
 };
 
 pub struct NodeController {
@@ -25,6 +25,9 @@ pub struct NodeController {
     engine: Arc<Engine>,
     shutdown: Arc<Cancel>,
     ws_evt_tx: mpsc::Sender<WSEvent>,
+    // The machine may acquire its socket after this node starts. That handle
+    // and its channels persist across every reconnect of the WS client.
+    machine_ws: Arc<OnceLock<WSHandle>>,
     /// Set when an event for this node had to be dropped; the loop then does a
     /// full HTTP resync on its next pull tick.
     resync: Arc<AtomicBool>,
@@ -88,7 +91,9 @@ impl NodeController {
         let (ws_evt_tx, ws_evt_rx) = mpsc::channel::<WSEvent>(128);
 
         // Standalone mode: optionally establish per-node WebSocket
-        let own_ws = if shared_ws.is_none() {
+        // A machine token cannot authenticate a standalone node socket. If
+        // the machine handshake is late, keep HTTP until attach_machine_ws.
+        let own_ws = if machine_id == 0 && shared_ws.is_none() {
             match client.handshake().await {
                 Ok(hs) if hs.websocket.enabled && !hs.websocket.ws_url.is_empty() => {
                     let (handle, mut rx) =
@@ -111,7 +116,10 @@ impl NodeController {
             None
         };
 
-        let ws_handle = shared_ws.or(own_ws.clone());
+        let machine_ws = Arc::new(OnceLock::new());
+        if let Some(ws) = shared_ws {
+            machine_ws.get_or_init(|| ws);
+        }
         let task = tokio::spawn(run_node_loop(
             tag.clone(),
             cfg,
@@ -119,8 +127,8 @@ impl NodeController {
             info,
             engine.clone(),
             limiter,
-            ws_handle,
             own_ws,
+            machine_ws.clone(),
             ws_evt_rx,
             shutdown.clone(),
             resync.clone(),
@@ -131,9 +139,14 @@ impl NodeController {
             engine,
             shutdown,
             ws_evt_tx,
+            machine_ws,
             resync,
             task,
         })
+    }
+
+    pub fn attach_machine_ws(&self, ws: &WSHandle) {
+        self.machine_ws.get_or_init(|| ws.clone());
     }
 
     /// Deliver a machine-level WS event routed to this node.
@@ -169,13 +182,15 @@ async fn run_node_loop(
     mut cur_info: NodeInfo,
     engine: Arc<Engine>,
     limiter: Arc<NodeLimiter>,
-    ws_handle: Option<WSHandle>,
     own_ws: Option<WSHandle>,
+    machine_ws: Arc<OnceLock<WSHandle>>,
     mut ws_evt_rx: mpsc::Receiver<WSEvent>,
     shutdown: Arc<Cancel>,
     resync: Arc<AtomicBool>,
 ) {
-    let mut seen_ws_overflow = ws_handle.as_ref().map(|w| w.overflow_count()).unwrap_or(0);
+    // Use the same current socket for reports, overflow detection and recovery.
+    let ws_handle = || machine_ws.get().or(own_ws.as_ref());
+    let mut seen_ws_overflow = ws_handle().map(|w| w.overflow_count()).unwrap_or(0);
     let mut push_interval = normalize_interval(cur_info.push_interval, 60);
     let mut pull_interval = normalize_interval(cur_info.pull_interval, 60);
     let mut push_tick = tokio::time::interval(push_interval);
@@ -202,9 +217,11 @@ async fn run_node_loop(
     };
     // The initial user list was fetched just before this loop started.
     let mut user_sync = UserSync { last_poll: Some(Instant::now()), ..UserSync::default() };
+    let mut device_sync = DeviceSync::default();
     let min_report_bytes = (cfg.options.min_report_traffic.max(0) as u64) * 1024;
 
     loop {
+        device_sync.request_if_due(ws_handle(), cfg.api.node_id);
         tokio::select! {
             _ = shutdown.cancelled() => break,
             Some(evt) = ws_evt_rx.recv() => {
@@ -219,6 +236,7 @@ async fn run_node_loop(
                     }
                 }
                 for evt in coalesce_user_deltas(batch) {
+                    let Some(evt) = device_sync.route(&tag, &limiter, evt) else { continue };
                     handle_ws_event(
                         &tag,
                         &mut cfg,
@@ -248,7 +266,7 @@ async fn run_node_loop(
                     &client,
                     &engine,
                     &limiter,
-                    ws_handle.as_ref(),
+                    ws_handle(),
                     min_report_bytes,
                     &mut report,
                     tokio::time::Instant::now() + REPORT_DEADLINE,
@@ -256,14 +274,15 @@ async fn run_node_loop(
                 ).await;
             }
             _ = pull_tick.tick() => {
-                let ws_online = ws_handle.as_ref().map(|w| w.is_connected()).unwrap_or(false);
+                let ws_online = ws_handle().map(|w| w.is_connected()).unwrap_or(false);
                 // A WS event was dropped somewhere (queue overflow): the deltas it
                 // carried are lost for good, so fall back to one full HTTP sync.
-                let ws_overflow = ws_handle.as_ref().map(|w| w.overflow_count()).unwrap_or(0);
+                let ws_overflow = ws_handle().map(|w| w.overflow_count()).unwrap_or(0);
                 let force = resync.swap(false, Ordering::AcqRel) | (ws_overflow != seen_ws_overflow);
                 seen_ws_overflow = ws_overflow;
                 if force {
                     warn!(tag, "WS events were dropped, forcing a full user/config resync");
+                    device_sync.pending |= limiter.invalidate_device_revision();
                     client.reset_node_cache();
                     client.reset_user_ver();
                 }
@@ -288,10 +307,7 @@ async fn run_node_loop(
                 // with it up the list is still polled, just rarely. Without this a
                 // lost `remove` let that user through until the next reconnect.
                 let due = user_sync.last_poll.is_none_or(|t| t.elapsed() >= WS_FALLBACK_POLL);
-                // alivelist is also the only source of `device_ipv4_prefix` (WS
-                // `sync.devices` does not carry it) and of the per-user counts used
-                // once the WS device list goes stale, so poll it on the same slow
-                // cadence while the WebSocket is up.
+                // Keep the HTTP fallback for old panels and stale WS data.
                 let alive_due = !ws_online || force || due;
                 if !ws_online || force || due {
                     let Some(users_res) = or_shutdown(&shutdown, client.get_user_list()).await else { break };
@@ -343,7 +359,7 @@ async fn run_node_loop(
         &client,
         &engine,
         &limiter,
-        ws_handle.as_ref(),
+        ws_handle(),
         0,
         &mut report,
         tokio::time::Instant::now() + std::time::Duration::from_secs(8),
@@ -361,6 +377,75 @@ const WS_BATCH_MAX: usize = 512;
 const VIOLATION_FLUSH: Duration = Duration::from_secs(5);
 /// The panel handles at most this many violation items per request.
 const VIOLATION_BATCH: usize = 200;
+
+/// Per-controller recovery, including machines sharing one socket. Keep no
+/// second copy of the device table. A full received in the same batch cancels
+/// a queued request and a saturated send queue can retry on the next tick.
+#[derive(Default)]
+struct DeviceSync {
+    pending: bool,
+    last_request: Option<Instant>,
+}
+
+impl DeviceSync {
+    fn route(&mut self, tag: &str, limiter: &NodeLimiter, evt: WSEvent) -> Option<WSEvent> {
+        match evt.event.as_str() {
+            "sync.devices" | "sync.devices.delta" => {
+                self.receive(tag, limiter, evt);
+                None
+            }
+            // The WS client queues this before any frames from a new session.
+            // Keep forwarding it for the regular HTTP user and config refresh.
+            "sync.config" if evt.data.is_null() => {
+                limiter.invalidate_device_revision();
+                Some(evt)
+            }
+            _ => Some(evt),
+        }
+    }
+
+    fn receive(&mut self, tag: &str, limiter: &NodeLimiter, evt: WSEvent) {
+        let applied = match evt.event.as_str() {
+            "sync.devices" => WSDevicesData::decode(evt.data).is_some_and(|d| {
+                let update = match d.rev {
+                    Some(rev) => WsDeviceUpdate::Full { rev },
+                    None => WsDeviceUpdate::Legacy,
+                };
+                limiter.update_ws_devices(d.users, d.device_ipv4_prefix, d.excess, update)
+            }),
+            "sync.devices.delta" => WSDevicesDeltaData::decode(evt.data).is_some_and(|d| {
+                limiter.update_ws_devices(
+                    d.users,
+                    d.device_ipv4_prefix,
+                    d.excess,
+                    WsDeviceUpdate::Delta {
+                        base_rev: &d.base_rev,
+                        rev: d.rev,
+                        removed: &d.removed,
+                    },
+                )
+            }),
+            _ => return,
+        };
+        self.pending = !applied;
+        if applied {
+            log_excess_kicks(tag, limiter.enforce_excess());
+        } else {
+            limiter.invalidate_device_revision();
+        }
+    }
+
+    fn request_if_due(&mut self, ws: Option<&WSHandle>, node_id: i64) {
+        const RETRY: Duration = Duration::from_secs(30);
+        if self.pending
+            && self.last_request.is_none_or(|t| t.elapsed() >= RETRY)
+            && ws.is_some_and(|w| w.request_devices(node_id))
+        {
+            self.pending = false;
+            self.last_request = Some(Instant::now());
+        }
+    }
+}
 
 fn log_excess_kicks(tag: &str, kicked: Vec<(i64, usize)>) {
     for (uid, closed) in kicked {
@@ -502,18 +587,6 @@ async fn handle_ws_event(
                     }
                     _ => {}
                 }
-            }
-        }
-        "sync.devices" => {
-            if let Ok(d) = serde_json::from_value::<WSDevicesData>(evt.data) {
-                let mut users_map = rustc_hash::FxHashMap::default();
-                for (k, v) in d.users {
-                    if let Ok(uid) = k.parse::<i64>() {
-                        users_map.insert(uid, v);
-                    }
-                }
-                limiter.update_ws_devices(users_map, d.device_ipv4_prefix, to_fx_map(d.excess));
-                log_excess_kicks(tag, limiter.enforce_excess());
             }
         }
         "speed.limit" => {
@@ -1003,6 +1076,110 @@ mod tests {
             data,
             timestamp: None,
         }
+    }
+
+    /// Generated by Xboard-pro DeviceSync and NodeRegistry with documentation
+    /// addresses: baseline, patch, and the equivalent replacement snapshot.
+    fn device_frames() -> [WSEvent; 3] {
+        let mut frames = include_str!("../tests/fixtures/device-sync.ndjson").lines();
+        std::array::from_fn(|_| serde_json::from_str(frames.next().unwrap()).unwrap())
+    }
+
+    fn device_limiter() -> Arc<NodeLimiter> {
+        let l = NodeLimiter::new(&r2bx_common::config::LimitConfig::default());
+        let users: Vec<_> = (1..=33)
+            .map(|id| UserInfo { device_limit: 1, ..user(id, "test") })
+            .collect();
+        l.sync_users(&users);
+        l
+    }
+
+    fn device_result(l: &Arc<NodeLimiter>, id: i64, ip: &str) -> &'static str {
+        use r2bx_common::limiter::LimitCheck;
+        match l.check_and_register(id, ip.parse().unwrap(), true) {
+            LimitCheck::Rejected(reason) => reason,
+            LimitCheck::Allowed { .. } => "accepted",
+        }
+    }
+
+    #[test]
+    fn php_device_delta_matches_full_and_clears_excess() {
+        for existing in [false, true] {
+            let [full, patch, replacement] = device_frames();
+            let (a, b) = (device_limiter(), device_limiter());
+            let mut sync = DeviceSync::default();
+            sync.receive("a", &a, full);
+            assert_eq!(device_result(&a, 1, "198.51.100.1"), "excess_device");
+            sync.receive("a", &a, patch);
+            assert!(!sync.pending);
+            DeviceSync::default().receive("b", &b, replacement);
+            for uid in 1..=33 {
+                let ip = if existing { format!("192.0.2.{uid}") } else { "198.51.100.1".into() };
+                let expected = if existing || uid == 2 { "accepted" } else { "device_limit" };
+                assert_eq!(device_result(&b, uid, &ip), expected, "full: {uid}");
+                assert_eq!(device_result(&a, uid, &ip), expected, "patch: {uid}");
+            }
+        }
+    }
+
+    #[test]
+    fn device_gaps_require_a_fresh_full_and_requests_are_per_node() {
+        let [full, patch, replacement] = device_frames();
+        let (ws, mut rx) = WSHandle::detached(4);
+        let (a, b) = (device_limiter(), device_limiter());
+        let (mut left, mut right) = (DeviceSync::default(), DeviceSync::default());
+        left.receive("a", &a, full.clone());
+        // Joining late on the same machine cannot reuse another node's baseline.
+        right.receive("b", &b, patch.clone());
+        right.request_if_due(Some(&ws), 2);
+        let mut wrong = patch.clone();
+        wrong.data["base_rev"] = json!("dropped");
+        left.receive("a", &a, wrong);
+        left.request_if_due(Some(&ws), 1);
+        for id in [2, 1] {
+            let req: WSEvent = serde_json::from_str(&rx.try_recv().unwrap()).unwrap();
+            assert_eq!(req.event, "request.devices");
+            assert_eq!(req.data, json!({"node_id":id}));
+        }
+        // A delayed delta with the old base is now invalid, even if it matches.
+        left.receive("a", &a, patch.clone());
+        left.request_if_due(Some(&ws), 1);
+        assert!(left.pending && rx.try_recv().is_err());
+        assert_eq!(device_result(&a, 1, "198.51.100.1"), "excess_device");
+        left.last_request = Some(Instant::now() - Duration::from_secs(30));
+        left.request_if_due(Some(&ws), 1);
+        assert!(rx.try_recv().is_ok());
+        left.receive("a", &a, replacement);
+        assert_eq!(device_result(&a, 1, "198.51.100.1"), "device_limit");
+        right.receive("b", &b, full);
+        right.receive("b", &b, patch);
+        assert!(!left.pending && !right.pending);
+    }
+
+    #[test]
+    fn broken_device_frames_cannot_replace_or_kick_good_state() {
+        let [full, patch, _] = device_frames();
+        let node = device_limiter();
+        let mut sync = DeviceSync::default();
+        for mut bad in [full.clone(), patch.clone()] {
+            sync.receive("n", &node, full.clone());
+            bad.data["users"] = json!({"1":["192.0.2.1"],"broken":[null]});
+            bad.data["excess"] = json!({});
+            sync.receive("n", &node, bad);
+            assert!(sync.pending);
+            assert_eq!(device_result(&node, 1, "198.51.100.1"), "excess_device");
+        }
+        sync.receive("n", &node, full.clone());
+        let reconnect = ev("sync.config", json!(null));
+        assert!(sync.route("n", &node, reconnect).is_some());
+        sync.receive("n", &node, patch.clone());
+        assert!(sync.pending);
+        sync.receive("n", &node, full);
+        sync.receive("n", &node, ev("sync.devices", json!({"users":{}})));
+        assert!(!sync.pending);
+        sync.receive("n", &node, patch);
+        assert!(sync.pending);
+        assert_eq!(device_result(&node, 1, "198.51.100.1"), "accepted");
     }
 
     #[test]

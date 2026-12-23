@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use futures_util::{SinkExt, StreamExt};
+use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::mpsc;
@@ -88,13 +89,72 @@ pub struct WSSpeedShareData {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct WSDevicesData {
+    // Missing users is a broken frame, not a request to erase every device.
+    pub users: FxHashMap<i64, Vec<String>>,
     #[serde(default, deserialize_with = "de_null_default")]
-    pub users: HashMap<String, Vec<String>>,
-    #[serde(default, deserialize_with = "de_null_default")]
-    pub excess: HashMap<i64, Vec<String>>,
+    pub excess: FxHashMap<i64, Vec<String>>,
     /// Device merge prefix; 0 when an older panel does not send it.
     #[serde(default, deserialize_with = "de_null_default")]
     pub device_ipv4_prefix: u8,
+    pub rev: Option<String>,
+}
+
+fn valid_devices(devices: &FxHashMap<i64, Vec<String>>) -> bool {
+    devices.iter().all(|(&uid, ips)| uid > 0 && ips.iter().all(|ip| !ip.trim().is_empty()))
+}
+
+impl WSDevicesData {
+    pub fn decode(data: Value) -> Option<Self> {
+        // Old panels can omit excess and the prefix. A versioned baseline must
+        // be complete before the node can accept patches against it.
+        let versioned = data.get("rev").is_some();
+        if !data.is_object()
+            || data.get("base_rev").is_some()
+            || data.get("removed").is_some()
+            || (versioned && !data.get("excess").is_some_and(Value::is_object))
+        {
+            return None;
+        }
+        let d: Self = serde_json::from_value(data).ok()?;
+        if d.device_ipv4_prefix > 32
+            || (versioned && (d.rev.as_deref()?.trim().is_empty() || d.device_ipv4_prefix < 8))
+            || !valid_devices(&d.users)
+            || !valid_devices(&d.excess)
+        {
+            return None;
+        }
+        Some(d)
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct WSDevicesDeltaData {
+    pub base_rev: String,
+    pub rev: String,
+    pub users: FxHashMap<i64, Vec<String>>,
+    pub removed: Vec<i64>,
+    pub excess: FxHashMap<i64, Vec<String>>,
+    pub device_ipv4_prefix: u8,
+}
+
+impl WSDevicesDeltaData {
+    pub fn decode(data: Value) -> Option<Self> {
+        if !data.is_object() {
+            return None;
+        }
+        let d: Self = serde_json::from_value(data).ok()?;
+        if d.base_rev.trim().is_empty()
+            || d.rev.trim().is_empty()
+            || d.rev == d.base_rev
+            || !(8..=32).contains(&d.device_ipv4_prefix)
+            || !valid_devices(&d.users)
+            || !valid_devices(&d.excess)
+            || d.removed.iter().any(|&uid| uid <= 0 || d.users.contains_key(&uid))
+        {
+            return None;
+        }
+        Some(d)
+    }
 }
 
 #[derive(Clone)]
@@ -167,6 +227,18 @@ impl WSHandle {
             secure: true,
         };
         (handle, out_rx)
+    }
+
+    /// Request a replacement baseline on the socket carrying the node's data.
+    pub fn request_devices(&self, node_id: i64) -> bool {
+        let data = if self.is_machine {
+            serde_json::json!({"node_id": node_id})
+        } else {
+            serde_json::json!({})
+        };
+        self.is_connected()
+            && Self::encode("request.devices", &data)
+                .is_some_and(|text| self.out_tx.try_send(text).is_ok())
     }
 
     /// Report online devices using exact Xboard-pro `report.devices` schema.
@@ -407,12 +479,13 @@ fn build_ws_request(
         pairs.append_pair("token", token);
         if machine_id > 0 {
             pairs.append_pair("machine_id", &machine_id.to_string());
-            pairs.append_pair("caps", "multi");
+            pairs.append_pair("caps", "multi,devices_delta_v1");
             // Lets the panel refuse another core (a leftover V2bX) that connects
             // with the same machine credentials.
             pairs.append_pair("core", "r2bx");
         } else {
             pairs.append_pair("node_id", &node_id.to_string());
+            pairs.append_pair("caps", "devices_delta_v1");
         }
     }
     let mut req = u.as_str().into_client_request()?;
@@ -431,7 +504,119 @@ mod tests {
         let q = req.uri().query().unwrap();
         assert!(req.uri().scheme_str() == Some("wss"));
         assert!(q.contains("machine_id=7") && q.contains("caps=multi") && q.contains("core=r2bx"), "{q}");
+        let caps = |query: &str| {
+            url::form_urlencoded::parse(query.as_bytes())
+                .find(|(key, _)| key == "caps")
+                .unwrap().1.into_owned()
+        };
+        assert_eq!(caps(q), "multi,devices_delta_v1");
         let node = build_ws_request("https://panel.example/ws", "tok", 0, 3).unwrap();
         assert!(!node.uri().query().unwrap().contains("core="));
+        assert_eq!(caps(node.uri().query().unwrap()), "devices_delta_v1");
+    }
+
+    #[test]
+    fn device_request_and_report_use_the_right_socket_shape() {
+        use serde_json::json;
+        let (mut h, mut rx) = WSHandle::detached(2);
+        let devices = HashMap::from([(1, vec!["192.0.2.1".to_owned()])]);
+        for machine in [true, false] {
+            h.is_machine = machine;
+            assert!(h.request_devices(4));
+            h.send_device_report(4, &devices);
+            assert!(!h.request_devices(4), "queue full");
+            let req: Value = serde_json::from_str(&rx.try_recv().unwrap()).unwrap();
+            let report: Value = serde_json::from_str(&rx.try_recv().unwrap()).unwrap();
+            assert_eq!(req["event"], "request.devices");
+            assert_eq!(report["event"], "report.devices");
+            if machine {
+                assert_eq!(req["data"], json!({"node_id":4}));
+                assert_eq!(report["data"], json!({"node_id":4, "devices":devices}));
+            } else {
+                assert_eq!(req["data"], json!({}));
+                assert_eq!(report["data"], json!(devices));
+            }
+        }
+        h.connected.store(false, Ordering::Relaxed);
+        assert!(!h.request_devices(4));
+    }
+
+    #[tokio::test]
+    async fn machine_reconnect_resets_before_next_frame_and_reuses_device_handle() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}/ws", listener.local_addr().unwrap());
+        let (handle, mut rx) = spawn_ws_client(url, "test".into(), 7, 0);
+        let ws = handle.clone();
+        let roundtrip = async {
+            for attempt in 0..2 {
+                let (tcp, _) = listener.accept().await.unwrap();
+                let mut peer = tokio_tungstenite::accept_async(tcp).await.unwrap();
+                peer.send(Message::Text(r#"{"event":"sync.devices","data":{}}"#.into()))
+                    .await.unwrap();
+                if attempt == 1 {
+                    let reset = rx.recv().await.unwrap();
+                    assert_eq!(reset.event, "sync.config");
+                    assert!(reset.data.is_null());
+                }
+                assert_eq!(rx.recv().await.unwrap().event, "sync.devices");
+                assert!(ws.request_devices(42));
+                let msg = peer.next().await.unwrap().unwrap();
+                let req: WSEvent = serde_json::from_str(msg.to_text().unwrap()).unwrap();
+                assert_eq!(req.event, "request.devices");
+                assert_eq!(req.data["node_id"], 42);
+                peer.close(None).await.unwrap();
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(12), roundtrip).await.unwrap();
+        handle.close();
+    }
+
+    #[test]
+    fn device_decoders_distinguish_empty_legacy_and_broken_frames() {
+        use serde_json::json;
+        let legacy = WSDevicesData::decode(json!({"users":{}})).unwrap();
+        assert!(legacy.rev.is_none() && legacy.excess.is_empty());
+        let full = json!({"users":{}, "rev":"1", "excess":{}, "device_ipv4_prefix":32});
+        assert!(WSDevicesData::decode(full.clone()).is_some());
+        for key in ["users", "excess", "device_ipv4_prefix"] {
+            let mut broken = full.clone();
+            broken.as_object_mut().unwrap().remove(key);
+            assert!(WSDevicesData::decode(broken).is_none());
+        }
+        for rev in [Value::Null, json!(" "), json!(5)] {
+            let mut broken = full.clone();
+            broken["rev"] = rev;
+            assert!(WSDevicesData::decode(broken).is_none());
+        }
+        for (key, bad) in [
+            ("base_rev", json!("b")), ("removed", json!([])),
+            ("device_ipv4_prefix", json!(7)), ("device_ipv4_prefix", json!(33)),
+            ("users", json!({"1":[""]})), ("excess", json!({"1":[" "]})),
+        ] {
+            let mut broken = full.clone();
+            broken[key] = bad;
+            assert!(WSDevicesData::decode(broken).is_none(), "{key}");
+        }
+        let delta = json!({
+            "users":{"1":["192.0.2.1"]}, "removed":[2], "excess":{},
+            "device_ipv4_prefix":32, "base_rev":"1", "rev":"2"
+        });
+        assert!(WSDevicesDeltaData::decode(delta.clone()).is_some());
+        for key in delta.as_object().unwrap().keys() {
+            let mut broken = delta.clone();
+            broken.as_object_mut().unwrap().remove(key);
+            assert!(WSDevicesDeltaData::decode(broken).is_none());
+        }
+        for (key, bad) in [
+            ("removed", json!([1])), ("removed", json!(["2"])), ("removed", json!([-1])),
+            ("users", json!({"bad":[]})), ("excess", json!([])), ("device_ipv4_prefix", json!(33)),
+            ("device_ipv4_prefix", json!(7)), ("users", json!({"1":[""]})),
+            ("excess", json!({"1":[" "]})),
+            ("rev", json!("")), ("base_rev", json!(" ")),
+        ] {
+            let mut broken = delta.clone();
+            broken[key] = bad;
+            assert!(WSDevicesDeltaData::decode(broken).is_none(), "{key}");
+        }
     }
 }

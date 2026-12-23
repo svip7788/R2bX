@@ -242,10 +242,18 @@ struct RulesSnapshot {
     dns_rules: Vec<CompiledRelayRule>,
 }
 
+/// Each node owns one device map. Only versioned snapshots can be patched.
+pub enum WsDeviceUpdate<'a> {
+    Legacy,
+    Full { rev: String },
+    Delta { base_rev: &'a str, rev: String, removed: &'a [i64] },
+}
+
 struct AliveState {
     alive_count: FxHashMap<i64, usize>,
     alive_ips: Option<FxHashMap<i64, Vec<String>>>,
     alive_ips_at: Option<Instant>,
+    device_rev: Option<String>,
     ipv4_prefix: u8,
     excess: FxHashMap<i64, HashSet<String>>,
     /// When `excess` was received. The panel only re-judges a node after that
@@ -260,6 +268,7 @@ impl Default for AliveState {
             alive_count: FxHashMap::default(),
             alive_ips: None,
             alive_ips_at: None,
+            device_rev: None,
             ipv4_prefix: 0,
             excess: FxHashMap::default(),
             excess_at: None,
@@ -790,6 +799,12 @@ impl NodeLimiter {
         let mut alive = self.alive.write();
         alive.alive_count = counts;
         if ipv4_prefix > 0 {
+            if ipv4_prefix != alive.ipv4_prefix && alive.device_rev.is_some() {
+                // HTTP may learn of a prefix change before WS. Old keys are
+                // incompatible with the new grouping, so use HTTP until a full.
+                alive.device_rev = None;
+                alive.alive_ips_at = None;
+            }
             alive.ipv4_prefix = ipv4_prefix;
         }
         alive.excess = excess
@@ -799,23 +814,71 @@ impl NodeLimiter {
         alive.excess_at = Some(Instant::now());
     }
 
+    /// Preserve the last good table and its original expiry on a gap. Only a
+    /// new full snapshot can make this node eligible for patches again.
+    pub fn invalidate_device_revision(&self) -> bool {
+        self.alive.write().device_rev.take().is_some()
+    }
+
     pub fn update_ws_devices(
         &self,
         users: FxHashMap<i64, Vec<String>>,
         ipv4_prefix: u8,
         excess: FxHashMap<i64, Vec<String>>,
-    ) {
-        let mut alive = self.alive.write();
-        if ipv4_prefix > 0 {
-            alive.ipv4_prefix = ipv4_prefix;
-        }
-        alive.alive_ips = Some(users);
-        alive.alive_ips_at = Some(Instant::now());
-        alive.excess = excess
+        update: WsDeviceUpdate<'_>,
+    ) -> bool {
+        let excess = excess
             .into_iter()
             .map(|(k, v)| (k, v.into_iter().collect()))
             .collect();
-        alive.excess_at = Some(Instant::now());
+        let mut alive = self.alive.write();
+        let now = Instant::now();
+        let mut old_users = None;
+        let mut old_counts = None;
+        match update {
+            WsDeviceUpdate::Delta { base_rev, rev, removed } => {
+                if alive.device_rev.as_deref() != Some(base_rev)
+                    || ipv4_prefix != alive.ipv4_prefix
+                    || !alive.alive_ips_at.is_some_and(|t| now.duration_since(t) < ALIVE_IPS_MAX_AGE)
+                {
+                    return false;
+                }
+                let AliveState { alive_ips: Some(ips), alive_count, .. } = &mut *alive else {
+                    return false;
+                };
+                // Supersede only the affected HTTP counts. A newer HTTP poll
+                // may have supplied useful fallback counts for other users.
+                for uid in removed {
+                    ips.remove(uid);
+                    alive_count.remove(uid);
+                }
+                for (uid, devices) in users {
+                    ips.insert(uid, devices);
+                    alive_count.remove(&uid);
+                }
+                alive.device_rev = Some(rev);
+            }
+            full => {
+                if ipv4_prefix > 0 {
+                    alive.ipv4_prefix = ipv4_prefix;
+                }
+                old_users = alive.alive_ips.replace(users);
+                alive.device_rev = if let WsDeviceUpdate::Full { rev } = full {
+                    // A missing UID on a new baseline also means offline.
+                    old_counts = Some(std::mem::take(&mut alive.alive_count));
+                    Some(rev)
+                } else {
+                    None
+                };
+            }
+        }
+        let old_excess = std::mem::replace(&mut alive.excess, excess);
+        alive.alive_ips_at = Some(now);
+        alive.excess_at = Some(now);
+        drop(alive);
+        // Destruction of a large replaced map must not block new admissions.
+        drop((old_users, old_counts, old_excess));
+        true
     }
 
     /// Apply the panel's current excess verdict: close the excess devices' live
@@ -1568,6 +1631,83 @@ mod tests {
         assert_eq!(v[0].target, "8.138.80.41");
         assert_eq!(v[1].target, "203.0.113.55");
         assert_eq!(v[2].target, "api.ip.sb");
+    }
+
+    #[test]
+    fn versioned_device_updates_retire_only_superseded_http_counts() {
+        let l = NodeLimiter::new(&LimitConfig::default());
+        let counts = || [(1, 2), (2, 2), (3, 2), (4, 1)].into_iter().collect();
+        l.update_alive_counts(counts(), 32, FxHashMap::default());
+        l.update_ws_devices(
+            FxHashMap::default(), 0, FxHashMap::default(), WsDeviceUpdate::Legacy,
+        );
+        assert_eq!(l.alive.read().alive_count, counts(), "old panel retains HTTP fallback");
+        let users = [
+            (1, vec!["192.0.2.1".into(), "192.0.2.2".into()]),
+            (2, vec!["192.0.2.2".into()]),
+            (3, vec!["192.0.2.3".into()]),
+        ].into_iter().collect();
+        assert!(l.update_ws_devices(
+            users, 32, FxHashMap::default(), WsDeviceUpdate::Full { rev: "a".into() },
+        ));
+        assert!(l.alive.read().alive_count.is_empty());
+        l.update_alive_counts(counts(), 32, FxHashMap::default());
+        let old_ptr = l.alive.read().alive_ips.as_ref().unwrap()[&3][0].as_ptr();
+        assert!(l.update_ws_devices(
+            [(1, vec!["192.0.2.4".into()])].into_iter().collect(),
+            32,
+            [(1, vec!["192.0.2.4".into()])].into_iter().collect(),
+            WsDeviceUpdate::Delta { base_rev: "a", rev: "b".into(), removed: &[2] },
+        ));
+        {
+            let alive = l.alive.read();
+            let users = alive.alive_ips.as_ref().unwrap();
+            assert_eq!(alive.device_rev.as_deref(), Some("b"));
+            assert_eq!(users.len(), 2);
+            assert_eq!(users[&1], ["192.0.2.4"]);
+            assert_eq!(users[&3][0].as_ptr(), old_ptr, "untouched devices stay allocated");
+            assert_eq!(alive.alive_count, [(3, 2), (4, 1)].into_iter().collect());
+            assert!(alive.excess[&1].contains("192.0.2.4"));
+        }
+        // A later HTTP poll may legitimately supply a new count for user 2.
+        l.update_alive_counts(counts(), 32, FxHashMap::default());
+        assert_eq!(l.alive.read().alive_count, counts());
+    }
+
+    #[test]
+    fn device_delta_rejects_prefix_change_and_stale_baseline_without_refreshing() {
+        let l = NodeLimiter::new(&LimitConfig::default());
+        let full = || {
+            l.update_ws_devices(
+                [(1, vec!["192.0.2.1".into()])].into_iter().collect(),
+                32,
+                [(1, vec!["192.0.2.2".into()])].into_iter().collect(),
+                WsDeviceUpdate::Full { rev: "a".into() },
+            )
+        };
+        let patch = |prefix| {
+            l.update_ws_devices(
+                FxHashMap::default(), prefix, FxHashMap::default(),
+                WsDeviceUpdate::Delta { base_rev: "a", rev: "b".into(), removed: &[1] },
+            )
+        };
+        assert!(full());
+        let time = l.alive.read().alive_ips_at;
+        assert!(!patch(24));
+        {
+            let alive = l.alive.read();
+            assert_eq!(alive.ipv4_prefix, 32);
+            assert_eq!(alive.alive_ips_at, time);
+            assert_eq!(alive.excess_at, time);
+            assert!(alive.excess[&1].contains("192.0.2.2"));
+            assert!(alive.alive_ips.as_ref().unwrap().contains_key(&1));
+        }
+        l.alive.write().alive_ips_at = Some(Instant::now() - ALIVE_IPS_MAX_AGE);
+        assert!(!patch(32));
+        assert!(full());
+        l.update_alive_counts(FxHashMap::default(), 24, FxHashMap::default());
+        assert!(!patch(24), "HTTP prefix changes cannot rebase a WS patch");
+        assert!(l.alive.read().alive_ips_at.is_none());
     }
 
     #[test]
