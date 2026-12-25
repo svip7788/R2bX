@@ -28,12 +28,47 @@ const MAX_SCAN_TARGETS_PER_USER: usize = 1024;
 const RECENT_ALERTS_CAP: usize = 200;
 /// Only count low-downlink TCP connections as scan probes (normal browsing downloads > 4 KB).
 const SCAN_PROBE_MAX_DOWN_BYTES: u64 = 4096;
+/// Single-IP TCP port scan threshold (e.g. nmap probing >= 100 distinct ports on one IP in window).
+const SINGLE_IP_PORT_SCAN_THRESHOLD: u64 = 100;
 /// Average downlink per connection >= 64 KB indicates media/video streaming, not a CC flood.
 const CC_MAX_AVG_DOWN_PER_CONN: u64 = 64 * 1024;
-/// Sustained UDP-only upload threshold (100 MB in window with up > down * 5) catches UDP floods.
-const UDP_FLOOD_MIN_UP_BYTES: u64 = 100 * 1024 * 1024;
-/// TCP upload spike requires >= 50 connections so single-stream file/video backups don't false-fire.
-const TCP_FLOOD_MIN_CONNS: u64 = 50;
+/// Sustained UDP-only upload threshold (300 MB in 60s ≈ 40 Mbps pure upload) avoids WebRTC/OBS/game calls.
+const UDP_FLOOD_MIN_UP_BYTES: u64 = 300 * 1024 * 1024;
+/// TCP upload flood requires >= 100 connections so normal multi-part cloud backups don't false-fire.
+const TCP_FLOOD_MIN_CONNS: u64 = 100;
+
+/// Ports commonly targeted by masscan/zmap/brute-force scans that generate ISP/DC abuse notices.
+/// Excludes ephemeral high ports (>1024) used by BitTorrent/IPFS/P2P unless known abuse-prone services.
+fn is_scan_service_port(port: u16) -> bool {
+    port <= 1024
+        || matches!(
+            port,
+            1433 | 1521
+                | 2082
+                | 2083
+                | 2222
+                | 2375
+                | 2376
+                | 3128
+                | 3306
+                | 3389
+                | 5432
+                | 5900
+                | 5901
+                | 6379
+                | 7001
+                | 8000
+                | 8080
+                | 8081
+                | 8443
+                | 8888
+                | 9000
+                | 9200
+                | 9300
+                | 11211
+                | 27017
+        )
+}
 
 /// Public DNS resolvers & ports that generate normal high-frequency lookups across every user.
 pub(crate) fn is_public_dns(host: &str, target_ip: Option<IpAddr>, port: u16) -> bool {
@@ -127,24 +162,45 @@ fn is_major_benign_target(host: &str, target_ip: Option<IpAddr>) -> bool {
         "github.com",
         "githubusercontent.com",
         "amazonaws.com",
+        "aliyuncs.com",
+        "myqcloud.com",
+        "tencent-cloud.net",
+        "r2.cloudflarestorage.com",
+        "backblazeb2.com",
+        "wasabisys.com",
+        "dropbox.com",
+        "mega.nz",
+        "box.com",
         "openai.com",
         "chatgpt.com",
+        "anthropic.com",
+        "claude.ai",
+        "cursor.com",
+        "cursor.sh",
         "tiktok.com",
         "tiktokcdn.com",
         "tiktokv.com",
         "instagram.com",
         "cdninstagram.com",
         "fbcdn.net",
+        "facebook.com",
         "whatsapp.net",
         "telegram.org",
         "discord.com",
         "discordapp.com",
+        "zoom.us",
+        "twitch.tv",
+        "netflix.com",
+        "nflxvideo.net",
+        "spotify.com",
         "douyinvod.com",
         "douyinstatic.com",
         "zjcdn.com",
         "byteoversea.com",
         "bilibili.com",
         "bilivideo.com",
+        "qq.com",
+        "wechat.com",
     ];
     let h = host.trim().trim_end_matches('.').to_ascii_lowercase();
     if !h.is_empty()
@@ -231,10 +287,12 @@ struct CooldownKey {
 
 #[derive(Default)]
 struct Bucket {
-    /// `(conns, down_bytes)` per `(site, uid, target)` for non-benign CC evaluation.
+    /// `(conns, down_bytes)` per `(site, uid, target)` for non-benign TCP CC evaluation.
     cc: FxHashMap<CcKey, (u64, u64)>,
-    /// Distinct TCP low-downlink `(target, port)` probes per `(site, uid)`.
-    scan: FxHashMap<UserKey, FxHashSet<(String, u16)>>,
+    /// Distinct TCP low-downlink `(target, port)` on service ports (catches subnet/masscan sweeps, ignores P2P high ports).
+    scan_sweep: FxHashMap<UserKey, FxHashSet<(String, u16)>>,
+    /// Distinct TCP low-downlink ports against the SAME target IP/host (catches nmap single-host port scans).
+    scan_host: FxHashMap<CcKey, FxHashSet<u16>>,
     /// `(tcp_up, tcp_down, tcp_conns, udp_up, udp_down)` for non-benign upload flood detection.
     traffic: FxHashMap<UserKey, (u64, u64, u64, u64, u64)>,
 }
@@ -317,6 +375,7 @@ impl AnomalyDetector {
 
             // Track keys touched by this batch so we only aggregate touched keys.
             let mut touched_cc: FxHashMap<CcKey, &AuditRecord> = FxHashMap::default();
+            let mut touched_host_scan: FxHashMap<CcKey, &AuditRecord> = FxHashMap::default();
             let mut touched_users: FxHashMap<UserKey, &AuditRecord> = FxHashMap::default();
 
             for r in records {
@@ -329,7 +388,8 @@ impl AnomalyDetector {
                 } else {
                     r.target_ip.map(|ip| ip.to_string()).unwrap_or_default()
                 };
-                if !benign && !target_label.is_empty() {
+                // CC flood: TCP-only against non-benign targets (UDP floods are handled by up_spike)
+                if r.net == NET_TCP && !benign && !target_label.is_empty() {
                     let cc_key = CcKey {
                         site: r.site.clone(),
                         uid: r.uid,
@@ -349,22 +409,41 @@ impl AnomalyDetector {
                     uid: r.uid,
                 };
                 let b = &mut st.buckets[cur];
-                // Port/IP scan: TCP-only + low downlink (ignores Steam/game UDP probes & video P2P)
+                // Port/IP scan: TCP-only + low downlink (<=4KB)
+                // 1) Sweep across many IPs on abuse-prone service ports (ignores BT/IPFS/P2P high ports)
+                // 2) Single-target port scan across many distinct ports on the SAME IP/host (nmap)
                 if self.cfg.scan_target_threshold > 0
                     && r.net == NET_TCP
                     && r.down <= SCAN_PROBE_MAX_DOWN_BYTES
                     && !benign
-                    && (b.scan.len() < MAX_SCAN_USERS || b.scan.contains_key(&ukey))
                 {
-                    let set = b.scan.entry(ukey.clone()).or_default();
-                    if set.len() < MAX_SCAN_TARGETS_PER_USER {
-                        let dest_key = r
-                            .target_ip
-                            .map(|ip| ip.to_string())
-                            .unwrap_or_else(|| r.host.clone());
-                        set.insert((dest_key, r.port));
+                    let dest_key = r
+                        .target_ip
+                        .map(|ip| ip.to_string())
+                        .unwrap_or_else(|| r.host.clone());
+                    if !dest_key.is_empty() {
+                        if is_scan_service_port(r.port)
+                            && (b.scan_sweep.len() < MAX_SCAN_USERS || b.scan_sweep.contains_key(&ukey))
+                        {
+                            let set = b.scan_sweep.entry(ukey.clone()).or_default();
+                            if set.len() < MAX_SCAN_TARGETS_PER_USER {
+                                set.insert((dest_key.clone(), r.port));
+                            }
+                            touched_users.entry(ukey.clone()).or_insert(r);
+                        }
+                        let hk = CcKey {
+                            site: r.site.clone(),
+                            uid: r.uid,
+                            target: dest_key,
+                        };
+                        if b.scan_host.len() < MAX_CC_KEYS || b.scan_host.contains_key(&hk) {
+                            let pset = b.scan_host.entry(hk.clone()).or_default();
+                            if pset.len() < MAX_SCAN_TARGETS_PER_USER {
+                                pset.insert(r.port);
+                            }
+                            touched_host_scan.entry(hk).or_insert(r);
+                        }
                     }
-                    touched_users.entry(ukey.clone()).or_insert(r);
                 }
                 if self.cfg.up_spike_bytes > 0
                     && !benign
@@ -427,12 +506,62 @@ impl AnomalyDetector {
                 }
             }
 
-            // Evaluate TCP Port/IP scan and upload flood rules
+            // Evaluate single-target TCP port scan (nmap-style many ports on one host)
+            if self.cfg.scan_target_threshold > 0 {
+                let single_ip_thresh = self.cfg.scan_target_threshold.min(SINGLE_IP_PORT_SCAN_THRESHOLD);
+                for (hk, sample) in touched_host_scan {
+                    let mut ports: FxHashSet<u16> = FxHashSet::default();
+                    for b in &st.buckets {
+                        if let Some(pset) = b.scan_host.get(&hk) {
+                            for &p in pset {
+                                ports.insert(p);
+                                if ports.len() as u64 >= single_ip_thresh {
+                                    break;
+                                }
+                            }
+                        }
+                        if ports.len() as u64 >= single_ip_thresh {
+                            break;
+                        }
+                    }
+                    let count = ports.len() as u64;
+                    if count >= single_ip_thresh {
+                        let ck = CooldownKey {
+                            rule: "port_scan",
+                            site: hk.site.clone(),
+                            uid: hk.uid,
+                            target: String::new(),
+                        };
+                        if st.cooldowns.get(&ck).is_none_or(|exp| *exp <= now) {
+                            st.cooldowns.insert(ck, now + cooldown);
+                            fired.push(AnomalyRow {
+                                detected_at_ms: ts_ms,
+                                rule: "port_scan",
+                                site: hk.site.to_string(),
+                                node_id: sample.node_id,
+                                uid: hk.uid,
+                                client_ip: Some(sample.client_ip),
+                                target_ip: sample.target_ip,
+                                host: sample.host.clone(),
+                                port: sample.port,
+                                metric_val: count,
+                                window_sec,
+                                detail: format!(
+                                    "{}s 内对单目标 {} 探测超过 {} 个不同 TCP 端口（疑似端口扫描）",
+                                    window_sec, hk.target, count
+                                ),
+                            });
+                        }
+                    }
+                }
+            }
+
+            // Evaluate TCP service-port sweep scan and upload flood rules
             for (uk, sample) in touched_users {
                 if self.cfg.scan_target_threshold > 0 {
                     let mut merged: FxHashSet<&(String, u16)> = FxHashSet::default();
                     for b in &st.buckets {
-                        if let Some(set) = b.scan.get(&uk) {
+                        if let Some(set) = b.scan_sweep.get(&uk) {
                             for item in set {
                                 merged.insert(item);
                                 if merged.len() as u64 >= self.cfg.scan_target_threshold {
@@ -467,7 +596,7 @@ impl AnomalyDetector {
                                 metric_val: count,
                                 window_sec,
                                 detail: format!(
-                                    "{}s 内发起超过 {} 个不同 TCP 探测目标/端口（疑似扫描）",
+                                    "{}s 内扫过超过 {} 个不同服务端口目标（疑似批量扫描）",
                                     window_sec, count
                                 ),
                             });
@@ -489,10 +618,10 @@ impl AnomalyDetector {
                     }
                     let udp_threshold = self.cfg.up_spike_bytes.min(UDP_FLOOD_MIN_UP_BYTES);
                     let is_udp_flood =
-                        udp_up >= udp_threshold && udp_up > udp_down.saturating_mul(5);
+                        udp_up >= udp_threshold && udp_up > udp_down.saturating_mul(8);
                     let is_tcp_flood = tcp_up >= self.cfg.up_spike_bytes
                         && tcp_conns >= TCP_FLOOD_MIN_CONNS
-                        && tcp_up > tcp_down.saturating_mul(5);
+                        && tcp_up > tcp_down.saturating_mul(8);
                     if is_udp_flood || is_tcp_flood {
                         let ck = CooldownKey {
                             rule: "up_spike",
@@ -645,10 +774,31 @@ mod tests {
         // Second burst within cooldown does not duplicate
         assert_eq!(det.observe(&[make_rec(10, "victim.com", 443, 60, 100)]), 0);
 
-        // Trigger TCP port scan (5 distinct ports, low downlink)
+        // Trigger TCP port scan (5 distinct ports on same target, low downlink)
         let scan: Vec<_> = (80..85).map(|p| make_rec(20, "scan.test", p, 1, 10)).collect();
         assert_eq!(det.observe(&scan), 1);
         assert_eq!(rx.try_recv().unwrap().rule, "port_scan");
+
+        // Trigger TCP subnet sweep across 5 distinct IPs on SSH port 22
+        let sweep: Vec<_> = (1..=5)
+            .map(|i| {
+                let mut r = make_rec(21, "", 22, 1, 10);
+                r.target_ip = Some(format!("203.0.113.{i}").parse().unwrap());
+                r
+            })
+            .collect();
+        assert_eq!(det.observe(&sweep), 1);
+        assert_eq!(rx.try_recv().unwrap().rule, "port_scan");
+
+        // P2P / IPFS peers on high port 4001 across distinct IPs must NOT trigger sweep scan
+        let ipfs: Vec<_> = (10..20)
+            .map(|i| {
+                let mut r = make_rec(22, "", 4001, 1, 10);
+                r.target_ip = Some(format!("198.51.100.{i}").parse().unwrap());
+                r
+            })
+            .collect();
+        assert_eq!(det.observe(&ipfs), 0);
 
         // Trigger up_spike via UDP flood
         let mut udp_flood = make_rec(30, "203.0.113.55", 9999, 1, 2000);

@@ -758,20 +758,6 @@ impl ClickHouseClient {
              GROUP BY hour
              ORDER BY hour ASC"
         );
-        let top_users_sql = format!(
-            "SELECT
-                site,
-                uid,
-                toUInt64(sum(rows)) AS rows,
-                toUInt64(sum(conns)) AS conns,
-                toUInt64(sum(up)) AS up,
-                toUInt64(sum(down)) AS down
-             FROM {db}.user_hourly
-             WHERE hour >= toStartOfHour(now() - INTERVAL {{hours:UInt32}} HOUR){site_cond}
-             GROUP BY site, uid
-             ORDER BY conns DESC, up DESC
-             LIMIT 60"
-        );
         let user_alerts_sql = format!(
             "SELECT
                 site,
@@ -804,112 +790,92 @@ impl ClickHouseClient {
             if site_cond.is_empty() { "" } else { " AND t.site = {site:String}" }
         );
 
-        let (ov_rows, hourly_series, top_users, user_alerts, top_targets, db_anomalies, sites) = tokio::try_join!(
+        let (ov_rows, hourly_series, user_alerts, top_targets, db_anomalies, sites) = tokio::try_join!(
             self.query_rows::<OverviewRow>(&overview_sql, &params),
             self.query_rows::<HourlyPoint>(&series_sql, &params),
-            self.query_rows::<UserHourlyAgg>(&top_users_sql, &params),
             self.query_rows::<UserAlertAgg>(&user_alerts_sql, &params),
             self.query_rows::<TopTargetItem>(&top_targets_sql, &params),
             self.query_anomalies(hours, site, 50),
             async { Ok(self.list_sites().await) }
         )?;
 
-        // Merge user traffic metrics + anomaly alerts into one crystal-clear risk leaderboard.
-        let mut by_user: std::collections::HashMap<(String, u32), SuspiciousUser> =
-            std::collections::HashMap::new();
+        // Enrich only alerted users with exact traffic stats from user_hourly (zero blind guesses).
+        let hourly_by_user: std::collections::HashMap<(String, u32), UserHourlyAgg> =
+            if user_alerts.is_empty() {
+                std::collections::HashMap::new()
+            } else {
+                let uid_list = user_alerts
+                    .iter()
+                    .map(|a| a.uid.to_string())
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let alert_users_sql = format!(
+                    "SELECT
+                        site,
+                        uid,
+                        toUInt64(sum(rows)) AS rows,
+                        toUInt64(sum(conns)) AS conns,
+                        toUInt64(sum(up)) AS up,
+                        toUInt64(sum(down)) AS down
+                     FROM {db}.user_hourly
+                     WHERE hour >= toStartOfHour(now() - INTERVAL {{hours:UInt32}} HOUR){site_cond}
+                       AND uid IN ({uid_list})
+                     GROUP BY site, uid"
+                );
+                self.query_rows::<UserHourlyAgg>(&alert_users_sql, &params)
+                    .await
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|u| ((u.site.clone(), u.uid), u))
+                    .collect()
+            };
 
-        for u in top_users {
-            let total = u.up.saturating_add(u.down);
+        let mut suspicious_users: Vec<SuspiciousUser> = Vec::with_capacity(user_alerts.len());
+        for a in user_alerts {
+            let stats = hourly_by_user.get(&(a.site.clone(), a.uid));
+            let (rows, conns, up, down) = stats
+                .map(|s| (s.rows, s.conns, s.up, s.down))
+                .unwrap_or((0, 0, 0, 0));
+            let total = up.saturating_add(down);
             let up_ratio = if total > 0 {
-                (u.up as f64) / (total as f64)
+                (((up as f64) / (total as f64)) * 1000.0).round() / 1000.0
             } else {
                 0.0
             };
-            let mut score: u32 = 0;
             let mut reasons: Vec<String> = Vec::new();
-            let conn_per_hr = u.conns / (hours as u64).max(1);
-            if conn_per_hr >= 40_000 {
-                score += 65;
-                reasons.push(format!("超高频连接 ({}/时)", conn_per_hr));
-            } else if conn_per_hr >= 20_000 {
-                score += 35;
-                reasons.push(format!("高频连接 ({}/时)", conn_per_hr));
-            }
-            if u.conns > u.rows.saturating_mul(3) && u.conns >= 3_000 {
-                score += 55;
-                reasons.push("触发节点 CC 突发折叠".into());
-            }
-            if u.up >= 5 * 1024 * 1024 * 1024 && up_ratio >= 0.85 {
-                score += 50;
-                reasons.push(format!("持续极端高上行占比 ({:.0}%)", up_ratio * 100.0));
-            }
-            by_user.insert(
-                (u.site.clone(), u.uid),
-                SuspiciousUser {
-                    site: u.site,
-                    uid: u.uid,
-                    risk_level: level_for(score),
-                    risk_score: score,
-                    reasons,
-                    alert_count: 0,
-                    conns: u.conns,
-                    rows: u.rows,
-                    up: u.up,
-                    down: u.down,
-                    up_ratio: (up_ratio * 1000.0).round() / 1000.0,
-                    last_alert_ms: None,
-                    sample_detail: String::new(),
-                },
-            );
-        }
-
-        for a in user_alerts {
-            let entry = by_user
-                .entry((a.site.clone(), a.uid))
-                .or_insert_with(|| SuspiciousUser {
-                    site: a.site,
-                    uid: a.uid,
-                    risk_level: "high",
-                    risk_score: 0,
-                    reasons: Vec::new(),
-                    alert_count: 0,
-                    conns: 0,
-                    rows: 0,
-                    up: 0,
-                    down: 0,
-                    up_ratio: 0.0,
-                    last_alert_ms: None,
-                    sample_detail: String::new(),
-                });
-            entry.alert_count += a.alert_count;
-            entry.last_alert_ms = Some(a.last_alert_ms);
-            entry.sample_detail = a.sample_detail;
             for r in &a.rules {
                 let label = match r.as_str() {
                     "cc_flood" => "CC 攻击告警",
                     "port_scan" => "TCP 端口扫描告警",
-                    "up_spike" => "异常上行发包告警",
+                    "up_spike" => "异常发包告警",
                     other => other,
                 };
-                if !entry.reasons.iter().any(|x| x == label) {
-                    entry.reasons.push(label.to_string());
+                if !reasons.iter().any(|x| x == label) {
+                    reasons.push(label.to_string());
                 }
             }
-            entry.risk_score = entry
-                .risk_score
-                .saturating_add(70 + (a.alert_count.min(30) as u32));
-            entry.risk_level = level_for(entry.risk_score);
+            let risk_score = 70u32.saturating_add(a.alert_count.min(30) as u32);
+            suspicious_users.push(SuspiciousUser {
+                site: a.site,
+                uid: a.uid,
+                risk_level: level_for(risk_score),
+                risk_score,
+                reasons,
+                alert_count: a.alert_count,
+                conns,
+                rows,
+                up,
+                down,
+                up_ratio,
+                last_alert_ms: Some(a.last_alert_ms),
+                sample_detail: a.sample_detail,
+            });
         }
 
-        let mut suspicious_users: Vec<SuspiciousUser> = by_user
-            .into_values()
-            .filter(|u| u.risk_score > 0 || u.alert_count > 0)
-            .collect();
         suspicious_users.sort_by(|a, b| {
-            b.risk_score
-                .cmp(&a.risk_score)
-                .then(b.alert_count.cmp(&a.alert_count))
-                .then(b.conns.cmp(&a.conns))
+            b.alert_count
+                .cmp(&a.alert_count)
+                .then(b.last_alert_ms.cmp(&a.last_alert_ms))
         });
         suspicious_users.truncate(30);
 
