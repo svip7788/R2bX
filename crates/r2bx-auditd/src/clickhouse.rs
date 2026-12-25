@@ -21,6 +21,8 @@ pub struct ClickHouseClient {
     cfg: ClickHouseConfig,
 }
 
+const PUBLIC_DNS_HOST_SQL: &str = "'8.8.8.8','8.8.4.4','1.1.1.1','1.0.0.1','9.9.9.9','149.112.112.112','208.67.222.222','208.67.220.220','223.5.5.5','223.6.6.6','119.29.29.29','114.114.114.114','2001:4860:4860::8888','2001:4860:4860::8844','2606:4700:4700::1111','2606:4700:4700::1001','dns.google','dns.google.com','cloudflare-dns.com','one.one.one.one','dns.quad9.net','doh.pub','dns.alidns.com'";
+
 #[derive(Debug, Default, Deserialize)]
 pub struct LogQuery {
     pub start_ms: Option<i64>,
@@ -34,6 +36,7 @@ pub struct LogQuery {
     pub target_ip: Option<String>,
     pub port: Option<u16>,
     pub min_conns: Option<u32>,
+    pub hide_dns: Option<String>,
     pub sort_by: Option<String>,
     pub sort_dir: Option<String>,
     pub page: Option<u32>,
@@ -442,6 +445,14 @@ impl ClickHouseClient {
             conds.push("t.conns >= {min_conns:UInt32}".into());
             params.push(("min_conns".into(), min_conns.to_string()));
         }
+        if q.hide_dns
+            .as_deref()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+        {
+            conds.push(format!(
+                "t.port NOT IN (53, 853) AND lowerUTF8(t.host) NOT IN ({PUBLIC_DNS_HOST_SQL})"
+            ));
+        }
         if let Some(host) = q.host.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             conds.push("positionCaseInsensitive(t.host, {host:String}) > 0".into());
             params.push(("host".into(), host.to_string()));
@@ -784,7 +795,9 @@ impl ClickHouseClient {
                 toUInt64(sum(t.up)) AS up,
                 toUInt64(sum(t.down)) AS down
              FROM {db}.target_hourly AS t
-             WHERE t.hour >= toStartOfHour(now() - INTERVAL {{hours:UInt32}} HOUR){}
+             WHERE t.hour >= toStartOfHour(now() - INTERVAL {{hours:UInt32}} HOUR)
+               AND lowerUTF8(t.host) NOT IN ({PUBLIC_DNS_HOST_SQL})
+               AND replaceRegexpOne(IPv6NumToString(t.target_ip), '^::ffff:', '') NOT IN ({PUBLIC_DNS_HOST_SQL}){}
              GROUP BY t.target_ip, t.host
              ORDER BY conns DESC, (up + down) DESC
              LIMIT 20",
@@ -815,23 +828,20 @@ impl ClickHouseClient {
             let mut score: u32 = 0;
             let mut reasons: Vec<String> = Vec::new();
             let conn_per_hr = u.conns / (hours as u64).max(1);
-            if conn_per_hr >= 15_000 {
+            if conn_per_hr >= 40_000 {
                 score += 65;
                 reasons.push(format!("超高频连接 ({}/时)", conn_per_hr));
-            } else if conn_per_hr >= 5_000 {
+            } else if conn_per_hr >= 20_000 {
                 score += 35;
                 reasons.push(format!("高频连接 ({}/时)", conn_per_hr));
             }
-            if u.conns > u.rows.saturating_mul(2) && u.conns >= 1_000 {
+            if u.conns > u.rows.saturating_mul(3) && u.conns >= 3_000 {
                 score += 55;
                 reasons.push("触发节点 CC 突发折叠".into());
             }
-            if u.up >= 1024 * 1024 * 1024 && up_ratio >= 0.65 {
+            if u.up >= 5 * 1024 * 1024 * 1024 && up_ratio >= 0.85 {
                 score += 50;
-                reasons.push(format!("异常高上行占比 ({:.0}%)", up_ratio * 100.0));
-            } else if u.up >= 256 * 1024 * 1024 && up_ratio >= 0.75 {
-                score += 30;
-                reasons.push(format!("上行偏高 ({:.0}%)", up_ratio * 100.0));
+                reasons.push(format!("持续极端高上行占比 ({:.0}%)", up_ratio * 100.0));
             }
             by_user.insert(
                 (u.site.clone(), u.uid),
@@ -877,8 +887,8 @@ impl ClickHouseClient {
             for r in &a.rules {
                 let label = match r.as_str() {
                     "cc_flood" => "CC 攻击告警",
-                    "port_scan" => "端口/IP 扫描告警",
-                    "up_spike" => "异常上行突增告警",
+                    "port_scan" => "TCP 端口扫描告警",
+                    "up_spike" => "异常上行发包告警",
                     other => other,
                 };
                 if !entry.reasons.iter().any(|x| x == label) {
@@ -891,7 +901,10 @@ impl ClickHouseClient {
             entry.risk_level = level_for(entry.risk_score);
         }
 
-        let mut suspicious_users: Vec<SuspiciousUser> = by_user.into_values().collect();
+        let mut suspicious_users: Vec<SuspiciousUser> = by_user
+            .into_values()
+            .filter(|u| u.risk_score > 0 || u.alert_count > 0)
+            .collect();
         suspicious_users.sort_by(|a, b| {
             b.risk_score
                 .cmp(&a.risk_score)

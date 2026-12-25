@@ -7,11 +7,12 @@
 //! - `up_spike`: abnormal heavy upload with `up > down * 3` (DDoS/exfil)
 
 use std::collections::VecDeque;
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
-use r2bx_common::audit_proto::{now_unix_ms, AuditRecord};
+use r2bx_common::audit_proto::{now_unix_ms, AuditRecord, NET_TCP, NET_UDP};
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
@@ -25,6 +26,152 @@ const MAX_CC_KEYS: usize = 100_000;
 const MAX_SCAN_USERS: usize = 50_000;
 const MAX_SCAN_TARGETS_PER_USER: usize = 1024;
 const RECENT_ALERTS_CAP: usize = 200;
+/// Only count low-downlink TCP connections as scan probes (normal browsing downloads > 4 KB).
+const SCAN_PROBE_MAX_DOWN_BYTES: u64 = 4096;
+/// Average downlink per connection >= 64 KB indicates media/video streaming, not a CC flood.
+const CC_MAX_AVG_DOWN_PER_CONN: u64 = 64 * 1024;
+/// Sustained UDP-only upload threshold (100 MB in window with up > down * 5) catches UDP floods.
+const UDP_FLOOD_MIN_UP_BYTES: u64 = 100 * 1024 * 1024;
+/// TCP upload spike requires >= 50 connections so single-stream file/video backups don't false-fire.
+const TCP_FLOOD_MIN_CONNS: u64 = 50;
+
+/// Public DNS resolvers & ports that generate normal high-frequency lookups across every user.
+pub(crate) fn is_public_dns(host: &str, target_ip: Option<IpAddr>, port: u16) -> bool {
+    if matches!(port, 53 | 853) {
+        return true;
+    }
+    let h = host.trim().to_ascii_lowercase();
+    if matches!(
+        h.as_str(),
+        "8.8.8.8"
+            | "8.8.4.4"
+            | "1.1.1.1"
+            | "1.0.0.1"
+            | "9.9.9.9"
+            | "149.112.112.112"
+            | "208.67.222.222"
+            | "208.67.220.220"
+            | "223.5.5.5"
+            | "223.6.6.6"
+            | "119.29.29.29"
+            | "114.114.114.114"
+            | "2001:4860:4860::8888"
+            | "2001:4860:4860::8844"
+            | "2606:4700:4700::1111"
+            | "2606:4700:4700::1001"
+            | "dns.google"
+            | "dns.google.com"
+            | "cloudflare-dns.com"
+            | "one.one.one.one"
+            | "dns.quad9.net"
+            | "doh.pub"
+            | "dns.alidns.com"
+    ) {
+        return true;
+    }
+    if let Some(ip) = target_ip {
+        let s = ip.to_string();
+        if matches!(
+            s.as_str(),
+            "8.8.8.8"
+                | "8.8.4.4"
+                | "1.1.1.1"
+                | "1.0.0.1"
+                | "9.9.9.9"
+                | "223.5.5.5"
+                | "223.6.6.6"
+                | "119.29.29.29"
+                | "114.114.114.114"
+                | "2001:4860:4860::8888"
+                | "2001:4860:4860::8844"
+                | "2606:4700:4700::1111"
+                | "2606:4700:4700::1001"
+        ) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Major cloud/media/game domains & IP blocks that routinely see heavy legitimate uploads or
+/// video-segment fan-out. Intentionally excludes generic reverse-proxy CDNs (e.g. Cloudflare)
+/// so CC floods against sites behind Cloudflare are still detected.
+fn is_major_benign_target(host: &str, target_ip: Option<IpAddr>) -> bool {
+    const SUFFIXES: &[&str] = &[
+        "apple.com",
+        "icloud.com",
+        "icloud-content.com",
+        "mzstatic.com",
+        "aaplimg.com",
+        "google.com",
+        "googleapis.com",
+        "googlevideo.com",
+        "googleusercontent.com",
+        "gstatic.com",
+        "youtube.com",
+        "ytimg.com",
+        "ggpht.com",
+        "twimg.com",
+        "x.com",
+        "twitter.com",
+        "steampowered.com",
+        "steamcommunity.com",
+        "steamserver.net",
+        "steamstatic.com",
+        "valve.net",
+        "microsoft.com",
+        "windowsupdate.com",
+        "live.com",
+        "onedrive.com",
+        "sharepoint.com",
+        "github.com",
+        "githubusercontent.com",
+        "amazonaws.com",
+        "openai.com",
+        "chatgpt.com",
+        "tiktok.com",
+        "tiktokcdn.com",
+        "tiktokv.com",
+        "instagram.com",
+        "cdninstagram.com",
+        "fbcdn.net",
+        "whatsapp.net",
+        "telegram.org",
+        "discord.com",
+        "discordapp.com",
+        "douyinvod.com",
+        "douyinstatic.com",
+        "zjcdn.com",
+        "byteoversea.com",
+        "bilibili.com",
+        "bilivideo.com",
+    ];
+    let h = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if !h.is_empty()
+        && SUFFIXES
+            .iter()
+            .any(|sfx| h == *sfx || (h.len() > sfx.len() && h.ends_with(sfx) && h.as_bytes()[h.len() - sfx.len() - 1] == b'.'))
+    {
+        return true;
+    }
+    if let Some(IpAddr::V4(v4)) = target_ip {
+        let o = v4.octets();
+        // Apple 17.0.0.0/8, Google 142.250/15 & 172.217/16 & 216.58.192/19,
+        // Valve/Steam 155.133/16 & 146.66.152/21 & 185.25.180/22 & 45.121.184/22
+        if o[0] == 17
+            || (o[0] == 142 && (o[1] & 0xfe) == 250)
+            || (o[0] == 172 && o[1] == 217)
+            || (o[0] == 216 && o[1] == 58 && (o[2] & 0xe0) == 192)
+            || (o[0] == 155 && o[1] == 133)
+            || (o[0] == 146 && o[1] == 66 && (o[2] & 0xf8) == 152)
+            || (o[0] == 185 && o[1] == 25 && (o[2] & 0xfc) == 180)
+            || (o[0] == 45 && o[1] == 121 && (o[2] & 0xfc) == 184)
+        {
+            return true;
+        }
+    }
+    false
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AlertSummary {
@@ -84,9 +231,12 @@ struct CooldownKey {
 
 #[derive(Default)]
 struct Bucket {
-    cc: FxHashMap<CcKey, u64>,
+    /// `(conns, down_bytes)` per `(site, uid, target)` for non-benign CC evaluation.
+    cc: FxHashMap<CcKey, (u64, u64)>,
+    /// Distinct TCP low-downlink `(target, port)` probes per `(site, uid)`.
     scan: FxHashMap<UserKey, FxHashSet<(String, u16)>>,
-    traffic: FxHashMap<UserKey, (u64, u64)>, // (up, down)
+    /// `(tcp_up, tcp_down, tcp_conns, udp_up, udp_down)` for non-benign upload flood detection.
+    traffic: FxHashMap<UserKey, (u64, u64, u64, u64, u64)>,
 }
 
 struct WindowState {
@@ -170,12 +320,16 @@ impl AnomalyDetector {
             let mut touched_users: FxHashMap<UserKey, &AuditRecord> = FxHashMap::default();
 
             for r in records {
+                if is_public_dns(&r.host, r.target_ip, r.port) {
+                    continue;
+                }
+                let benign = is_major_benign_target(&r.host, r.target_ip);
                 let target_label = if !r.host.is_empty() {
                     r.host.clone()
                 } else {
                     r.target_ip.map(|ip| ip.to_string()).unwrap_or_default()
                 };
-                if !target_label.is_empty() {
+                if !benign && !target_label.is_empty() {
                     let cc_key = CcKey {
                         site: r.site.clone(),
                         uid: r.uid,
@@ -183,7 +337,9 @@ impl AnomalyDetector {
                     };
                     let b = &mut st.buckets[cur];
                     if b.cc.len() < MAX_CC_KEYS || b.cc.contains_key(&cc_key) {
-                        *b.cc.entry(cc_key.clone()).or_insert(0) += r.conns.max(1) as u64;
+                        let e = b.cc.entry(cc_key.clone()).or_insert((0, 0));
+                        e.0 = e.0.saturating_add(r.conns.max(1) as u64);
+                        e.1 = e.1.saturating_add(r.down);
                         touched_cc.entry(cc_key).or_insert(r);
                     }
                 }
@@ -193,7 +349,11 @@ impl AnomalyDetector {
                     uid: r.uid,
                 };
                 let b = &mut st.buckets[cur];
+                // Port/IP scan: TCP-only + low downlink (ignores Steam/game UDP probes & video P2P)
                 if self.cfg.scan_target_threshold > 0
+                    && r.net == NET_TCP
+                    && r.down <= SCAN_PROBE_MAX_DOWN_BYTES
+                    && !benign
                     && (b.scan.len() < MAX_SCAN_USERS || b.scan.contains_key(&ukey))
                 {
                     let set = b.scan.entry(ukey.clone()).or_default();
@@ -207,27 +367,36 @@ impl AnomalyDetector {
                     touched_users.entry(ukey.clone()).or_insert(r);
                 }
                 if self.cfg.up_spike_bytes > 0
+                    && !benign
                     && (b.traffic.len() < MAX_SCAN_USERS || b.traffic.contains_key(&ukey))
                 {
-                    let entry = b.traffic.entry(ukey.clone()).or_insert((0, 0));
-                    entry.0 = entry.0.saturating_add(r.up);
-                    entry.1 = entry.1.saturating_add(r.down);
+                    let entry = b.traffic.entry(ukey.clone()).or_insert((0, 0, 0, 0, 0));
+                    if r.net == NET_UDP {
+                        entry.3 = entry.3.saturating_add(r.up);
+                        entry.4 = entry.4.saturating_add(r.down);
+                    } else {
+                        entry.0 = entry.0.saturating_add(r.up);
+                        entry.1 = entry.1.saturating_add(r.down);
+                        entry.2 = entry.2.saturating_add(r.conns.max(1) as u64);
+                    }
                     touched_users.entry(ukey).or_insert(r);
                 }
             }
 
             let ts_ms = now_unix_ms();
 
-            // Evaluate CC flood rule
+            // Evaluate CC flood rule (requires high conn rate AND non-streaming avg downlink)
             if self.cfg.cc_conn_threshold > 0 {
                 for (k, sample) in touched_cc {
-                    let total: u64 = st
-                        .buckets
-                        .iter()
-                        .filter_map(|b| b.cc.get(&k))
-                        .copied()
-                        .sum();
-                    if total >= self.cfg.cc_conn_threshold {
+                    let (mut total_conns, mut total_down) = (0u64, 0u64);
+                    for b in &st.buckets {
+                        if let Some(&(c, d)) = b.cc.get(&k) {
+                            total_conns = total_conns.saturating_add(c);
+                            total_down = total_down.saturating_add(d);
+                        }
+                    }
+                    let avg_down = total_down / total_conns.max(1);
+                    if total_conns >= self.cfg.cc_conn_threshold && avg_down < CC_MAX_AVG_DOWN_PER_CONN {
                         let ck = CooldownKey {
                             rule: "cc_flood",
                             site: k.site.clone(),
@@ -246,11 +415,11 @@ impl AnomalyDetector {
                                 target_ip: sample.target_ip,
                                 host: k.target.clone(),
                                 port: sample.port,
-                                metric_val: total,
+                                metric_val: total_conns,
                                 window_sec,
                                 detail: format!(
-                                    "{}s 内对 {}:{} 发起 {} 次连接（疑似 CC 攻击）",
-                                    window_sec, k.target, sample.port, total
+                                    "{}s 内对 {}:{} 发起 {} 次短连接（均下行 {}B，疑似 CC 攻击）",
+                                    window_sec, k.target, sample.port, total_conns, avg_down
                                 ),
                             });
                         }
@@ -258,7 +427,7 @@ impl AnomalyDetector {
                 }
             }
 
-            // Evaluate Port/IP scan and upload spike rules
+            // Evaluate TCP Port/IP scan and upload flood rules
             for (uk, sample) in touched_users {
                 if self.cfg.scan_target_threshold > 0 {
                     let mut merged: FxHashSet<&(String, u16)> = FxHashSet::default();
@@ -298,7 +467,7 @@ impl AnomalyDetector {
                                 metric_val: count,
                                 window_sec,
                                 detail: format!(
-                                    "{}s 内访问超过 {} 个不同目标/端口（疑似扫描）",
+                                    "{}s 内发起超过 {} 个不同 TCP 探测目标/端口（疑似扫描）",
                                     window_sec, count
                                 ),
                             });
@@ -307,14 +476,24 @@ impl AnomalyDetector {
                 }
 
                 if self.cfg.up_spike_bytes > 0 {
-                    let (mut sum_up, mut sum_down) = (0u64, 0u64);
+                    let (mut tcp_up, mut tcp_down, mut tcp_conns, mut udp_up, mut udp_down) =
+                        (0u64, 0u64, 0u64, 0u64, 0u64);
                     for b in &st.buckets {
-                        if let Some(&(u, d)) = b.traffic.get(&uk) {
-                            sum_up = sum_up.saturating_add(u);
-                            sum_down = sum_down.saturating_add(d);
+                        if let Some(&(tu, td, tc, uu, ud)) = b.traffic.get(&uk) {
+                            tcp_up = tcp_up.saturating_add(tu);
+                            tcp_down = tcp_down.saturating_add(td);
+                            tcp_conns = tcp_conns.saturating_add(tc);
+                            udp_up = udp_up.saturating_add(uu);
+                            udp_down = udp_down.saturating_add(ud);
                         }
                     }
-                    if sum_up >= self.cfg.up_spike_bytes && sum_up > sum_down.saturating_mul(3) {
+                    let udp_threshold = self.cfg.up_spike_bytes.min(UDP_FLOOD_MIN_UP_BYTES);
+                    let is_udp_flood =
+                        udp_up >= udp_threshold && udp_up > udp_down.saturating_mul(5);
+                    let is_tcp_flood = tcp_up >= self.cfg.up_spike_bytes
+                        && tcp_conns >= TCP_FLOOD_MIN_CONNS
+                        && tcp_up > tcp_down.saturating_mul(5);
+                    if is_udp_flood || is_tcp_flood {
                         let ck = CooldownKey {
                             rule: "up_spike",
                             site: uk.site.clone(),
@@ -323,7 +502,19 @@ impl AnomalyDetector {
                         };
                         if st.cooldowns.get(&ck).is_none_or(|exp| *exp <= now) {
                             st.cooldowns.insert(ck, now + cooldown);
-                            let mb = sum_up / (1024 * 1024);
+                            let metric_up = if is_udp_flood { udp_up } else { tcp_up };
+                            let mb = metric_up / (1024 * 1024);
+                            let detail = if is_udp_flood {
+                                format!(
+                                    "{}s 内 UDP 异常发包 {} MB（上行远大于下行，疑似 UDP 洪水攻击）",
+                                    window_sec, mb
+                                )
+                            } else {
+                                format!(
+                                    "{}s 内多连接({})异常上行 {} MB（远高于下行，疑似发包/外传）",
+                                    window_sec, tcp_conns, mb
+                                )
+                            };
                             fired.push(AnomalyRow {
                                 detected_at_ms: ts_ms,
                                 rule: "up_spike",
@@ -334,12 +525,9 @@ impl AnomalyDetector {
                                 target_ip: sample.target_ip,
                                 host: sample.host.clone(),
                                 port: sample.port,
-                                metric_val: sum_up,
+                                metric_val: metric_up,
                                 window_sec,
-                                detail: format!(
-                                    "{}s 内异常上行 {} MB（远高于下行，疑似发包/外传）",
-                                    window_sec, mb
-                                ),
+                                detail,
                             });
                         }
                     }
@@ -427,7 +615,7 @@ mod tests {
             proto: Arc::from("tls"),
             host: host.into(),
             port,
-            target_ip: Some("9.9.9.9".parse().unwrap()),
+            target_ip: Some("203.0.113.9".parse().unwrap()),
             up,
             down: 10,
             conns,
@@ -449,7 +637,7 @@ mod tests {
         };
         let det = AnomalyDetector::new(cfg, tx);
 
-        // Trigger CC flood via folded record (conns=60)
+        // Trigger CC flood via folded record (conns=60, low avg downlink)
         assert_eq!(det.observe(&[make_rec(10, "victim.com", 443, 60, 100)]), 1);
         let a = rx.try_recv().unwrap();
         assert_eq!(a.rule, "cc_flood");
@@ -457,13 +645,36 @@ mod tests {
         // Second burst within cooldown does not duplicate
         assert_eq!(det.observe(&[make_rec(10, "victim.com", 443, 60, 100)]), 0);
 
-        // Trigger port scan (5 distinct ports)
+        // Trigger TCP port scan (5 distinct ports, low downlink)
         let scan: Vec<_> = (80..85).map(|p| make_rec(20, "scan.test", p, 1, 10)).collect();
         assert_eq!(det.observe(&scan), 1);
         assert_eq!(rx.try_recv().unwrap().rule, "port_scan");
 
-        // Trigger up_spike (2000B up vs 10B down)
-        assert_eq!(det.observe(&[make_rec(30, "exfil.test", 443, 1, 2000)]), 1);
+        // Trigger up_spike via UDP flood
+        let mut udp_flood = make_rec(30, "203.0.113.55", 9999, 1, 2000);
+        udp_flood.net = NET_UDP;
+        assert_eq!(det.observe(&[udp_flood]), 1);
         assert_eq!(rx.try_recv().unwrap().rule, "up_spike");
+
+        // False-positive checks: Steam UDP probes, public DNS, iCloud backup, video streaming must NOT fire
+        let steam_udp: Vec<_> = (27015..27025)
+            .map(|p| {
+                let mut r = make_rec(40, "155.133.252.52", p, 1, 200);
+                r.net = NET_UDP;
+                r.target_ip = Some("155.133.252.52".parse().unwrap());
+                r
+            })
+            .collect();
+        assert_eq!(det.observe(&steam_udp), 0);
+
+        let dns_burst = make_rec(41, "8.8.8.8", 53, 100, 1000);
+        assert_eq!(det.observe(&[dns_burst]), 0);
+
+        let icloud_backup = make_rec(42, "uslax2.icloud-content.com", 443, 80, 10_000_000);
+        assert_eq!(det.observe(&[icloud_backup]), 0);
+
+        let mut video_stream = make_rec(43, "media.example.org", 443, 80, 1000);
+        video_stream.down = 80 * 128 * 1024; // 128 KB/conn -> streaming, not CC
+        assert_eq!(det.observe(&[video_stream]), 0);
     }
 }

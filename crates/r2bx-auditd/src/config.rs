@@ -95,7 +95,7 @@ pub struct AnomalyConfig {
         default = "default_scan_threshold"
     )]
     pub scan_target_threshold: u64,
-    /// Upload spike alert threshold in bytes per window (requires `up > down * 3`). 0 disables.
+    /// Upload flood alert threshold in bytes per window (requires multi-conn TCP or UDP flood with `up > down * 5`). 0 disables.
     #[serde(
         rename = "UpSpikeBytes",
         alias = "up_spike_bytes",
@@ -175,7 +175,7 @@ fn default_cooldown_sec() -> u64 {
     300
 }
 fn default_cc_threshold() -> u64 {
-    2_000
+    3_000
 }
 fn default_scan_threshold() -> u64 {
     300

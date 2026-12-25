@@ -147,8 +147,8 @@
 
     <div class="card">
       <div class="card-hd">
-        <div class="card-title">🚨 异常用户风险榜（高危置顶，一目了然）</div>
-        <span class="muted">综合实时 CC/扫描/异常上行告警 + 连接频次与上行占比自动评分，点击 UID 直接查明细</span>
+        <div class="card-title">🚨 异常用户风险榜（仅展示触发异常特征或告警的账号）</div>
+        <span class="muted">综合 TCP 扫描 / CC 攻击 / 异常发包告警自动排序，正常活跃用户不在此列，点击 UID 查明细</span>
       </div>
       <div class="table-wrap">
         <table>
@@ -171,32 +171,30 @@
       </div>
     </div>
 
-    <div class="grid-2">
-      <div class="card">
-        <div class="card-hd">
-          <div class="card-title">📈 小时级连接与流量波峰趋势</div>
-          <span class="muted" id="chartHint">柱高 = 连接次数</span>
-        </div>
-        <div id="trendChart" class="chart-box"></div>
+    <div class="card">
+      <div class="card-hd">
+        <div class="card-title">⚡ 实时异常告警动态</div>
+        <span class="muted">最新 20 条（完整展示目标与触发详情）</span>
       </div>
-
-      <div class="card">
-        <div class="card-hd">
-          <div class="card-title">⚡ 实时异常告警动态</div>
-          <span class="muted">最新 20 条</span>
-        </div>
-        <div class="table-wrap" style="max-height:220px;overflow-y:auto">
-          <table>
-            <thead><tr><th>时间</th><th>规则</th><th>UID</th><th>目标</th><th>详情</th></tr></thead>
-            <tbody id="alertsBody"><tr><td colspan="5" class="empty">暂无异常告警</td></tr></tbody>
-          </table>
-        </div>
+      <div class="table-wrap" style="max-height:320px;overflow:auto">
+        <table>
+          <thead><tr><th>时间</th><th>规则</th><th>UID</th><th>目标</th><th>触发详情</th></tr></thead>
+          <tbody id="alertsBody"><tr><td colspan="5" class="empty">暂无异常告警</td></tr></tbody>
+        </table>
       </div>
     </div>
 
     <div class="card">
       <div class="card-hd">
-        <div class="card-title">🎯 全网高频访问目标 TOP 20（点目标一键进通报反查）</div>
+        <div class="card-title">📈 小时级连接与流量波峰趋势</div>
+        <span class="muted" id="chartHint">柱高 = 连接次数</span>
+      </div>
+      <div id="trendChart" class="chart-box"></div>
+    </div>
+
+    <div class="card">
+      <div class="card-hd">
+        <div class="card-title">🎯 全网高频访问目标 TOP 20（已过滤公共 DNS，点目标一键进通报反查）</div>
       </div>
       <div class="table-wrap">
         <table>
@@ -233,6 +231,9 @@
         <input id="logHost" placeholder="访问地址/域名" style="width:165px" />
         <input id="logTargetIp" placeholder="目标 IP / CIDR" style="width:140px" />
         <input id="logPort" placeholder="端口" style="width:72px" />
+        <label style="display:inline-flex;align-items:center;gap:4px;color:var(--muted)">
+          <input type="checkbox" id="logHideDns" style="height:auto" checked /> 隐藏 DNS
+        </label>
         <label style="display:inline-flex;align-items:center;gap:4px;color:var(--muted)">
           <input type="checkbox" id="logFoldedOnly" style="height:auto" /> 仅看CC折叠
         </label>
@@ -425,6 +426,7 @@ function drillUser(site, uid, hours) {
   $('logHost').value = '';
   $('logTargetIp').value = '';
   $('logPort').value = '';
+  $('logHideDns').checked = true;
   $('logFoldedOnly').checked = false;
   state.page = 1;
   switchTab('logs');
@@ -517,7 +519,7 @@ async function loadDashboard() {
 
     const sBody = $('suspiciousBody');
     if (!d.suspicious_users.length) {
-      sBody.innerHTML = '<tr><td colspan="10" class="empty">该时段未发现异常用户</td></tr>';
+      sBody.innerHTML = '<tr><td colspan="10" class="empty">该时段未发现异常用户，全网状态正常</td></tr>';
     } else {
       sBody.innerHTML = d.suspicious_users.map(u => {
         const lvl = u.risk_level === 'high'
@@ -525,9 +527,7 @@ async function loadDashboard() {
           : u.risk_level === 'medium'
             ? '<span class="pill pill-med">🟠 中危</span>'
             : '<span class="pill pill-watch">🟡 关注</span>';
-        const tags = u.reasons.length
-          ? '<div class="tag-list">' + u.reasons.map(r => `<span class="tag ${u.risk_level === 'medium' ? 'warn' : ''}">${esc(r)}</span>`).join('') + '</div>'
-          : '<span class="muted">高活跃用户</span>';
+        const tags = '<div class="tag-list">' + (u.reasons || []).map(r => `<span class="tag ${u.risk_level === 'medium' ? 'warn' : ''}">${esc(r)}</span>`).join('') + '</div>';
         return `<tr>
           <td>${lvl} <span class="muted mono" style="font-size:11px">${u.risk_score}分</span></td>
           <td><span class="trunc" title="${esc(u.site)}">${esc(u.site)}</span></td>
@@ -549,13 +549,13 @@ async function loadDashboard() {
     if (!d.recent_anomalies.length) {
       aBody.innerHTML = '<tr><td colspan="5" class="empty">暂无异常告警</td></tr>';
     } else {
-      const ruleName = { cc_flood: 'CC攻击', port_scan: '扫描', up_spike: '异常上行' };
+      const ruleName = { cc_flood: 'CC攻击', port_scan: 'TCP扫描', up_spike: '异常发包' };
       aBody.innerHTML = d.recent_anomalies.slice(0, 20).map(a => `<tr>
         <td class="mono muted">${fmtTime(a.detected_at_ms).slice(5)}</td>
         <td><span class="pill pill-high">${esc(ruleName[a.rule] || a.rule)}</span></td>
         <td class="mono"><span class="click" data-act="drill-user" data-site="${esc(a.site)}" data-uid="${a.uid}" data-hours="6">${a.uid}</span></td>
-        <td class="mono"><span class="click trunc" style="max-width:150px" data-act="drill-forensics" data-tip="${esc(a.target_ip)}" data-host="${esc(a.host)}">${esc(a.host || a.target_ip)}:${a.port}</span></td>
-        <td title="${esc(a.detail)}"><span class="trunc" style="max-width:220px">${esc(a.detail)}</span></td>
+        <td class="mono"><span class="click" data-act="drill-forensics" data-tip="${esc(a.target_ip)}" data-host="${esc(a.host)}">${esc(a.host || a.target_ip)}:${a.port}</span></td>
+        <td style="white-space:normal;word-break:break-word;min-width:260px">${esc(a.detail)}</td>
       </tr>`).join('');
     }
 
@@ -599,6 +599,7 @@ function buildLogParams() {
     const v = $(id).value.trim();
     if (v) q.set(k, v);
   }
+  if ($('logHideDns').checked) q.set('hide_dns', '1');
   if ($('logFoldedOnly').checked) q.set('min_conns', '2');
   q.set('sort_by', state.sortBy);
   q.set('sort_dir', state.sortDir);
@@ -732,6 +733,7 @@ $('dashRefresh').addEventListener('click', loadDashboard);
 $('logSearchBtn').addEventListener('click', () => { state.page = 1; loadLogs(); });
 $('logResetBtn').addEventListener('click', () => {
   for (const id of ['logSite','logNode','logUid','logClientIp','logNet','logHost','logTargetIp','logPort']) $(id).value = '';
+  $('logHideDns').checked = true;
   $('logFoldedOnly').checked = false;
   $('logQuickRange').value = '60';
   state.page = 1;
