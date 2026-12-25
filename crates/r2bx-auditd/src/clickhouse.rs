@@ -402,9 +402,11 @@ impl ClickHouseClient {
         let now = now_unix_ms();
         let end_ms = q.end_ms.unwrap_or(now);
         let start_ms = q.start_ms.unwrap_or(end_ms - 3_600_000);
+        // Qualify columns with `t.` so SELECT aliases (`AS client_ip`, `AS target_ip`)
+        // never shadow the underlying IPv6 table columns in ClickHouse WHERE clauses.
         let mut conds = vec![
-            "started_at >= fromUnixTimestamp64Milli({start_ms:Int64})".to_string(),
-            "started_at <= fromUnixTimestamp64Milli({end_ms:Int64})".to_string(),
+            "t.started_at >= fromUnixTimestamp64Milli({start_ms:Int64})".to_string(),
+            "t.started_at <= fromUnixTimestamp64Milli({end_ms:Int64})".to_string(),
         ];
         let mut params = vec![
             ("start_ms".into(), start_ms.to_string()),
@@ -412,43 +414,43 @@ impl ClickHouseClient {
         ];
 
         if let Some(site) = q.site.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            conds.push("site = {site:String}".into());
+            conds.push("t.site = {site:String}".into());
             params.push(("site".into(), site.to_string()));
         }
         if let Some(node_id) = q.node_id {
-            conds.push("node_id = {node_id:UInt32}".into());
+            conds.push("t.node_id = {node_id:UInt32}".into());
             params.push(("node_id".into(), node_id.to_string()));
         }
         if let Some(uid) = q.uid {
-            conds.push("uid = {uid:UInt32}".into());
+            conds.push("t.uid = {uid:UInt32}".into());
             params.push(("uid".into(), uid.to_string()));
         }
         if let Some(net) = q.net.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             let norm = net.to_ascii_lowercase();
             if matches!(norm.as_str(), "tcp" | "udp") {
-                conds.push("net = {net:String}".into());
+                conds.push("t.net = {net:String}".into());
                 params.push(("net".into(), norm));
             }
         }
         if let Some(port) = q.port {
-            conds.push("port = {port:UInt16}".into());
+            conds.push("t.port = {port:UInt16}".into());
             params.push(("port".into(), port.to_string()));
         }
         if let Some(min_conns) = q.min_conns
             && min_conns > 1
         {
-            conds.push("conns >= {min_conns:UInt32}".into());
+            conds.push("t.conns >= {min_conns:UInt32}".into());
             params.push(("min_conns".into(), min_conns.to_string()));
         }
         if let Some(host) = q.host.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            conds.push("positionCaseInsensitive(host, {host:String}) > 0".into());
+            conds.push("positionCaseInsensitive(t.host, {host:String}) > 0".into());
             params.push(("host".into(), host.to_string()));
         }
         if let Some(cip) = q.client_ip.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            push_ip_filter("client_ip", "client_ip", cip, &mut conds, &mut params)?;
+            push_ip_filter("t.client_ip", "client_ip", cip, &mut conds, &mut params)?;
         }
         if let Some(tip) = q.target_ip.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            push_ip_filter("target_ip", "target_ip", tip, &mut conds, &mut params)?;
+            push_ip_filter("t.target_ip", "target_ip", tip, &mut conds, &mut params)?;
         }
         Ok((conds.join(" AND "), params))
     }
@@ -470,11 +472,11 @@ impl ClickHouseClient {
         let offset = ((page - 1) as u64) * (page_size as u64);
 
         let sort_col = match q.sort_by.as_deref().unwrap_or("started_at") {
-            "duration_ms" => "duration_ms",
-            "up" => "up",
-            "down" => "down",
-            "conns" => "conns",
-            _ => "started_at",
+            "duration_ms" => "t.duration_ms",
+            "up" => "t.up",
+            "down" => "t.down",
+            "conns" => "t.conns",
+            _ => "t.started_at",
         };
         let sort_dir = match q.sort_dir.as_deref().unwrap_or("desc") {
             "asc" => "ASC",
@@ -484,10 +486,10 @@ impl ClickHouseClient {
         let summary_sql = format!(
             "SELECT
                 count() AS total_rows,
-                toUInt64(sum(conns)) AS total_conns,
-                toUInt64(sum(up)) AS total_up,
-                toUInt64(sum(down)) AS total_down
-             FROM {db}.access_logs
+                toUInt64(sum(t.conns)) AS total_conns,
+                toUInt64(sum(t.up)) AS total_up,
+                toUInt64(sum(t.down)) AS total_down
+             FROM {db}.access_logs AS t
              WHERE {where_sql}"
         );
 
@@ -498,22 +500,22 @@ impl ClickHouseClient {
 
         let list_sql = format!(
             "SELECT
-                toUnixTimestamp64Milli(started_at) AS started_at_ms,
-                duration_ms,
-                site,
-                node_id,
-                uid,
-                replaceRegexpOne(IPv6NumToString(client_ip), '^::ffff:', '') AS client_ip,
-                toString(net) AS net,
-                proto,
-                host,
-                port,
-                if(target_ip = toIPv6('::'), '', replaceRegexpOne(IPv6NumToString(target_ip), '^::ffff:', '')) AS target_ip,
-                up,
-                down,
-                conns,
-                toString(out) AS out
-             FROM {db}.access_logs
+                toUnixTimestamp64Milli(t.started_at) AS started_at_ms,
+                t.duration_ms,
+                t.site,
+                t.node_id,
+                t.uid,
+                replaceRegexpOne(IPv6NumToString(t.client_ip), '^::ffff:', '') AS client_ip,
+                toString(t.net) AS net,
+                t.proto,
+                t.host,
+                t.port,
+                if(t.target_ip = toIPv6('::'), '', replaceRegexpOne(IPv6NumToString(t.target_ip), '^::ffff:', '')) AS target_ip,
+                t.up,
+                t.down,
+                t.conns,
+                toString(t.out) AS out
+             FROM {db}.access_logs AS t
              WHERE {where_sql}
              ORDER BY {sort_col} {sort_dir}
              LIMIT {{limit:UInt32}} OFFSET {{offset:UInt64}}"
@@ -547,24 +549,24 @@ impl ClickHouseClient {
         params.push(("limit".into(), max_rows.clamp(1, 500_000).to_string()));
         let sql = format!(
             "SELECT
-                toUnixTimestamp64Milli(started_at) AS started_at_ms,
-                duration_ms,
-                site,
-                node_id,
-                uid,
-                replaceRegexpOne(IPv6NumToString(client_ip), '^::ffff:', '') AS client_ip,
-                toString(net) AS net,
-                proto,
-                host,
-                port,
-                if(target_ip = toIPv6('::'), '', replaceRegexpOne(IPv6NumToString(target_ip), '^::ffff:', '')) AS target_ip,
-                up,
-                down,
-                conns,
-                toString(out) AS out
-             FROM {db}.access_logs
+                toUnixTimestamp64Milli(t.started_at) AS started_at_ms,
+                t.duration_ms,
+                t.site,
+                t.node_id,
+                t.uid,
+                replaceRegexpOne(IPv6NumToString(t.client_ip), '^::ffff:', '') AS client_ip,
+                toString(t.net) AS net,
+                t.proto,
+                t.host,
+                t.port,
+                if(t.target_ip = toIPv6('::'), '', replaceRegexpOne(IPv6NumToString(t.target_ip), '^::ffff:', '')) AS target_ip,
+                t.up,
+                t.down,
+                t.conns,
+                toString(t.out) AS out
+             FROM {db}.access_logs AS t
              WHERE {where_sql}
-             ORDER BY started_at DESC
+             ORDER BY t.started_at DESC
              LIMIT {{limit:UInt32}}"
         );
         let items = self.query_rows::<LogItem>(&sql, &params).await?;
@@ -607,8 +609,8 @@ impl ClickHouseClient {
         let limit = q.limit.unwrap_or(100).clamp(1, 500);
 
         let mut conds = vec![
-            "started_at >= fromUnixTimestamp64Milli({start_ms:Int64})".to_string(),
-            "started_at <= fromUnixTimestamp64Milli({end_ms:Int64})".to_string(),
+            "t.started_at >= fromUnixTimestamp64Milli({start_ms:Int64})".to_string(),
+            "t.started_at <= fromUnixTimestamp64Milli({end_ms:Int64})".to_string(),
         ];
         let mut params = vec![
             ("start_ms".into(), start_ms.to_string()),
@@ -617,41 +619,41 @@ impl ClickHouseClient {
         ];
 
         if let Some(site) = q.site.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            conds.push("site = {site:String}".into());
+            conds.push("t.site = {site:String}".into());
             params.push(("site".into(), site.to_string()));
         }
         if let Some(node_id) = q.node_id {
-            conds.push("node_id = {node_id:UInt32}".into());
+            conds.push("t.node_id = {node_id:UInt32}".into());
             params.push(("node_id".into(), node_id.to_string()));
         }
         if let Some(port) = q.port {
-            conds.push("port = {port:UInt16}".into());
+            conds.push("t.port = {port:UInt16}".into());
             params.push(("port".into(), port.to_string()));
         }
         if let Some(tip) = q.target_ip.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            push_ip_filter("target_ip", "target_ip", tip, &mut conds, &mut params)?;
+            push_ip_filter("t.target_ip", "target_ip", tip, &mut conds, &mut params)?;
         }
         if let Some(host) = q.host.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            conds.push("positionCaseInsensitive(host, {host:String}) > 0".into());
+            conds.push("positionCaseInsensitive(t.host, {host:String}) > 0".into());
             params.push(("host".into(), host.to_string()));
         }
 
         let sql = format!(
             "SELECT
-                site,
-                uid,
-                groupUniqArray(16)(node_id) AS node_ids,
-                groupUniqArray(8)(replaceRegexpOne(IPv6NumToString(client_ip), '^::ffff:', '')) AS client_ips,
+                t.site,
+                t.uid,
+                groupUniqArray(16)(t.node_id) AS node_ids,
+                groupUniqArray(8)(replaceRegexpOne(IPv6NumToString(t.client_ip), '^::ffff:', '')) AS client_ips,
                 count() AS hit_rows,
-                toUInt64(sum(conns)) AS total_conns,
-                toUInt64(sum(up)) AS total_up,
-                toUInt64(sum(down)) AS total_down,
-                toUnixTimestamp64Milli(min(started_at)) AS first_seen_ms,
-                toUnixTimestamp64Milli(max(started_at)) AS last_seen_ms,
-                groupUniqArray(5)(host) AS sample_hosts
-             FROM {db}.access_logs
+                toUInt64(sum(t.conns)) AS total_conns,
+                toUInt64(sum(t.up)) AS total_up,
+                toUInt64(sum(t.down)) AS total_down,
+                toUnixTimestamp64Milli(min(t.started_at)) AS first_seen_ms,
+                toUnixTimestamp64Milli(max(t.started_at)) AS last_seen_ms,
+                groupUniqArray(5)(t.host) AS sample_hosts
+             FROM {db}.access_logs AS t
              WHERE {}
-             GROUP BY site, uid
+             GROUP BY t.site, t.uid
              ORDER BY total_conns DESC, (total_up + total_down) DESC
              LIMIT {{limit:UInt32}}",
             conds.join(" AND ")
@@ -679,27 +681,27 @@ impl ClickHouseClient {
         ];
         let site_cond = if let Some(s) = site.map(str::trim).filter(|s| !s.is_empty()) {
             params.push(("site".into(), s.to_string()));
-            " AND site = {site:String}"
+            " AND t.site = {site:String}"
         } else {
             ""
         };
         let sql = format!(
             "SELECT
-                toUnixTimestamp64Milli(detected_at) AS detected_at_ms,
-                toString(rule) AS rule,
-                site,
-                node_id,
-                uid,
-                replaceRegexpOne(IPv6NumToString(client_ip), '^::ffff:', '') AS client_ip,
-                if(target_ip = toIPv6('::'), '', replaceRegexpOne(IPv6NumToString(target_ip), '^::ffff:', '')) AS target_ip,
-                host,
-                port,
-                metric_val,
-                window_sec,
-                detail
-             FROM {db}.anomalies
-             WHERE detected_at >= now64(3) - INTERVAL {{hours:UInt32}} HOUR{site_cond}
-             ORDER BY detected_at DESC
+                toUnixTimestamp64Milli(t.detected_at) AS detected_at_ms,
+                toString(t.rule) AS rule,
+                t.site,
+                t.node_id,
+                t.uid,
+                replaceRegexpOne(IPv6NumToString(t.client_ip), '^::ffff:', '') AS client_ip,
+                if(t.target_ip = toIPv6('::'), '', replaceRegexpOne(IPv6NumToString(t.target_ip), '^::ffff:', '')) AS target_ip,
+                t.host,
+                t.port,
+                t.metric_val,
+                t.window_sec,
+                t.detail
+             FROM {db}.anomalies AS t
+             WHERE t.detected_at >= now64(3) - INTERVAL {{hours:UInt32}} HOUR{site_cond}
+             ORDER BY t.detected_at DESC
              LIMIT {{limit:UInt32}}"
         );
         self.query_rows::<AlertSummary>(&sql, &params).await
@@ -775,17 +777,18 @@ impl ClickHouseClient {
         );
         let top_targets_sql = format!(
             "SELECT
-                if(target_ip = toIPv6('::'), '', replaceRegexpOne(IPv6NumToString(target_ip), '^::ffff:', '')) AS target_ip,
-                host,
-                toUInt64(sum(rows)) AS rows,
-                toUInt64(sum(conns)) AS conns,
-                toUInt64(sum(up)) AS up,
-                toUInt64(sum(down)) AS down
-             FROM {db}.target_hourly
-             WHERE hour >= toStartOfHour(now() - INTERVAL {{hours:UInt32}} HOUR){site_cond}
-             GROUP BY target_ip, host
+                if(t.target_ip = toIPv6('::'), '', replaceRegexpOne(IPv6NumToString(t.target_ip), '^::ffff:', '')) AS target_ip,
+                t.host,
+                toUInt64(sum(t.rows)) AS rows,
+                toUInt64(sum(t.conns)) AS conns,
+                toUInt64(sum(t.up)) AS up,
+                toUInt64(sum(t.down)) AS down
+             FROM {db}.target_hourly AS t
+             WHERE t.hour >= toStartOfHour(now() - INTERVAL {{hours:UInt32}} HOUR){}
+             GROUP BY t.target_ip, t.host
              ORDER BY conns DESC, (up + down) DESC
-             LIMIT 20"
+             LIMIT 20",
+            if site_cond.is_empty() { "" } else { " AND t.site = {site:String}" }
         );
 
         let (ov_rows, hourly_series, top_users, user_alerts, top_targets, db_anomalies, sites) = tokio::try_join!(
