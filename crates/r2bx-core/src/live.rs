@@ -6,9 +6,10 @@
 //! the target is final. The close event is emitted when the connection's
 //! `UserSlot` copy is dropped.
 
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 
 use r2bx_common::addr::{Destination, Host};
+use r2bx_common::auditlog::SharedUdpAudit;
 use r2bx_common::limiter::NodeLimiter;
 use r2bx_common::outbound::ParsedOutbound;
 use r2bx_common::user_table::UserSlot;
@@ -82,6 +83,113 @@ fn open_udp_slow(
         )
     };
     user.live_open("udp", dest, udp_proto(payload), out);
+}
+
+/// Whether `live_out` represents a panel relay route.
+#[inline]
+pub(crate) fn is_relay_label(live_out: &str) -> bool {
+    live_out == OUT_RELAY
+}
+
+/// Resolve the real remote destination IP for an established TCP stream.
+/// For proxy relays (SOCKS5/HTTP/Shadowsocks), `stream.peer_addr()` is the relay
+/// server IP, so only `orig_ip` (when client dialed an IP directly) is returned.
+#[inline]
+pub(crate) fn tcp_target_ip(
+    stream: &tokio::net::TcpStream,
+    ob: Option<&ParsedOutbound>,
+    orig_ip: Option<IpAddr>,
+) -> Option<IpAddr> {
+    if matches!(
+        ob,
+        Some(
+            ParsedOutbound::Socks5 { .. }
+                | ParsedOutbound::Http { .. }
+                | ParsedOutbound::Shadowsocks { .. }
+        )
+    ) {
+        return orig_ip;
+    }
+    stream.peer_addr().ok().map(|a| a.ip()).or(orig_ip)
+}
+
+/// Record an uplink UDP packet for multi-dest or single-dest UDP audit tracking.
+#[inline]
+pub(crate) fn udp_audit_up(
+    audit: &Option<SharedUdpAudit>,
+    limiter: &NodeLimiter,
+    egress: bool,
+    dest: &Destination,
+    peer: Option<SocketAddr>,
+    bytes: u64,
+    payload: &[u8],
+) {
+    if let Some(a) = audit {
+        udp_audit_up_slow(a, limiter, egress, dest, peer, bytes, payload);
+    }
+}
+
+#[cold]
+fn udp_audit_up_slow(
+    audit: &SharedUdpAudit,
+    limiter: &NodeLimiter,
+    egress: bool,
+    dest: &Destination,
+    peer: Option<SocketAddr>,
+    bytes: u64,
+    payload: &[u8],
+) {
+    let dest_ip = match dest.host {
+        Host::Ip(ip) => Some(ip),
+        Host::Domain(_) => None,
+    };
+    let is_relay = if egress {
+        false
+    } else {
+        relay_label(
+            limiter
+                .match_relay_outbound(&dest.host_str(), dest_ip, dest.port)
+                .as_ref(),
+        ) == OUT_RELAY
+    };
+    let target_ip = peer.map(|s| s.ip()).or(dest_ip);
+    audit
+        .lock()
+        .record_up(dest, target_ip, bytes, udp_proto(payload), is_relay);
+}
+
+#[inline]
+pub(crate) fn udp_audit_up_direct(
+    audit: &Option<SharedUdpAudit>,
+    dest: &Destination,
+    peer: Option<SocketAddr>,
+    bytes: u64,
+    payload: &[u8],
+    is_relay: bool,
+) {
+    if let Some(a) = audit {
+        let dest_ip = match dest.host {
+            Host::Ip(ip) => Some(ip),
+            Host::Domain(_) => None,
+        };
+        let target_ip = peer.map(|s| s.ip()).or(dest_ip);
+        a.lock()
+            .record_up(dest, target_ip, bytes, udp_proto(payload), is_relay);
+    }
+}
+
+#[inline]
+pub(crate) fn udp_audit_down(audit: &Option<SharedUdpAudit>, from: &Destination, bytes: u64) {
+    if let Some(a) = audit {
+        a.lock().record_down(from, bytes);
+    }
+}
+
+#[inline]
+pub(crate) fn udp_audit_sni(audit: &Option<SharedUdpAudit>, dest: &Destination, sni: &str) {
+    if let Some(a) = audit {
+        a.lock().update_sni(dest, sni);
+    }
 }
 
 /// Protocol label for a UDP session's first datagram.

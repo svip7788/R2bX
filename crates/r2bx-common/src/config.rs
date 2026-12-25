@@ -70,6 +70,8 @@ pub struct Conf {
     pub machines: Vec<MachineConfig>,
     #[serde(rename = "AllowCustomDNS", default, skip_serializing_if = "std::ops::Not::not")]
     pub allow_custom_dns: bool,
+    #[serde(rename = "AccessLog", default, skip_serializing_if = "Option::is_none")]
+    pub access_log: Option<AccessLogConfig>,
 }
 
 impl Default for Conf {
@@ -80,6 +82,100 @@ impl Default for Conf {
             machine: None,
             machines: Vec::new(),
             allow_custom_dns: false,
+            access_log: None,
+        }
+    }
+}
+
+/// Optional node-side access audit log uploader configuration.
+/// Can be set locally in `config.json` (`"AccessLog"`) or pushed dynamically
+/// per site via Xboard-pro `Machine` mode (`base_config.access_log`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccessLogConfig {
+    #[serde(rename = "Enable", alias = "enable", default)]
+    pub enable: bool,
+    #[serde(rename = "Endpoints", alias = "endpoints", default)]
+    pub endpoints: Vec<String>,
+    #[serde(rename = "Token", alias = "token", default)]
+    pub token: String,
+    #[serde(rename = "AgentName", alias = "agent_name", default)]
+    pub agent_name: String,
+    #[serde(
+        rename = "QueueCapacity",
+        alias = "queue_capacity",
+        default = "default_audit_queue_capacity"
+    )]
+    pub queue_capacity: usize,
+    #[serde(
+        rename = "MaxRetryBytes",
+        alias = "max_retry_bytes",
+        default = "default_audit_max_retry_bytes"
+    )]
+    pub max_retry_bytes: usize,
+    #[serde(
+        rename = "FlushIntervalMs",
+        alias = "flush_interval_ms",
+        default = "default_audit_flush_ms"
+    )]
+    pub flush_interval_ms: u64,
+    #[serde(
+        rename = "MaxBatchSize",
+        alias = "max_batch_size",
+        default = "default_audit_max_batch"
+    )]
+    pub max_batch_size: usize,
+    #[serde(
+        rename = "FoldThreshold",
+        alias = "fold_threshold",
+        default = "default_audit_fold_threshold"
+    )]
+    pub fold_threshold: u32,
+    #[serde(rename = "IgnoreHosts", alias = "ignore_hosts", default)]
+    pub ignore_hosts: Vec<String>,
+    #[serde(
+        rename = "TimeoutMs",
+        alias = "timeout_ms",
+        default = "default_audit_timeout_ms"
+    )]
+    pub timeout_ms: u64,
+    #[serde(rename = "AllowInsecureTls", alias = "allow_insecure_tls", default)]
+    pub allow_insecure_tls: bool,
+}
+
+fn default_audit_queue_capacity() -> usize {
+    65_536
+}
+fn default_audit_max_retry_bytes() -> usize {
+    32 * 1024 * 1024
+}
+fn default_audit_flush_ms() -> u64 {
+    3_000
+}
+fn default_audit_max_batch() -> usize {
+    4_096
+}
+fn default_audit_fold_threshold() -> u32 {
+    20
+}
+fn default_audit_timeout_ms() -> u64 {
+    5_000
+}
+
+impl Default for AccessLogConfig {
+    fn default() -> Self {
+        Self {
+            enable: false,
+            endpoints: Vec::new(),
+            token: String::new(),
+            agent_name: String::new(),
+            queue_capacity: default_audit_queue_capacity(),
+            max_retry_bytes: default_audit_max_retry_bytes(),
+            flush_interval_ms: default_audit_flush_ms(),
+            max_batch_size: default_audit_max_batch(),
+            fold_threshold: default_audit_fold_threshold(),
+            ignore_hosts: Vec::new(),
+            timeout_ms: default_audit_timeout_ms(),
+            allow_insecure_tls: false,
         }
     }
 }
@@ -252,14 +348,15 @@ pub struct NodeOptions {
     /// services bound to 127.0.0.1 on the node or to the provider's metadata API.
     #[serde(rename = "AllowPrivateOutbound", default)]
     pub allow_private_outbound: bool,
-    /// Relay QUIC (UDP 443) to IP targets. On by default: QUIC to an IP the
-    /// client resolved is not passed through blindly. Its ClientHello SNI is read
-    /// (GREASE ECH included) and resolved with the node's (unlock) DNS; a flow
-    /// whose SNI resolves elsewhere is re-addressed, and one whose target (e.g. a
-    /// TCP-only unlock SNI proxy) takes no QUIC, matches a proxy rule, or whose
-    /// SNI cannot be read in time gets a Version Negotiation, so the client moves
-    /// to TCP in 1 RTT instead of waiting out its QUIC timeout. Off, every QUIC
-    /// packet to an IP gets that Version Negotiation (HTTP/3 to IPs is disabled).
+    /// Relay QUIC (UDP 443) to IP targets. Off by default: exit-node DNS unlock
+    /// SNI proxies do not speak QUIC, and modern browsers send GREASE ECH on
+    /// every handshake (which cannot be distinguished from real ECH and thus
+    /// cannot re-address by SNI). Rejecting IP-addressed QUIC with a GREASE
+    /// Version Negotiation sends clients straight to TCP in 1 RTT with no
+    /// timeout stall, while domain-addressed QUIC (FakeDNS / system proxy) is
+    /// still resolved via the node's DNS and probed per target IP. Set `true`
+    /// to allow IP-addressed QUIC (plain-SNI flows route by SNI; ECH/GREASE-ECH
+    /// flows keep the client IP with deny-only outer SNI checks).
     #[serde(rename = "AllowQUIC", default = "default_allow_quic")]
     pub allow_quic: bool,
     #[serde(rename = "LimitConfig", default)]
@@ -277,7 +374,7 @@ fn default_device_online_min() -> i64 {
 }
 
 fn default_allow_quic() -> bool {
-    true
+    false
 }
 
 fn default_dns_type() -> String {
@@ -605,12 +702,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn quic_is_allowed_unless_turned_off() {
-        // Unset keeps the documented default (the SNI-aware QUIC path); an explicit
-        // value always wins, so nodes that set it are unaffected by the default.
+    fn quic_to_ip_is_rejected_unless_turned_on() {
         let o: NodeOptions = serde_json::from_str("{}").unwrap();
-        assert!(o.allow_quic);
-        assert!(NodeOptions::default().allow_quic);
+        assert!(!o.allow_quic);
+        assert!(!NodeOptions::default().allow_quic);
         let o: NodeOptions = serde_json::from_str(r#"{"AllowQUIC": false}"#).unwrap();
         assert!(!o.allow_quic);
         let o: NodeOptions = serde_json::from_str(r#"{"AllowQUIC": true}"#).unwrap();

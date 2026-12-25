@@ -1,3 +1,4 @@
+use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
@@ -7,6 +8,7 @@ use rustc_hash::FxHashMap;
 use sha2::{Digest, Sha256};
 
 use crate::addr::Destination;
+use crate::auditlog::{self, AuditConn};
 use crate::livelog::{self, LiveConn};
 use crate::types::{UserInfo, UserTraffic};
 
@@ -55,6 +57,9 @@ pub struct UserSlot {
     /// Set only on a per-connection copy made by [`UserSlot::track_live`] while an
     /// admin watches this user; never on the slots stored in the table.
     pub live: Option<Arc<LiveConn>>,
+    /// Set only on a per-connection copy when access audit logging is active for
+    /// this node's site; never on the slots stored in the table.
+    pub audit: Option<Arc<AuditConn>>,
 }
 
 impl UserSlot {
@@ -71,6 +76,7 @@ impl UserSlot {
             conn_limit: info.conn_limit,
             traffic,
             live: None,
+            audit: None,
         }
     }
 
@@ -80,6 +86,9 @@ impl UserSlot {
         if let Some(l) = &self.live {
             l.add_up(n);
         }
+        if let Some(a) = &self.audit {
+            a.add_up(n);
+        }
     }
 
     #[inline]
@@ -87,6 +96,9 @@ impl UserSlot {
         self.traffic.down.fetch_add(n, Ordering::Relaxed);
         if let Some(l) = &self.live {
             l.add_down(n);
+        }
+        if let Some(a) = &self.audit {
+            a.add_down(n);
         }
     }
 
@@ -106,7 +118,64 @@ impl UserSlot {
                 conn_limit: self.conn_limit,
                 traffic: self.traffic.clone(),
                 live: Some(conn),
+                audit: self.audit.clone(),
             }),
+        }
+    }
+
+    /// Per-connection view attaching both `livelog` (if watched) and `auditlog`
+    /// (if enabled for `tag`'s site). Zero allocations when neither is active.
+    #[inline]
+    pub fn track_conn(self: Arc<Self>, tag: &str, client_ip: IpAddr) -> Arc<Self> {
+        let live = livelog::track(tag, self.uid);
+        let audit = auditlog::track(tag, self.uid, client_ip);
+        if live.is_none() && audit.is_none() {
+            return self;
+        }
+        Arc::new(Self {
+            uid: self.uid,
+            uuid: self.uuid.clone(),
+            speed_limit: self.speed_limit,
+            device_limit: self.device_limit,
+            conn_limit: self.conn_limit,
+            traffic: self.traffic.clone(),
+            live: live.or_else(|| self.live.clone()),
+            audit: audit.or_else(|| self.audit.clone()),
+        })
+    }
+
+    /// Per-connection view attaching only `auditlog` (used after TCP/UDP split
+    /// so UDP sessions use `UdpAuditTracker` instead of an unused `AuditConn`).
+    #[inline]
+    pub fn track_audit(self: Arc<Self>, tag: &str, client_ip: IpAddr) -> Arc<Self> {
+        match auditlog::track(tag, self.uid, client_ip) {
+            None => self,
+            Some(conn) => Arc::new(Self {
+                uid: self.uid,
+                uuid: self.uuid.clone(),
+                speed_limit: self.speed_limit,
+                device_limit: self.device_limit,
+                conn_limit: self.conn_limit,
+                traffic: self.traffic.clone(),
+                live: self.live.clone(),
+                audit: Some(conn),
+            }),
+        }
+    }
+
+    /// Record an established TCP connection for access audit logging (no-op if disabled).
+    #[inline]
+    pub fn audit_open_tcp(
+        &self,
+        dest: &Destination,
+        target_ip: Option<IpAddr>,
+        proto: &str,
+        is_relay: bool,
+    ) {
+        if let Some(a) = &self.audit
+            && !a.is_open()
+        {
+            a.open_tcp(dest.host_str(), dest.port, target_ip, proto, is_relay);
         }
     }
 

@@ -1,0 +1,15 @@
+[Unit]
+Description=R2bX Access Audit Log Gateway & Forensic Console
+After=network-online.target docker.service clickhouse-server.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/r2bx-auditd serve -c /etc/r2bx-auditd/auditd.json
+Restart=always
+RestartSec=3
+LimitNOFILE=262144
+MemoryMax=2G
+
+[Install]
+WantedBy=multi-user.target

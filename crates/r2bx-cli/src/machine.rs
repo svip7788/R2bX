@@ -17,7 +17,7 @@ use tracing::{error, info, warn};
 use r2bx_common::config::{normalize_supported_node_type, MachineConfig};
 use r2bx_core::Engine;
 use r2bx_panel::machine::{MachineClient, MachineNode, V2bXStatus};
-use r2bx_common::livelog;
+use r2bx_common::{auditlog, livelog};
 use r2bx_panel::ws::{spawn_ws_client_with, DirectHandler, WSEvent, WSHandle};
 
 use crate::controller::NodeController;
@@ -250,6 +250,7 @@ async fn run_machine_loop(
     for h in closing {
         let _ = h.await;
     }
+    auditlog::clear_site_config(&cfg.api_host);
 }
 
 async fn try_connect_ws(
@@ -290,6 +291,11 @@ async fn handle_machine_ws_event(
 ) {
     match evt.event.as_str() {
         "sync.nodes" | "machine.nodes" => {
+            if let Some(al_val) = evt.data.get("access_log") {
+                if let Ok(al) = serde_json::from_value::<r2bx_common::config::AccessLogConfig>(al_val.clone()) {
+                    auditlog::set_site_config(&cfg.api_host, Some(&al));
+                }
+            }
             if let Some(nodes_val) = evt.data.get("nodes") {
                 if let Ok(nodes) = serde_json::from_value::<Vec<MachineNode>>(nodes_val.clone()) {
                     sync_nodes(cfg, client, engine, ws, Some(nodes), running, pull_secs).await;
@@ -1202,6 +1208,7 @@ async fn sync_nodes(
                     // the timer (a panic aborts the process).
                     *pull_secs = resp.base_config.pull_interval.clamp(10, 86_400);
                 }
+                auditlog::set_site_config(&cfg.api_host, resp.base_config.access_log.as_ref());
                 resp.nodes
             }
             Err(e) => {

@@ -1,0 +1,34 @@
+[package]
+name = "r2bx-auditd"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "r2bx-auditd"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+axum.workspace = true
+bytes.workspace = true
+clap.workspace = true
+flate2.workspace = true
+hex.workspace = true
+hmac.workspace = true
+mimalloc.workspace = true
+parking_lot.workspace = true
+rand.workspace = true
+reqwest.workspace = true
+rmp-serde.workspace = true
+rustc-hash.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+subtle.workspace = true
+time.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+url.workspace = true
+zstd.workspace = true
+r2bx-common = { path = "../r2bx-common" }

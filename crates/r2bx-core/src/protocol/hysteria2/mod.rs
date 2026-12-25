@@ -497,7 +497,7 @@ async fn handle_tcp_stream(
         conn.close(VarInt::from_u32(H3_ERR_NO_ERROR), b"credential revoked");
         return;
     }
-    let user = user.track_live(&cfg.tag);
+    let user = user.track_conn(&cfg.tag, client_ip);
 
     // 3. Immediately respond TCPResponse OK so the client starts sending application data
     //    (needed for SNI/HTTP/BT sniffing & HTTP latency probes).
@@ -521,8 +521,8 @@ async fn handle_tcp_stream(
             }
             _ => {}
         }
-        // A ClientHello split across reads (Chrome's post-quantum one): read on for
-        // up to SNIFF_TIMEOUT so its SNI, not the client-resolved IP, picks the address.
+        // A ClientHello split across reads (e.g. post-quantum key shares): read on for
+        // up to SNIFF_TIMEOUT so SNI and ECH presence are both known before routing.
         let deadline = tokio::time::Instant::now() + SNIFF_TIMEOUT;
         while !cfg.disable_sniffing && tls_sni_needs_more(&initial) {
             let more = tokio::select! {
@@ -581,8 +581,9 @@ async fn handle_tcp_stream(
     }
     // ip_watch after block rules (V2bX-pro order): rejected attempts never count.
     if cfg.limiter.has_ip_watch() {
+        let watched = ech_sni.as_deref().unwrap_or(&target_host);
         cfg.limiter
-            .check_ip_watch(user.uid, &client_ip_str, &orig_host, &target_host);
+            .check_ip_watch(user.uid, &client_ip_str, &orig_host, watched);
     }
 
     // Plaintext HTTP latency probe fast-reply (with keep-alive for mihomo unified-delay)
@@ -647,6 +648,8 @@ async fn handle_tcp_stream(
             }
         }
     };
+    let target_ip = crate::live::tcp_target_ip(&tcp, override_outbound.as_ref(), orig_ip);
+    user.audit_open_tcp(&dest, target_ip, proto, crate::live::is_relay_label(live_out));
 
     let (tcp_rd, mut tcp_wr) = tcp.into_split();
     if !initial.is_empty() {
@@ -927,6 +930,8 @@ async fn run_udp_session_worker(
     router.sniff_quic(!cfg.disable_sniffing);
 
     // Downlink UDP reader -> fragment & send QUIC datagrams
+    let udp_audit = r2bx_common::auditlog::track_udp_shared(&cfg.tag, user.uid, client_ip);
+    let down_audit = udp_audit.clone();
     let down_tr = transport.clone();
     let down_conn = conn.clone();
     let down_user = user.clone();
@@ -975,6 +980,7 @@ async fn run_udp_session_worker(
             down_act.touch();
             let n = payload.len();
             down_user.add_down(n as u64);
+            crate::live::udp_audit_down(&down_audit, &from, n as u64);
             if let Some(bh) = &down_bucket {
                 bh.wait(n).await;
             }
@@ -1054,9 +1060,18 @@ async fn run_udp_session_worker(
         if let Some(bh) = &bucket {
             bh.wait(payload.len()).await;
         }
-        router
+        let peer = router
             .send(&dest, &payload, &cfg.limiter, &cfg.dial_cfg, &done, &cancel, &act)
             .await;
+        crate::live::udp_audit_up(
+            &udp_audit,
+            &cfg.limiter,
+            user_egress.is_some(),
+            &dest,
+            peer,
+            payload.len() as u64,
+            &payload,
+        );
     }
 
     done.cancel();

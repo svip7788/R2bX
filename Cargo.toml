@@ -5,6 +5,7 @@ members = [
     "crates/r2bx-panel",
     "crates/r2bx-core",
     "crates/r2bx-cli",
+    "crates/r2bx-auditd",
 ]
 
 [workspace.package]
@@ -15,13 +16,16 @@ license = "MPL-2.0"
 [workspace.dependencies]
 anyhow = "1.0"
 arc-swap = "1.7"
+axum = "0.8"
 aws-lc-rs = "1.12"
 base64 = "0.22"
 blake2 = "0.10"
 bytes = "1.10"
 clap = { version = "4.5", features = ["derive", "env"] }
+flate2 = "1.0"
 futures-util = "0.3"
 hex = "0.4"
+hmac = "0.12"
 libc = "0.2"
 md-5 = "0.10"
 mimalloc = { version = "0.1", default-features = false }
@@ -43,6 +47,7 @@ serde_json = "1.0"
 sha2 = "0.10"
 shadowsocks = { version = "1.25", default-features = false, features = ["aead-cipher", "aead-cipher-2022"] }
 socket2 = { version = "0.5", features = ["all"] }
+subtle = "2.6"
 tokio = { version = "1.44", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync", "signal", "process", "fs"] }
 time = "0.3"
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
@@ -53,6 +58,7 @@ url = "2.5"
 uuid = { version = "1.16", features = ["v4"] }
 webpki-roots = "1.0"
 zip = { version = "2.2", default-features = false, features = ["deflate"] }
+zstd = "0.13"
 
 [profile.release]
 opt-level = 3

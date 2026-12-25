@@ -1,4 +1,6 @@
 pub mod addr;
+pub mod audit_proto;
+pub mod auditlog;
 pub mod buf_pool;
 pub mod cancel;
 pub mod config;

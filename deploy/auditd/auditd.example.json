@@ -1,0 +1,41 @@
+{
+  "Listen": "0.0.0.0:9100",
+  "IngestTokens": [
+    "CHANGE_ME_STRONG_INGEST_TOKEN"
+  ],
+  "MaxCompressedBodyBytes": 16777216,
+  "MaxDecompressedBodyBytes": 67108864,
+  "ClickHouse": {
+    "Url": "http://127.0.0.1:8123",
+    "Database": "r2bx_audit",
+    "User": "default",
+    "Password": "CHANGE_ME_CH_PASSWORD",
+    "FlushIntervalMs": 2000,
+    "MaxBatchRows": 100000,
+    "QueryTimeoutSec": 30,
+    "AutoInitSchema": true,
+    "RetentionDays": 30
+  },
+  "Wal": {
+    "Dir": "/var/lib/r2bx-auditd/wal",
+    "MaxBytes": 21474836480
+  },
+  "Anomaly": {
+    "Enable": true,
+    "WindowSec": 60,
+    "CooldownSec": 300,
+    "CcConnThreshold": 2000,
+    "ScanTargetThreshold": 300,
+    "UpSpikeBytes": 536870912,
+    "WebhookUrl": "",
+    "TelegramBotToken": "",
+    "TelegramChatId": ""
+  },
+  "Web": {
+    "Enable": true,
+    "Username": "admin",
+    "Password": "CHANGE_ME_WEB_PASSWORD",
+    "AdminToken": "CHANGE_ME_XBOARD_ADMIN_TOKEN",
+    "MaxExportRows": 100000
+  }
+}

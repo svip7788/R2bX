@@ -63,26 +63,32 @@ jobs:
         if: github.ref_type != 'tag' && matrix.asset == 'linux-64'
         run: cargo test --workspace
 
-      - name: Build static R2bX binary
+      - name: Build static R2bX and r2bx-auditd binaries
         env:
           CC_x86_64_unknown_linux_musl: musl-gcc
           CC_aarch64_unknown_linux_musl: musl-gcc
-        run: cargo build --release --target ${{ matrix.target }} --bin R2bX
+        run: cargo build --release --target ${{ matrix.target }} --bin R2bX --bin r2bx-auditd
 
       - name: Package release zip
         run: |
-          mkdir -p build_assets
+          mkdir -p build_assets auditd_assets
           cp target/${{ matrix.target }}/release/R2bX build_assets/R2bX
           cp README.md LICENSE example/config.json install/99-r2bx-performance.conf install/R2bX.sh install/install.sh scripts/bbr.sh build_assets/
           pushd build_assets
           zip -9vr ../R2bX-${{ matrix.asset }}.zip .
           popd
-          FILE=./R2bX-${{ matrix.asset }}.zip
-          DGST=$FILE.dgst
-          for METHOD in md5 sha1 sha256 sha512; do
-            openssl dgst -$METHOD "$FILE" | sed 's/([^)]*)//g' >> "$DGST"
+          cp target/${{ matrix.target }}/release/r2bx-auditd auditd_assets/r2bx-auditd
+          cp LICENSE deploy/auditd/schema.sql deploy/auditd/docker-compose.yml deploy/auditd/auditd.example.json deploy/auditd/r2bx-auditd.service deploy/auditd/storage_s3_r2.xml.example deploy/auditd/install-auditd.sh deploy/auditd/README.md auditd_assets/
+          pushd auditd_assets
+          zip -9vr ../r2bx-auditd-${{ matrix.asset }}.zip .
+          popd
+          for FILE in ./R2bX-${{ matrix.asset }}.zip ./r2bx-auditd-${{ matrix.asset }}.zip; do
+            DGST=$FILE.dgst
+            for METHOD in md5 sha1 sha256 sha512; do
+              openssl dgst -$METHOD "$FILE" | sed 's/([^)]*)//g' >> "$DGST"
+            done
           done
-          ls -lh build_assets/R2bX "$FILE"
+          ls -lh build_assets/R2bX auditd_assets/r2bx-auditd ./R2bX-${{ matrix.asset }}.zip ./r2bx-auditd-${{ matrix.asset }}.zip
 
       - name: Upload artifact
         uses: actions/upload-artifact@v7
@@ -91,6 +97,8 @@ jobs:
           path: |
             ./R2bX-${{ matrix.asset }}.zip
             ./R2bX-${{ matrix.asset }}.zip.dgst
+            ./r2bx-auditd-${{ matrix.asset }}.zip
+            ./r2bx-auditd-${{ matrix.asset }}.zip.dgst
 
       - name: Upload binaries to release
         uses: softprops/action-gh-release@v2
@@ -99,3 +107,5 @@ jobs:
           files: |
             ./R2bX-${{ matrix.asset }}.zip
             ./R2bX-${{ matrix.asset }}.zip.dgst
+            ./r2bx-auditd-${{ matrix.asset }}.zip
+            ./r2bx-auditd-${{ matrix.asset }}.zip.dgst

@@ -208,6 +208,12 @@ pub struct VisionPadder {
     write_once_uuid: Option<[u8; 16]>,
     pub is_padding: bool,
     pub switch_to_direct_after_write: bool,
+    // Track partial inner TLS records across TCP reads so 64 KiB coalescing or
+    // MSS fragmentation still hits a clean 0x17 record boundary for splice(2).
+    tls_rec_rem: usize,
+    tls_rec_is_app: bool,
+    tls_hdr_buf: [u8; 5],
+    tls_hdr_len: u8,
 }
 
 impl VisionPadder {
@@ -216,6 +222,10 @@ impl VisionPadder {
             write_once_uuid: Some(user_uuid),
             is_padding: true,
             switch_to_direct_after_write: false,
+            tls_rec_rem: 0,
+            tls_rec_is_app: false,
+            tls_hdr_buf: [0u8; 5],
+            tls_hdr_len: 0,
         }
     }
 
@@ -223,11 +233,56 @@ impl VisionPadder {
     /// When `switch_to_direct_after_write` becomes `true`, caller must write the returned bytes
     /// over outer TLS and then immediately switch outer writer to raw direct TCP mode!
     pub fn pad(&mut self, data: &[u8], filter: &VisionTlsFilter) -> Vec<u8> {
+        self.pad_inner(data, filter, false).0
+    }
+
+    /// Like [`pad`], but may stop padding at the last complete TLS 1.3 `0x17 0x03 0x03`
+    /// ApplicationData record inside `data`. Returns `(padded_bytes, direct_tail_offset)`:
+    /// after writing `padded_bytes` and switching outer writer to direct mode, the caller
+    /// writes `&data[direct_tail_offset..]` raw over TCP.
+    pub fn pad_split(&mut self, data: &[u8], filter: &VisionTlsFilter) -> (Vec<u8>, usize) {
+        self.pad_inner(data, filter, true)
+    }
+
+    fn pad_inner(
+        &mut self,
+        data: &[u8],
+        filter: &VisionTlsFilter,
+        allow_split: bool,
+    ) -> (Vec<u8>, usize) {
         if !self.is_padding {
-            return data.to_vec();
+            return (data.to_vec(), data.len());
         }
 
-        let is_complete = is_complete_tls_app_records(data);
+        if filter.is_tls && filter.is_tls12_or_above {
+            if let Some(split_at) = self.scan_tls_app_split(data, allow_split) {
+                let mut out = Vec::with_capacity(split_at + 1024);
+                let head = &data[..split_at];
+                let chunks: Vec<&[u8]> = if head.len() >= MAX_VISION_BLOCK_SIZE - 21 {
+                    head.chunks(MAX_VISION_BLOCK_SIZE / 2).collect()
+                } else {
+                    vec![head]
+                };
+                self.is_padding = false;
+                let end_cmd = if filter.enable_xtls {
+                    self.switch_to_direct_after_write = true;
+                    CMD_PADDING_DIRECT
+                } else {
+                    CMD_PADDING_END
+                };
+                for (i, chunk) in chunks.iter().enumerate() {
+                    let cmd = if i + 1 == chunks.len() { end_cmd } else { CMD_PADDING_CONTINUE };
+                    self.append_padded_block(&mut out, chunk, cmd, i == 0);
+                }
+                if filter.enable_xtls {
+                    return (out, split_at);
+                }
+                // TLS 1.2 stays on outer TLS; append any tail unpadded in the same write.
+                out.extend_from_slice(&data[split_at..]);
+                return (out, data.len());
+            }
+        }
+
         let mut out = Vec::with_capacity(data.len() + 1024);
 
         // Split oversized chunks so each Vision block stays <= 8192 bytes (matching ReshapeMultiBuffer)
@@ -237,30 +292,9 @@ impl VisionPadder {
             vec![data]
         };
 
-        let mut long_padding = filter.is_tls;
+        let long_padding = filter.is_tls;
         for (i, chunk) in chunks.iter().enumerate() {
-            let is_last = i + 1 == chunks.len();
-            if filter.is_tls
-                && chunk.len() >= 6
-                && chunk.starts_with(TLS_APPLICATION_DATA_START)
-                && is_complete
-            {
-                if filter.enable_xtls {
-                    self.switch_to_direct_after_write = true;
-                }
-                let cmd = if is_last {
-                    if filter.enable_xtls {
-                        CMD_PADDING_DIRECT
-                    } else {
-                        CMD_PADDING_END
-                    }
-                } else {
-                    CMD_PADDING_CONTINUE
-                };
-                self.append_padded_block(&mut out, chunk, cmd, true);
-                self.is_padding = false;
-                long_padding = false;
-            } else if !filter.is_tls12_or_above && filter.packets_remaining <= 1 {
+            if !filter.is_tls12_or_above && filter.packets_remaining <= 1 {
                 self.is_padding = false;
                 self.append_padded_block(&mut out, chunk, CMD_PADDING_END, long_padding);
                 // Append any remaining chunks unpadded
@@ -268,21 +302,114 @@ impl VisionPadder {
                     out.extend_from_slice(rem);
                 }
                 break;
+            }
+            self.append_padded_block(&mut out, chunk, CMD_PADDING_CONTINUE, long_padding);
+        }
+
+        (out, data.len())
+    }
+
+    /// Scan TLS record boundaries in `data`. Returns `Some(split_at)` when at least
+    /// one complete `0x17 0x03 0x03` AppData record finishes in `data` and this read
+    /// carried no `0x16`/`0x14`/`0x15` handshake/control record (keeping the entire
+    /// handshake flight padded with `CMD_PADDING_CONTINUE`, matching Xray).
+    fn scan_tls_app_split(&mut self, data: &[u8], allow_split: bool) -> Option<usize> {
+        if data.is_empty() {
+            return None;
+        }
+        let mut pos = 0usize;
+        let mut saw_non_app = false;
+        let mut last_app_end: Option<usize> = None;
+
+        if self.tls_rec_rem > 0 {
+            let valid_tail = |rem: &[u8]| {
+                matches!(rem[0], 0x14..=0x17) && (rem.len() < 2 || rem[1] == 0x03)
+            };
+            // Drop stale remainder if the previous record header length didn't match
+            // what follows (e.g. non-standard handshake framing) and resync from 0.
+            let stale = (!self.tls_rec_is_app && is_complete_tls_app_records(data))
+                || (data.len() > self.tls_rec_rem && !valid_tail(&data[self.tls_rec_rem..]));
+            if stale {
+                self.tls_rec_rem = 0;
+                self.tls_rec_is_app = false;
+            } else if data.len() < self.tls_rec_rem {
+                self.tls_rec_rem -= data.len();
+                return None;
             } else {
-                let cmd = if is_last && !self.is_padding {
-                    if filter.enable_xtls {
-                        CMD_PADDING_DIRECT
-                    } else {
-                        CMD_PADDING_END
-                    }
+                pos = self.tls_rec_rem;
+                self.tls_rec_rem = 0;
+                if self.tls_rec_is_app {
+                    last_app_end = Some(pos);
                 } else {
-                    CMD_PADDING_CONTINUE
-                };
-                self.append_padded_block(&mut out, chunk, cmd, long_padding);
+                    saw_non_app = true;
+                }
+                self.tls_rec_is_app = false;
             }
         }
 
-        out
+        while pos < data.len() {
+            let hdr: [u8; 5];
+            if self.tls_hdr_len > 0 {
+                let need = 5 - self.tls_hdr_len as usize;
+                let take = need.min(data.len() - pos);
+                self.tls_hdr_buf[self.tls_hdr_len as usize..self.tls_hdr_len as usize + take]
+                    .copy_from_slice(&data[pos..pos + take]);
+                self.tls_hdr_len += take as u8;
+                pos += take;
+                if self.tls_hdr_len < 5 {
+                    if allow_split && last_app_end.is_some() && !saw_non_app {
+                        self.tls_hdr_len = 0;
+                        return last_app_end;
+                    }
+                    return None;
+                }
+                hdr = self.tls_hdr_buf;
+                self.tls_hdr_len = 0;
+            } else if data.len() - pos < 5 {
+                if allow_split && last_app_end.is_some() && !saw_non_app {
+                    return last_app_end;
+                }
+                let rem = &data[pos..];
+                if matches!(rem[0], 0x14..=0x17) && (rem.len() < 2 || rem[1] == 0x03) {
+                    self.tls_hdr_buf[..rem.len()].copy_from_slice(rem);
+                    self.tls_hdr_len = rem.len() as u8;
+                }
+                return None;
+            } else {
+                hdr = [data[pos], data[pos + 1], data[pos + 2], data[pos + 3], data[pos + 4]];
+                pos += 5;
+            }
+
+            if !matches!(hdr[0], 0x14..=0x17) || hdr[1] != 0x03 || hdr[2] > 0x04 {
+                if allow_split && last_app_end.is_some() && !saw_non_app {
+                    return last_app_end;
+                }
+                return None;
+            }
+            let rec_len = u16::from_be_bytes([hdr[3], hdr[4]]) as usize;
+            let is_app = &hdr[..3] == TLS_APPLICATION_DATA_START;
+            if pos + rec_len <= data.len() {
+                pos += rec_len;
+                if is_app {
+                    last_app_end = Some(pos);
+                } else {
+                    saw_non_app = true;
+                }
+            } else {
+                if allow_split && last_app_end.is_some() && !saw_non_app {
+                    return last_app_end;
+                }
+                self.tls_rec_rem = (pos + rec_len) - data.len();
+                self.tls_rec_is_app = is_app;
+                return None;
+            }
+        }
+
+        if saw_non_app {
+            None
+        } else {
+            last_app_end
+        }
     }
 
     fn append_padded_block(&mut self, out: &mut Vec<u8>, content: &[u8], cmd: u8, long_padding: bool) {
@@ -426,5 +553,78 @@ mod tests {
         let (u2, _) = non_padded.unpad(b"GET /");
         assert_eq!(u2, &[0x42, 0x42, 0x42, b'G', b'E', b'T', b' ', b'/']);
         assert!(!non_padded.within_padding);
+    }
+
+    /// A 64 KiB read cuts the 4th 16406-byte TLS record in half (65536 = 3*16406 + 16318);
+    /// `pad_split` must switch to direct at the 3rd record boundary and return the 4th record
+    /// prefix cleanly for raw TCP so Linux `splice(2)` still engages.
+    #[test]
+    fn coalesced_64k_and_fragmented_records_still_switch_to_direct() {
+        let uuid = [0x42u8; 16];
+        let filter = VisionTlsFilter {
+            is_tls: true,
+            is_tls12_or_above: true,
+            enable_xtls: true,
+            ..Default::default()
+        };
+        let mut stream = Vec::new();
+        for fill in [0xA1u8, 0xB2, 0xC3, 0xD4] {
+            stream.extend_from_slice(&[0x17, 0x03, 0x03, 0x40, 0x11]); // 16401 B body
+            stream.resize(stream.len() + 0x4011, fill);
+        }
+
+        // Case 1: full 64 KiB read (3 complete records + 16318 B of record 4)
+        let read_64k = &stream[..65536];
+        assert!(!is_complete_tls_app_records(read_64k));
+        let mut padder = VisionPadder::new(uuid);
+        let (padded, tail_off) = padder.pad_split(read_64k, &filter);
+        assert!(padder.switch_to_direct_after_write);
+        assert!(!padder.is_padding);
+        assert_eq!(tail_off, 3 * 16406);
+        assert_eq!(&read_64k[tail_off..tail_off + 3], &[0x17, 0x03, 0x03]);
+
+        let mut unpadder = VisionUnpadder::new(uuid);
+        let (mut got, leftover) = unpadder.unpad(&padded);
+        assert!(unpadder.switch_to_direct);
+        assert!(leftover.is_empty());
+        got.extend_from_slice(&read_64k[tail_off..]);
+        assert_eq!(got, read_64k);
+
+        // Case 2: MSS-fragmented single 16406 B record (14480 B, then 1926 B + 16406 B + 100 B)
+        let mut padder2 = VisionPadder::new(uuid);
+        let (p1, off1) = padder2.pad_split(&stream[..14480], &filter);
+        assert!(!padder2.switch_to_direct_after_write);
+        assert!(padder2.is_padding);
+        assert_eq!(off1, 14480);
+
+        let chunk2 = &stream[14480..2 * 16406 + 100];
+        let (p2, off2) = padder2.pad_split(chunk2, &filter);
+        assert!(padder2.switch_to_direct_after_write);
+        assert!(!padder2.is_padding);
+        assert_eq!(off2, 2 * 16406 - 14480);
+
+        let mut unpadder2 = VisionUnpadder::new(uuid);
+        let (mut got2, _) = unpadder2.unpad(&p1);
+        assert!(!unpadder2.switch_to_direct);
+        let (u2, _) = unpadder2.unpad(&p2);
+        assert!(unpadder2.switch_to_direct);
+        got2.extend_from_slice(&u2);
+        got2.extend_from_slice(&chunk2[off2..]);
+        assert_eq!(got2, &stream[..2 * 16406 + 100]);
+
+        // Case 3: ServerHello (0x16) + CCS (0x14) + EncryptedHandshake (0x17) stays padded;
+        // next AppData chunk switches to direct.
+        let mut hs_chunk = vec![0x16, 0x03, 0x03, 0x00, 0x04, 1, 2, 3, 4];
+        hs_chunk.extend_from_slice(&[0x14, 0x03, 0x03, 0x00, 0x01, 0x01]);
+        hs_chunk.extend_from_slice(&[0x17, 0x03, 0x03, 0x00, 0x04, 5, 6, 7, 8]);
+        let mut padder3 = VisionPadder::new(uuid);
+        let (_, hs_off) = padder3.pad_split(&hs_chunk, &filter);
+        assert!(!padder3.switch_to_direct_after_write);
+        assert!(padder3.is_padding);
+        assert_eq!(hs_off, hs_chunk.len());
+
+        let (_, app_off) = padder3.pad_split(&stream[..16406 + 7], &filter);
+        assert!(padder3.switch_to_direct_after_write);
+        assert_eq!(app_off, 16406);
     }
 }

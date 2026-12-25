@@ -1,0 +1,813 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>R2bX 访问审计与异常监控中心</title>
+<style>
+  :root {
+    --bg: #f6f8fb;
+    --card: #ffffff;
+    --border: #e5e9f0;
+    --text: #111827;
+    --muted: #6b7280;
+    --primary: #2563eb;
+    --primary-bg: #eff6ff;
+    --green: #15803d;
+    --green-bg: #ecfdf5;
+    --green-bd: #bbf7d0;
+    --blue: #0369a1;
+    --blue-bg: #f0f9ff;
+    --blue-bd: #bae6fd;
+    --amber: #b45309;
+    --amber-bg: #fffbeb;
+    --amber-bd: #fde68a;
+    --red: #b91c1c;
+    --red-bg: #fef2f2;
+    --red-bd: #fecaca;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; background: var(--bg); color: var(--text); font-size: 13px; }
+  a { color: var(--primary); text-decoration: none; }
+  .topbar { background: var(--card); border-bottom: 1px solid var(--border); padding: 0 20px; height: 54px; display: flex; align-items: center; gap: 20px; position: sticky; top: 0; z-index: 20; }
+  .brand { font-weight: 700; font-size: 15px; display: flex; align-items: center; gap: 8px; }
+  .brand-dot { width: 9px; height: 9px; border-radius: 99px; background: #22c55e; display: inline-block; }
+  .nav { display: flex; gap: 4px; }
+  .nav button { background: transparent; border: none; padding: 8px 14px; border-radius: 8px; cursor: pointer; font-size: 13px; color: var(--muted); font-weight: 500; }
+  .nav button:hover { background: #f3f4f6; color: var(--text); }
+  .nav button.active { background: var(--primary-bg); color: var(--primary); font-weight: 600; }
+  .spacer { flex: 1; }
+  .pill { display: inline-flex; align-items: center; gap: 4px; padding: 2px 8px; border-radius: 6px; font-size: 12px; font-weight: 500; border: 1px solid transparent; white-space: nowrap; }
+  .pill-tcp { color: var(--green); background: var(--green-bg); border-color: var(--green-bd); }
+  .pill-udp { color: var(--blue); background: var(--blue-bg); border-color: var(--blue-bd); }
+  .pill-dur-s { color: var(--blue); background: var(--blue-bg); border-color: var(--blue-bd); }
+  .pill-dur-ms { color: var(--green); background: var(--green-bg); border-color: var(--green-bd); }
+  .pill-high { color: var(--red); background: var(--red-bg); border-color: var(--red-bd); font-weight: 600; }
+  .pill-med { color: var(--amber); background: var(--amber-bg); border-color: var(--amber-bd); font-weight: 600; }
+  .pill-watch { color: var(--muted); background: #f3f4f6; border-color: var(--border); }
+  .pill-fold { color: var(--red); background: var(--red-bg); border-color: var(--red-bd); font-family: var(--mono); font-size: 11px; margin-left: 4px; }
+  .wrap { max-width: 1640px; margin: 0 auto; padding: 16px 20px 40px; }
+  .card { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 14px 16px; margin-bottom: 14px; }
+  .card-hd { display: flex; align-items: center; justify-content: space-between; margin-bottom: 12px; gap: 12px; flex-wrap: wrap; }
+  .card-title { font-size: 14px; font-weight: 600; display: flex; align-items: center; gap: 8px; }
+  .kpi-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 12px; margin-bottom: 14px; }
+  .kpi { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 14px 16px; }
+  .kpi.danger { border-color: var(--red-bd); background: linear-gradient(180deg, #fff5f5 0%, #ffffff 70%); }
+  .kpi-label { font-size: 12px; color: var(--muted); margin-bottom: 6px; }
+  .kpi-val { font-size: 22px; font-weight: 700; font-family: var(--mono); letter-spacing: -0.5px; }
+  .kpi-sub { font-size: 11px; color: var(--muted); margin-top: 4px; }
+  .filters { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  input, select { height: 32px; padding: 0 9px; border: 1px solid #d1d5db; border-radius: 7px; font-size: 12.5px; background: #fff; color: var(--text); outline: none; }
+  input:focus, select:focus { border-color: var(--primary); box-shadow: 0 0 0 2px rgba(37,99,235,0.12); }
+  .btn { height: 32px; padding: 0 12px; border-radius: 7px; border: 1px solid #d1d5db; background: #fff; color: var(--text); cursor: pointer; font-size: 12.5px; font-weight: 500; display: inline-flex; align-items: center; gap: 5px; }
+  .btn:hover { background: #f9fafb; }
+  .btn-primary { background: var(--primary); color: #fff; border-color: var(--primary); }
+  .btn-primary:hover { background: #1d4ed8; }
+  .btn-xs { height: 24px; padding: 0 8px; font-size: 11.5px; border-radius: 5px; }
+  .summary-bar { font-size: 13px; color: #374151; padding: 4px 0 10px; display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+  .table-wrap { overflow-x: auto; border: 1px solid var(--border); border-radius: 8px; }
+  table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+  th { text-align: left; background: #f9fafb; color: #4b5563; font-weight: 600; padding: 9px 10px; border-bottom: 1px solid var(--border); white-space: nowrap; user-select: none; }
+  th.sortable { cursor: pointer; }
+  th.sortable:hover { color: var(--primary); }
+  td { padding: 8px 10px; border-bottom: 1px solid #f1f5f9; white-space: nowrap; vertical-align: middle; }
+  tr:last-child td { border-bottom: none; }
+  tr:hover td { background: #f8fafc; }
+  .mono { font-family: var(--mono); }
+  .click { cursor: pointer; color: #1d4ed8; }
+  .click:hover { text-decoration: underline; }
+  .muted { color: var(--muted); }
+  .grid-2 { display: grid; grid-template-columns: 1.45fr 1fr; gap: 14px; }
+  @media (max-width: 1100px) { .grid-2 { grid-template-columns: 1fr; } }
+  .chart-box { width: 100%; height: 200px; }
+  .pager { display: flex; align-items: center; justify-content: flex-end; gap: 8px; margin-top: 12px; }
+  .empty { text-align: center; padding: 36px 12px; color: var(--muted); }
+  .login-mask { position: fixed; inset: 0; background: #f1f5f9; display: flex; align-items: center; justify-content: center; z-index: 50; }
+  .login-card { width: 340px; background: #fff; border: 1px solid var(--border); border-radius: 12px; padding: 24px; box-shadow: 0 10px 30px rgba(0,0,0,.06); }
+  .login-card h2 { margin: 0 0 6px; font-size: 18px; }
+  .login-card p { margin: 0 0 16px; color: var(--muted); font-size: 12.5px; }
+  .login-card input { width: 100%; margin-bottom: 10px; height: 36px; }
+  .login-card .btn-primary { width: 100%; height: 36px; justify-content: center; }
+  .err { color: var(--red); font-size: 12px; margin-bottom: 8px; }
+  .tag-list { display: flex; flex-wrap: wrap; gap: 4px; }
+  .tag { background: #fee2e2; color: #991b1b; padding: 1px 6px; border-radius: 4px; font-size: 11px; }
+  .tag.warn { background: #fef3c7; color: #92400e; }
+  .trunc { max-width: 280px; overflow: hidden; text-overflow: ellipsis; display: inline-block; vertical-align: bottom; }
+  .hidden { display: none !important; }
+</style>
+</head>
+<body>
+
+<div id="loginMask" class="login-mask hidden">
+  <form id="loginForm" class="login-card">
+    <h2>R2bX 访问审计中心</h2>
+    <p>独立高吞吐日志与异常监控后台</p>
+    <div id="loginErr" class="err hidden"></div>
+    <input id="loginUser" placeholder="管理员用户名" value="admin" required />
+    <input id="loginPass" type="password" placeholder="管理员密码" required />
+    <button type="submit" class="btn btn-primary">登录</button>
+  </form>
+</div>
+
+<header class="topbar">
+  <div class="brand"><span class="brand-dot" id="liveDot"></span> R2bX 访问审计中心</div>
+  <nav class="nav" id="mainNav">
+    <button data-tab="dashboard" class="active">异常仪表板</button>
+    <button data-tab="logs">访问明细</button>
+    <button data-tab="forensics">通报反查</button>
+    <button data-tab="health">采集监控</button>
+  </nav>
+  <div class="spacer"></div>
+  <span id="healthBadge" class="pill pill-watch">检测中...</span>
+  <button id="logoutBtn" class="btn btn-xs">退出</button>
+</header>
+
+<main class="wrap">
+  <!-- TAB 1: ANOMALY DASHBOARD -->
+  <section id="tab-dashboard">
+    <div class="card">
+      <div class="filters">
+        <strong style="margin-right:4px">异常与流量总览</strong>
+        <select id="dashHours">
+          <option value="1">近 1 小时</option>
+          <option value="6">近 6 小时</option>
+          <option value="24" selected>近 24 小时</option>
+          <option value="168">近 7 天</option>
+        </select>
+        <select id="dashSite"><option value="">全部站点</option></select>
+        <button class="btn btn-primary" id="dashRefresh">刷新仪表板</button>
+        <label style="margin-left:auto;display:flex;align-items:center;gap:5px;color:var(--muted);cursor:pointer">
+          <input type="checkbox" id="dashAuto" style="height:auto" checked /> 每 15 秒自动刷新
+        </label>
+      </div>
+    </div>
+
+    <div class="kpi-grid" id="dashKpis"></div>
+
+    <div class="card">
+      <div class="card-hd">
+        <div class="card-title">🚨 异常用户风险榜（高危置顶，一目了然）</div>
+        <span class="muted">综合实时 CC/扫描/异常上行告警 + 连接频次与上行占比自动评分，点击 UID 直接查明细</span>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>风险等级</th>
+              <th>站点</th>
+              <th>用户 ID</th>
+              <th>异常特征 / 触发原因</th>
+              <th>告警数</th>
+              <th>总连接数</th>
+              <th>上行</th>
+              <th>下行</th>
+              <th>上行占比</th>
+              <th>操作</th>
+            </tr>
+          </thead>
+          <tbody id="suspiciousBody"><tr><td colspan="10" class="empty">加载中...</td></tr></tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="grid-2">
+      <div class="card">
+        <div class="card-hd">
+          <div class="card-title">📈 小时级连接与流量波峰趋势</div>
+          <span class="muted" id="chartHint">柱高 = 连接次数</span>
+        </div>
+        <div id="trendChart" class="chart-box"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-hd">
+          <div class="card-title">⚡ 实时异常告警动态</div>
+          <span class="muted">最新 20 条</span>
+        </div>
+        <div class="table-wrap" style="max-height:220px;overflow-y:auto">
+          <table>
+            <thead><tr><th>时间</th><th>规则</th><th>UID</th><th>目标</th><th>详情</th></tr></thead>
+            <tbody id="alertsBody"><tr><td colspan="5" class="empty">暂无异常告警</td></tr></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-hd">
+        <div class="card-title">🎯 全网高频访问目标 TOP 20（点目标一键进通报反查）</div>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>访问域名</th><th>目标 IP</th><th>连接次数</th><th>记录条数</th><th>上行</th><th>下行</th><th>操作</th></tr></thead>
+          <tbody id="topTargetsBody"><tr><td colspan="7" class="empty">加载中...</td></tr></tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB 2: ACCESS LOGS (SCREENSHOT STYLE) -->
+  <section id="tab-logs" class="hidden">
+    <div class="card">
+      <div class="filters">
+        <select id="logQuickRange">
+          <option value="15">近 15 分钟</option>
+          <option value="60" selected>近 1 小时</option>
+          <option value="360">近 6 小时</option>
+          <option value="1440">近 24 小时</option>
+          <option value="10080">近 7 天</option>
+          <option value="custom">自定义时间</option>
+        </select>
+        <input id="logStart" type="datetime-local" title="开始时间" />
+        <input id="logEnd" type="datetime-local" title="结束时间" />
+        <select id="logSite"><option value="">全部站点</option></select>
+        <input id="logNode" placeholder="节点 ID" style="width:84px" />
+        <input id="logUid" placeholder="用户 ID" style="width:96px" />
+        <input id="logClientIp" placeholder="用户 IP / CIDR" style="width:140px" />
+        <select id="logNet" style="width:84px">
+          <option value="">协议</option>
+          <option value="tcp">TCP</option>
+          <option value="udp">UDP</option>
+        </select>
+        <input id="logHost" placeholder="访问地址/域名" style="width:165px" />
+        <input id="logTargetIp" placeholder="目标 IP / CIDR" style="width:140px" />
+        <input id="logPort" placeholder="端口" style="width:72px" />
+        <label style="display:inline-flex;align-items:center;gap:4px;color:var(--muted)">
+          <input type="checkbox" id="logFoldedOnly" style="height:auto" /> 仅看CC折叠
+        </label>
+        <button class="btn btn-primary" id="logSearchBtn">查询</button>
+        <button class="btn" id="logResetBtn">重置</button>
+        <button class="btn" id="logExportBtn">导出 CSV</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="summary-bar">
+        <div id="logSummary" class="mono">共 0 条，上行 0B，下行 0B</div>
+        <div class="muted">提示：点击表头排序；点击 UID / 用户 IP / 访问地址 / 目标 IP 可快速下钻筛选</div>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th class="sortable" data-sort="started_at">开始时间 ⇅</th>
+              <th class="sortable" data-sort="duration_ms">持续时间 ⇅</th>
+              <th>站点</th>
+              <th>节点 ID</th>
+              <th>用户 ID</th>
+              <th>用户 IP</th>
+              <th>协议</th>
+              <th>访问地址</th>
+              <th>目标 IP</th>
+              <th class="sortable" data-sort="up">上行 ⇅</th>
+              <th class="sortable" data-sort="down">下行 ⇅</th>
+            </tr>
+          </thead>
+          <tbody id="logsBody"><tr><td colspan="11" class="empty">点击「查询」加载记录</td></tr></tbody>
+        </table>
+      </div>
+      <div class="pager">
+        <span id="logPageInfo" class="muted"></span>
+        <button class="btn btn-xs" id="logPrev">上一页</button>
+        <button class="btn btn-xs" id="logNext">下一页</button>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB 3: FORENSICS (ABUSE NOTICE LOOKUP) -->
+  <section id="tab-forensics" class="hidden">
+    <div class="card">
+      <div class="card-hd">
+        <div class="card-title">🔍 通报一键反查（拿机房/网站通报的时间 + 目标 IP/域名，秒锁定肇事用户）</div>
+      </div>
+      <div class="filters">
+        <select id="forTz" title="通报时间时区">
+          <option value="local" selected>输入北京时间 (UTC+8)</option>
+          <option value="utc">输入 UTC 时间 (常见通报格式)</option>
+        </select>
+        <input id="forStart" type="datetime-local" />
+        <input id="forEnd" type="datetime-local" />
+        <input id="forTargetIp" placeholder="通报目标 IP 或 CIDR (如 104.16.132.229)" style="width:240px" />
+        <input id="forHost" placeholder="通报目标域名 (如 victim.com)" style="width:210px" />
+        <input id="forPort" placeholder="端口(可选)" style="width:86px" />
+        <input id="forNode" placeholder="节点ID(可选)" style="width:94px" />
+        <button class="btn btn-primary" id="forSearchBtn">立即反查嫌疑人</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-hd">
+        <div class="card-title">命中嫌疑用户排行（按连接总次数降序）</div>
+        <span id="forHint" class="muted"></span>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>排名</th>
+              <th>站点</th>
+              <th>嫌疑 UID</th>
+              <th>命中节点 ID</th>
+              <th>用户来源 IP</th>
+              <th>总连接次数</th>
+              <th>上行</th>
+              <th>下行</th>
+              <th>首/末命中时间</th>
+              <th>涉及域名</th>
+              <th>操作</th>
+            </tr>
+          </thead>
+          <tbody id="forBody"><tr><td colspan="11" class="empty">输入通报中的目标 IP 或域名后点击反查</td></tr></tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB 4: HEALTH & PIPELINE METRICS -->
+  <section id="tab-health" class="hidden">
+    <div class="kpi-grid" id="healthKpis"></div>
+    <div class="card">
+      <div class="card-title" style="margin-bottom:8px">系统状态与 Prometheus 监控</div>
+      <p class="muted" style="margin:0 0 8px">
+        Prometheus 抓取地址：<code class="mono">GET /metrics</code>（请求头带 <code class="mono">X-Admin-Token</code> 或节点 <code class="mono">Authorization: Bearer &lt;ingest_token&gt;</code>）。
+      </p>
+      <pre id="healthRaw" class="mono" style="background:#f8fafc;border:1px solid var(--border);padding:12px;border-radius:8px;overflow:auto;margin:0"></pre>
+    </div>
+  </section>
+</main>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const state = {
+  tab: 'dashboard',
+  page: 1,
+  pageSize: 50,
+  sortBy: 'started_at',
+  sortDir: 'desc',
+  totalRows: 0,
+  sites: [],
+};
+
+function fmtBytes(b) {
+  b = Number(b || 0);
+  if (b < 1024) return b + 'B';
+  const u = ['KB','MB','GB','TB','PB'];
+  let i = -1;
+  do { b /= 1024; i++; } while (b >= 1024 && i < u.length - 1);
+  return (b >= 100 ? b.toFixed(0) : b.toFixed(2)) + u[i];
+}
+function fmtNum(n) { return Number(n || 0).toLocaleString('zh-CN'); }
+function fmtTime(ms) {
+  if (!ms) return '-';
+  const d = new Date(Number(ms));
+  const p = (x) => String(x).padStart(2, '0');
+  return `${d.getFullYear()}-${p(d.getMonth()+1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+}
+function fmtDur(ms) {
+  ms = Number(ms || 0);
+  if (ms >= 60000) return { text: Math.floor(ms/60000) + 'm' + Math.round((ms%60000)/1000) + 's', cls: 'pill-dur-s' };
+  if (ms >= 1000) return { text: (ms/1000).toFixed(ms >= 10000 ? 0 : 1).replace(/\.0$/, '') + ' s', cls: 'pill-dur-s' };
+  return { text: ms + ' ms', cls: 'pill-dur-ms' };
+}
+function toLocalInput(ms) {
+  const d = new Date(ms);
+  const off = d.getTimezoneOffset() * 60000;
+  return new Date(ms - off).toISOString().slice(0, 16);
+}
+function esc(s) {
+  return String(s ?? '').replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+
+async function api(path, opts = {}) {
+  const res = await fetch(path, { credentials: 'same-origin', ...opts });
+  if (res.status === 401) {
+    $('loginMask').classList.remove('hidden');
+    throw new Error('UNAUTH');
+  }
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || ('HTTP ' + res.status));
+  return data;
+}
+
+function syncSites(sites) {
+  if (!Array.isArray(sites) || !sites.length) return;
+  state.sites = sites;
+  for (const selId of ['dashSite', 'logSite']) {
+    const sel = $(selId);
+    const cur = sel.value;
+    sel.innerHTML = '<option value="">全部站点</option>' + sites.map(s => `<option value="${esc(s)}">${esc(s)}</option>`).join('');
+    sel.value = cur;
+  }
+}
+
+function switchTab(tab) {
+  state.tab = tab;
+  document.querySelectorAll('#mainNav button').forEach(b => b.classList.toggle('active', b.dataset.tab === tab));
+  for (const t of ['dashboard', 'logs', 'forensics', 'health']) {
+    $('tab-' + t).classList.toggle('hidden', t !== tab);
+  }
+  if (tab === 'dashboard') loadDashboard();
+  if (tab === 'logs') loadLogs();
+  if (tab === 'health') loadHealth();
+}
+
+function drillUser(site, uid, hours) {
+  const now = Date.now();
+  const h = Number(hours || $('dashHours').value || 24);
+  $('logQuickRange').value = 'custom';
+  $('logStart').value = toLocalInput(now - h * 3600000);
+  $('logEnd').value = toLocalInput(now);
+  $('logSite').value = site || '';
+  $('logUid').value = uid || '';
+  $('logNode').value = '';
+  $('logClientIp').value = '';
+  $('logHost').value = '';
+  $('logTargetIp').value = '';
+  $('logPort').value = '';
+  $('logFoldedOnly').checked = false;
+  state.page = 1;
+  switchTab('logs');
+}
+
+function drillForensics(targetIp, host) {
+  const now = Date.now();
+  $('forTz').value = 'local';
+  $('forStart').value = toLocalInput(now - 6 * 3600000);
+  $('forEnd').value = toLocalInput(now);
+  $('forTargetIp').value = targetIp || '';
+  $('forHost').value = host || '';
+  $('forPort').value = '';
+  $('forNode').value = '';
+  switchTab('forensics');
+  loadForensics();
+}
+
+function renderTrendChart(series) {
+  const box = $('trendChart');
+  if (!series || !series.length) {
+    box.innerHTML = '<div class="empty">该时段暂无数据</div>';
+    return;
+  }
+  const W = 720, H = 190, padL = 44, padR = 12, padT = 14, padB = 28;
+  const maxC = Math.max(1, ...series.map(p => p.conns));
+  const bw = Math.max(4, Math.floor((W - padL - padR) / series.length) - 3);
+  const step = (W - padL - padR) / series.length;
+  let bars = '';
+  series.forEach((p, i) => {
+    const h = Math.round(((p.conns / maxC) * (H - padT - padB)));
+    const x = padL + i * step + 1;
+    const y = H - padB - h;
+    const dt = new Date(p.hour_ms);
+    const lbl = `${String(dt.getMonth()+1).padStart(2,'0')}-${String(dt.getDate()).padStart(2,'0')} ${String(dt.getHours()).padStart(2,'0')}:00`;
+    const isPeak = p.conns >= maxC * 0.85 && maxC > 1000;
+    bars += `<rect x="${x.toFixed(1)}" y="${y}" width="${bw}" height="${Math.max(2, h)}" rx="2" fill="${isPeak ? '#ef4444' : '#3b82f6'}"><title>${lbl}\n连接数: ${fmtNum(p.conns)}\n上行: ${fmtBytes(p.up)} / 下行: ${fmtBytes(p.down)}</title></rect>`;
+    if (i % Math.max(1, Math.ceil(series.length / 8)) === 0) {
+      bars += `<text x="${(x + bw/2).toFixed(1)}" y="${H - 8}" text-anchor="middle" font-size="10" fill="#6b7280">${String(dt.getHours()).padStart(2,'0')}:00</text>`;
+    }
+  });
+  box.innerHTML = `<svg viewBox="0 0 ${W} ${H}" width="100%" height="100%">
+    <line x1="${padL}" y1="${padT}" x2="${padL}" y2="${H-padB}" stroke="#e5e9f0"/>
+    <line x1="${padL}" y1="${H-padB}" x2="${W-padR}" y2="${H-padB}" stroke="#e5e9f0"/>
+    <text x="${padL-6}" y="${padT+8}" text-anchor="end" font-size="10" fill="#6b7280">${fmtNum(maxC)}</text>
+    <text x="${padL-6}" y="${H-padB}" text-anchor="end" font-size="10" fill="#6b7280">0</text>
+    ${bars}
+  </svg>`;
+}
+
+async function loadDashboard() {
+  try {
+    const h = $('dashHours').value;
+    const site = $('dashSite').value;
+    const q = new URLSearchParams({ hours: h });
+    if (site) q.set('site', site);
+    const data = await api('/api/v1/dashboard?' + q.toString());
+    const d = data.dashboard;
+    const hl = data.health;
+    syncSites(d.sites);
+
+    const walWarn = hl.wal_segments > 0 || hl.node_dropped > 0;
+    $('healthBadge').className = 'pill ' + (walWarn ? 'pill-med' : 'pill-tcp');
+    $('healthBadge').textContent = `写入 ${hl.rows_per_sec}/s · WAL ${hl.wal_segments}段 · 丢弃 ${fmtNum(hl.node_dropped)}`;
+    $('liveDot').style.background = walWarn ? '#f59e0b' : '#22c55e';
+
+    const ov = d.overview;
+    $('dashKpis').innerHTML = `
+      <div class="kpi ${ov.high_risk_users > 0 ? 'danger' : ''}">
+        <div class="kpi-label">高危异常用户（近 ${ov.hours}h）</div>
+        <div class="kpi-val" style="color:${ov.high_risk_users > 0 ? 'var(--red)' : 'var(--green)'}">${ov.high_risk_users}</div>
+        <div class="kpi-sub">触发实时告警 ${fmtNum(ov.alert_count)} 次</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-label">总连接次数 / 记录数</div>
+        <div class="kpi-val">${fmtNum(ov.total_conns)}</div>
+        <div class="kpi-sub">落库明细 ${fmtNum(ov.total_rows)} 条 · 活跃用户 ${fmtNum(ov.active_users)}</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-label">总上行流量</div>
+        <div class="kpi-val">${fmtBytes(ov.total_up)}</div>
+        <div class="kpi-sub">总下行 ${fmtBytes(ov.total_down)}</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-label">采集网关实时吞吐</div>
+        <div class="kpi-val">${hl.rows_per_sec} <span style="font-size:13px;font-weight:500">行/秒</span></div>
+        <div class="kpi-sub">ClickHouse 落盘 ${hl.ch_last_flush_ms}ms · WAL ${fmtBytes(hl.wal_bytes)}</div>
+      </div>
+    `;
+
+    const sBody = $('suspiciousBody');
+    if (!d.suspicious_users.length) {
+      sBody.innerHTML = '<tr><td colspan="10" class="empty">该时段未发现异常用户</td></tr>';
+    } else {
+      sBody.innerHTML = d.suspicious_users.map(u => {
+        const lvl = u.risk_level === 'high'
+          ? '<span class="pill pill-high">🔴 高危</span>'
+          : u.risk_level === 'medium'
+            ? '<span class="pill pill-med">🟠 中危</span>'
+            : '<span class="pill pill-watch">🟡 关注</span>';
+        const tags = u.reasons.length
+          ? '<div class="tag-list">' + u.reasons.map(r => `<span class="tag ${u.risk_level === 'medium' ? 'warn' : ''}">${esc(r)}</span>`).join('') + '</div>'
+          : '<span class="muted">高活跃用户</span>';
+        return `<tr>
+          <td>${lvl} <span class="muted mono" style="font-size:11px">${u.risk_score}分</span></td>
+          <td><span class="trunc" title="${esc(u.site)}">${esc(u.site)}</span></td>
+          <td class="mono"><span class="click" data-act="drill-user" data-site="${esc(u.site)}" data-uid="${u.uid}" data-hours="${ov.hours}">${u.uid}</span></td>
+          <td>${tags}</td>
+          <td class="mono" style="color:${u.alert_count > 0 ? 'var(--red)' : 'inherit'};font-weight:${u.alert_count > 0 ? 700 : 400}">${fmtNum(u.alert_count)}</td>
+          <td class="mono">${fmtNum(u.conns)}</td>
+          <td class="mono">${fmtBytes(u.up)}</td>
+          <td class="mono">${fmtBytes(u.down)}</td>
+          <td class="mono" style="color:${u.up_ratio >= 0.65 ? 'var(--red)' : 'inherit'}">${(u.up_ratio * 100).toFixed(1)}%</td>
+          <td><button class="btn btn-xs" data-act="drill-user" data-site="${esc(u.site)}" data-uid="${u.uid}" data-hours="${ov.hours}">查明细</button></td>
+        </tr>`;
+      }).join('');
+    }
+
+    renderTrendChart(d.hourly_series);
+
+    const aBody = $('alertsBody');
+    if (!d.recent_anomalies.length) {
+      aBody.innerHTML = '<tr><td colspan="5" class="empty">暂无异常告警</td></tr>';
+    } else {
+      const ruleName = { cc_flood: 'CC攻击', port_scan: '扫描', up_spike: '异常上行' };
+      aBody.innerHTML = d.recent_anomalies.slice(0, 20).map(a => `<tr>
+        <td class="mono muted">${fmtTime(a.detected_at_ms).slice(5)}</td>
+        <td><span class="pill pill-high">${esc(ruleName[a.rule] || a.rule)}</span></td>
+        <td class="mono"><span class="click" data-act="drill-user" data-site="${esc(a.site)}" data-uid="${a.uid}" data-hours="6">${a.uid}</span></td>
+        <td class="mono"><span class="click trunc" style="max-width:150px" data-act="drill-forensics" data-tip="${esc(a.target_ip)}" data-host="${esc(a.host)}">${esc(a.host || a.target_ip)}:${a.port}</span></td>
+        <td title="${esc(a.detail)}"><span class="trunc" style="max-width:220px">${esc(a.detail)}</span></td>
+      </tr>`).join('');
+    }
+
+    const tBody = $('topTargetsBody');
+    if (!d.top_targets.length) {
+      tBody.innerHTML = '<tr><td colspan="7" class="empty">暂无目标统计</td></tr>';
+    } else {
+      tBody.innerHTML = d.top_targets.map(t => `<tr>
+        <td class="mono">${esc(t.host || '-')}</td>
+        <td class="mono">${esc(t.target_ip || '-')}</td>
+        <td class="mono">${fmtNum(t.conns)}</td>
+        <td class="mono">${fmtNum(t.rows)}</td>
+        <td class="mono">${fmtBytes(t.up)}</td>
+        <td class="mono">${fmtBytes(t.down)}</td>
+        <td><button class="btn btn-xs" data-act="drill-forensics" data-tip="${esc(t.target_ip)}" data-host="${esc(t.host)}">通报反查</button></td>
+      </tr>`).join('');
+    }
+  } catch (e) {
+    if (e.message !== 'UNAUTH') console.error(e);
+  }
+}
+
+function buildLogParams() {
+  const q = new URLSearchParams();
+  const quick = $('logQuickRange').value;
+  if (quick !== 'custom') {
+    const end = Date.now();
+    const start = end - Number(quick) * 60000;
+    q.set('start_ms', String(start));
+    q.set('end_ms', String(end));
+  } else {
+    if ($('logStart').value) q.set('start_ms', String(new Date($('logStart').value).getTime()));
+    if ($('logEnd').value) q.set('end_ms', String(new Date($('logEnd').value).getTime()));
+  }
+  const map = [
+    ['site', 'logSite'], ['node_id', 'logNode'], ['uid', 'logUid'],
+    ['client_ip', 'logClientIp'], ['net', 'logNet'], ['host', 'logHost'],
+    ['target_ip', 'logTargetIp'], ['port', 'logPort'],
+  ];
+  for (const [k, id] of map) {
+    const v = $(id).value.trim();
+    if (v) q.set(k, v);
+  }
+  if ($('logFoldedOnly').checked) q.set('min_conns', '2');
+  q.set('sort_by', state.sortBy);
+  q.set('sort_dir', state.sortDir);
+  q.set('page', String(state.page));
+  q.set('page_size', String(state.pageSize));
+  return q;
+}
+
+async function loadLogs() {
+  try {
+    const data = await api('/api/v1/logs?' + buildLogParams().toString());
+    syncSites(data.sites);
+    const s = data.summary;
+    state.totalRows = s.total_rows;
+    const foldTxt = s.total_conns > s.total_rows ? `（含折叠总连接 ${fmtNum(s.total_conns)} 次）` : '';
+    $('logSummary').textContent = `共 ${fmtNum(s.total_rows)} 条${foldTxt}，上行 ${fmtBytes(s.total_up)}，下行 ${fmtBytes(s.total_down)}`;
+
+    const body = $('logsBody');
+    if (!data.items.length) {
+      body.innerHTML = '<tr><td colspan="11" class="empty">没有匹配的访问记录</td></tr>';
+    } else {
+      body.innerHTML = data.items.map(r => {
+        const d = fmtDur(r.duration_ms);
+        const netCls = r.net === 'udp' ? 'pill-udp' : 'pill-tcp';
+        const fold = r.conns > 1 ? `<span class="pill pill-fold" title="CC突发自动折叠">×${fmtNum(r.conns)}</span>` : '';
+        return `<tr>
+          <td class="mono">${fmtTime(r.started_at_ms)}</td>
+          <td><span class="pill ${d.cls} mono">${d.text}</span>${fold}</td>
+          <td><span class="trunc" style="max-width:190px" title="${esc(r.site)}">${esc(r.site)}</span></td>
+          <td class="mono">${r.node_id}</td>
+          <td class="mono"><span class="click" data-act="quick-filter" data-input="logUid" data-val="${r.uid}">${r.uid}</span></td>
+          <td class="mono"><span class="click" data-act="quick-filter" data-input="logClientIp" data-val="${esc(r.client_ip)}">${esc(r.client_ip)}</span></td>
+          <td><span class="pill ${netCls}">${esc(r.net.toUpperCase())}</span></td>
+          <td class="mono"><span class="click trunc" title="${esc(r.host)}:${r.port}" data-act="quick-filter" data-input="logHost" data-val="${esc(r.host)}">${esc(r.host)}<span class="muted">:${r.port}</span></span></td>
+          <td class="mono">${r.target_ip ? `<span class="click" data-act="quick-filter" data-input="logTargetIp" data-val="${esc(r.target_ip)}">${esc(r.target_ip)}</span>` : '<span class="muted">-</span>'}</td>
+          <td class="mono">${fmtBytes(r.up)}</td>
+          <td class="mono">${fmtBytes(r.down)}</td>
+        </tr>`;
+      }).join('');
+    }
+    const pages = Math.max(1, Math.ceil(s.total_rows / state.pageSize));
+    $('logPageInfo').textContent = `第 ${state.page} / ${pages} 页`;
+    $('logPrev').disabled = state.page <= 1;
+    $('logNext').disabled = state.page >= pages;
+  } catch (e) {
+    if (e.message !== 'UNAUTH') alert('查询失败: ' + e.message);
+  }
+}
+
+function quickFilter(inputId, val) {
+  $(inputId).value = val;
+  state.page = 1;
+  loadLogs();
+}
+
+async function loadForensics() {
+  const tip = $('forTargetIp').value.trim();
+  const host = $('forHost').value.trim();
+  if (!tip && !host) { alert('请至少填写目标 IP 或目标域名'); return; }
+  const parseTs = (val) => {
+    if (!val) return null;
+    return $('forTz').value === 'utc' ? new Date(val + 'Z').getTime() : new Date(val).getTime();
+  };
+  const q = new URLSearchParams();
+  const s = parseTs($('forStart').value), e = parseTs($('forEnd').value);
+  if (s) q.set('start_ms', String(s));
+  if (e) q.set('end_ms', String(e));
+  if (tip) q.set('target_ip', tip);
+  if (host) q.set('host', host);
+  if ($('forPort').value.trim()) q.set('port', $('forPort').value.trim());
+  if ($('forNode').value.trim()) q.set('node_id', $('forNode').value.trim());
+
+  $('forBody').innerHTML = '<tr><td colspan="11" class="empty">正在检索亿级日志索引...</td></tr>';
+  try {
+    const res = await api('/api/v1/forensics?' + q.toString());
+    $('forHint').textContent = `时间窗口：${fmtTime(res.start_ms)} ~ ${fmtTime(res.end_ms)} · 命中 ${res.suspects.length} 个嫌疑账号`;
+    if (!res.suspects.length) {
+      $('forBody').innerHTML = '<tr><td colspan="11" class="empty">该时间段内无用户访问此目标</td></tr>';
+      return;
+    }
+    $('forBody').innerHTML = res.suspects.map((x, idx) => `<tr>
+      <td class="mono">#${idx + 1}</td>
+      <td><span class="trunc" style="max-width:170px">${esc(x.site)}</span></td>
+      <td class="mono" style="font-weight:700;color:var(--red)">${x.uid}</td>
+      <td class="mono">${x.node_ids.join(', ')}</td>
+      <td class="mono"><span class="trunc" style="max-width:170px" title="${esc(x.client_ips.join(', '))}">${esc(x.client_ips.join(', '))}</span></td>
+      <td class="mono" style="font-weight:700">${fmtNum(x.total_conns)}</td>
+      <td class="mono">${fmtBytes(x.total_up)}</td>
+      <td class="mono">${fmtBytes(x.total_down)}</td>
+      <td class="mono muted">${fmtTime(x.first_seen_ms).slice(5)} ~ ${fmtTime(x.last_seen_ms).slice(11)}</td>
+      <td class="mono"><span class="trunc" style="max-width:180px" title="${esc(x.sample_hosts.join(', '))}">${esc(x.sample_hosts.join(', '))}</span></td>
+      <td><button class="btn btn-xs" data-act="drill-for-detail" data-site="${esc(x.site)}" data-uid="${x.uid}" data-start="${res.start_ms}" data-end="${res.end_ms}" data-tip="${esc(tip)}" data-host="${esc(host)}">查明细</button></td>
+    </tr>`).join('');
+  } catch (err) {
+    if (err.message !== 'UNAUTH') $('forBody').innerHTML = `<tr><td colspan="11" class="empty err">${esc(err.message)}</td></tr>`;
+  }
+}
+
+function drillForensicsDetail(site, uid, startMs, endMs, tip, host) {
+  $('logQuickRange').value = 'custom';
+  $('logStart').value = toLocalInput(startMs);
+  $('logEnd').value = toLocalInput(endMs);
+  $('logSite').value = site;
+  $('logUid').value = String(uid);
+  $('logTargetIp').value = tip;
+  $('logHost').value = host;
+  state.page = 1;
+  switchTab('logs');
+}
+
+async function loadHealth() {
+  try {
+    const h = await api('/api/v1/health');
+    const m = h.metrics;
+    $('healthKpis').innerHTML = `
+      <div class="kpi"><div class="kpi-label">ClickHouse 状态</div><div class="kpi-val" style="color:${h.clickhouse_ok ? 'var(--green)' : 'var(--red)'}">${h.clickhouse_ok ? '正常' : '异常'}</div><div class="kpi-sub">最近写入耗时 ${m.ch_last_flush_ms} ms</div></div>
+      <div class="kpi"><div class="kpi-label">累计接收行数 / 连接数</div><div class="kpi-val">${fmtNum(m.ingest_rows)}</div><div class="kpi-sub">覆盖连接 ${fmtNum(m.ingest_conns)} · 速率 ${m.rows_per_sec}/s</div></div>
+      <div class="kpi ${m.wal_segments > 0 ? 'danger' : ''}"><div class="kpi-label">本地 WAL 积压</div><div class="kpi-val">${m.wal_segments} 段</div><div class="kpi-sub">${fmtBytes(m.wal_bytes)} · 已回放 ${m.wal_replayed} 段</div></div>
+      <div class="kpi ${m.node_dropped > 0 ? 'danger' : ''}"><div class="kpi-label">节点端保护性丢弃</div><div class="kpi-val">${fmtNum(m.node_dropped)}</div><div class="kpi-sub">ClickHouse 写入错误 ${m.ch_flush_errors} 次</div></div>
+    `;
+    $('healthRaw').textContent = JSON.stringify(h, null, 2);
+  } catch (e) {
+    if (e.message !== 'UNAUTH') console.error(e);
+  }
+}
+
+document.querySelectorAll('#mainNav button').forEach(b => b.addEventListener('click', () => switchTab(b.dataset.tab)));
+$('dashHours').addEventListener('change', loadDashboard);
+$('dashSite').addEventListener('change', loadDashboard);
+$('dashRefresh').addEventListener('click', loadDashboard);
+$('logSearchBtn').addEventListener('click', () => { state.page = 1; loadLogs(); });
+$('logResetBtn').addEventListener('click', () => {
+  for (const id of ['logSite','logNode','logUid','logClientIp','logNet','logHost','logTargetIp','logPort']) $(id).value = '';
+  $('logFoldedOnly').checked = false;
+  $('logQuickRange').value = '60';
+  state.page = 1;
+  loadLogs();
+});
+$('logExportBtn').addEventListener('click', () => {
+  window.location.href = '/api/v1/logs/export?' + buildLogParams().toString();
+});
+$('logPrev').addEventListener('click', () => { if (state.page > 1) { state.page--; loadLogs(); } });
+$('logNext').addEventListener('click', () => { state.page++; loadLogs(); });
+document.querySelectorAll('th.sortable').forEach(th => th.addEventListener('click', () => {
+  const col = th.dataset.sort;
+  if (state.sortBy === col) state.sortDir = state.sortDir === 'desc' ? 'asc' : 'desc';
+  else { state.sortBy = col; state.sortDir = 'desc'; }
+  state.page = 1;
+  loadLogs();
+}));
+$('forSearchBtn').addEventListener('click', loadForensics);
+
+$('loginForm').addEventListener('submit', async (ev) => {
+  ev.preventDefault();
+  $('loginErr').classList.add('hidden');
+  try {
+    await api('/api/v1/auth/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: $('loginUser').value, password: $('loginPass').value }),
+    });
+    $('loginMask').classList.add('hidden');
+    loadDashboard();
+  } catch (e) {
+    $('loginErr').textContent = e.message;
+    $('loginErr').classList.remove('hidden');
+  }
+});
+$('logoutBtn').addEventListener('click', async () => {
+  await fetch('/api/v1/auth/logout', { method: 'POST', credentials: 'same-origin' });
+  $('loginMask').classList.remove('hidden');
+});
+
+// Safe delegated click actions (no inline JS interpolation -> zero XSS surface)
+document.addEventListener('click', (ev) => {
+  const el = ev.target.closest('[data-act]');
+  if (!el) return;
+  const act = el.dataset.act;
+  if (act === 'drill-user') {
+    drillUser(el.dataset.site || '', el.dataset.uid || '', Number(el.dataset.hours || 24));
+  } else if (act === 'drill-forensics') {
+    drillForensics(el.dataset.tip || '', el.dataset.host || '');
+  } else if (act === 'quick-filter') {
+    quickFilter(el.dataset.input, el.dataset.val || '');
+  } else if (act === 'drill-for-detail') {
+    drillForensicsDetail(
+      el.dataset.site || '',
+      el.dataset.uid || '',
+      Number(el.dataset.start || 0),
+      Number(el.dataset.end || 0),
+      el.dataset.tip || '',
+      el.dataset.host || '',
+    );
+  }
+});
+
+// Init default time pickers
+const now = Date.now();
+$('logStart').value = toLocalInput(now - 3600000);
+$('logEnd').value = toLocalInput(now);
+$('forStart').value = toLocalInput(now - 6 * 3600000);
+$('forEnd').value = toLocalInput(now);
+
+loadDashboard();
+setInterval(() => {
+  if (state.tab === 'dashboard' && $('dashAuto').checked && $('loginMask').classList.contains('hidden')) {
+    loadDashboard();
+  }
+}, 15000);
+</script>
+</body>
+</html>

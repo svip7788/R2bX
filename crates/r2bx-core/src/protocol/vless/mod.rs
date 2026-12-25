@@ -345,6 +345,7 @@ async fn handle_reality_vless(
     if req.command != CMD_TCP {
         return Err(io::Error::new(io::ErrorKind::Unsupported, "unsupported vless command"));
     }
+    let user = user.track_audit(&cfg.tag, client_ip);
 
     let tls_filter = Arc::new(Mutex::new(VisionTlsFilter::default()));
     let mut unpadder = VisionUnpadder::new(req.uuid);
@@ -409,9 +410,8 @@ async fn handle_reality_vless(
         }
     }
 
-    // A large ClientHello split across records (Chrome's post-quantum one): read
-    // on for up to SNIFF_TIMEOUT so its SNI, not the client-resolved IP, picks
-    // the address (as xray-core / sing-box do).
+    // A large ClientHello split across records (e.g. post-quantum key shares): read
+    // on for up to SNIFF_TIMEOUT so SNI and ECH presence are known before routing.
     if !cfg.disable_sniffing && !unpadder.switch_to_direct && tls_sni_needs_more(&initial_plain) {
         let deadline = tokio::time::Instant::now() + SNIFF_TIMEOUT;
         while tls_sni_needs_more(&initial_plain) {
@@ -497,8 +497,9 @@ async fn handle_reality_vless(
     }
     // ip_watch after block rules (V2bX-pro order): rejected attempts never count.
     if cfg.limiter.has_ip_watch() {
+        let watched = ech_sni.as_deref().unwrap_or(&target_host);
         cfg.limiter
-            .check_ip_watch(user.uid, &client_ip_str, &orig_host, &target_host);
+            .check_ip_watch(user.uid, &client_ip_str, &orig_host, watched);
     }
 
     // 3. Plaintext HTTP latency probe fast-reply (supports HTTP/1.1 keep-alive for mihomo unified-delay)
@@ -574,6 +575,8 @@ async fn handle_reality_vless(
             }
         }
     };
+    let target_ip = crate::live::tcp_target_ip(&tcp, override_outbound.as_ref(), orig_ip);
+    user.audit_open_tcp(&req.dest, target_ip, proto, crate::live::is_relay_label(live_out));
 
     let (tcp_rd, mut tcp_wr) = tcp.into_split();
 
@@ -811,10 +814,10 @@ async fn handle_reality_vless(
         }
 
         if is_vision && padder.is_padding {
-            let wire_payload = {
+            let (wire_payload, direct_tail_off) = {
                 let mut f = tls_filter.lock();
                 f.filter(&buf[..n]);
-                padder.pad(&buf[..n], &f)
+                padder.pad_split(&buf[..n], &f)
             };
             let to_send = if !sent_resp_hdr {
                 sent_resp_hdr = true;
@@ -831,6 +834,11 @@ async fn handle_reality_vless(
             if padder.switch_to_direct_after_write {
                 padder.switch_to_direct_after_write = false;
                 r_wr.switch_to_direct();
+                if direct_tail_off < n
+                    && !write_client(&mut r_wr, &buf[direct_tail_off..n], &cancel).await
+                {
+                    break;
+                }
             }
         } else if !sent_resp_hdr {
             sent_resp_hdr = true;
@@ -882,7 +890,37 @@ async fn handle_reality_udp(
         Host::Domain(_) => None,
     };
     let client_ip_str = client_ip.to_string();
-    if cfg.limiter.check_domain_rule(&target_host) || blocked_quic(&dest, cfg.dial_cfg.allow_quic) {
+    if cfg.limiter.check_domain_rule(&target_host) {
+        return Ok(());
+    }
+    if blocked_quic(&dest, cfg.dial_cfg.allow_quic) {
+        let mut pending = initial_buf;
+        let deadline = tokio::time::Instant::now() + SNIFF_TIMEOUT;
+        loop {
+            match vless_udp_vn_frame(&pending) {
+                Ok(Some(resp)) => {
+                    let _ = r_wr.write_all_data(&resp).await;
+                    let _ = r_wr.shutdown().await;
+                    break;
+                }
+                Ok(None) => break,
+                Err(()) if pending.len() >= 4096 => break,
+                Err(()) => {
+                    let ready = tokio::select! {
+                        _ = cancel.cancelled() => break,
+                        r = tokio::time::timeout_at(deadline, r_rd.wait_readable()) => r,
+                    };
+                    if !matches!(ready, Ok(Ok(()))) {
+                        break;
+                    }
+                    let mut rbuf = PooledBuf::acquire();
+                    match tokio::time::timeout_at(deadline, r_rd.read_chunk(&mut rbuf)).await {
+                        Ok(Ok(n)) if n > 0 => pending.extend_from_slice(&rbuf[..n]),
+                        _ => break,
+                    }
+                }
+            }
+        }
         return Ok(());
     }
     // Once per session (single destination), after the block rule.
@@ -902,6 +940,9 @@ async fn handle_reality_udp(
     };
     let transport = Arc::new(transport);
 
+    let udp_audit = r2bx_common::auditlog::track_udp_shared(&cfg.tag, user.uid, client_ip);
+    let down_audit = udp_audit.clone();
+    let down_dest = dest.clone();
     let done = Arc::new(Cancel::new());
     let down_done = done.clone();
     let down_cancel = cancel.clone();
@@ -940,6 +981,7 @@ async fn handle_reality_udp(
                 continue;
             }
             down_user.add_down(pkt.len() as u64);
+            crate::live::udp_audit_down(&down_audit, &down_dest, pkt.len() as u64);
             if let Some(bh) = &down_bucket {
                 bh.wait(pkt.len()).await;
             }
@@ -967,6 +1009,7 @@ async fn handle_reality_udp(
         .then(crate::outbound::QuicSingle::default);
     let mut send_to = dest.clone();
     let mut first_pkt = true;
+    let is_relay = crate::live::is_relay_label(live_out);
     loop {
         // Parse with a cursor and compact once per read: draining per packet
         // memmoved the whole remaining buffer for every small datagram (O(n²)).
@@ -1003,19 +1046,24 @@ async fn handle_reality_udp(
                         }
                         continue;
                     }
-                    crate::outbound::QuicSingleStep::Flush { packets, to } => {
+                    crate::outbound::QuicSingleStep::Flush { packets, to, sni } => {
                         quic = None;
                         if let Some(to) = to {
                             send_to = to;
                         }
                         for p in &packets {
-                            let _ = transport.send_dest(&send_to, p).await;
+                            let peer = transport.send_dest_target(&send_to, p).await.ok().and_then(|(_, a)| a);
+                            crate::live::udp_audit_up_direct(&udp_audit, &dest, peer, p.len() as u64, p, is_relay);
+                        }
+                        if let Some(s) = sni.as_deref() {
+                            crate::live::udp_audit_sni(&udp_audit, &dest, s);
                         }
                         continue;
                     }
                 }
             }
-            let _ = transport.send_dest(&send_to, payload).await;
+            let peer = transport.send_dest_target(&send_to, payload).await.ok().and_then(|(_, a)| a);
+            crate::live::udp_audit_up_direct(&udp_audit, &dest, peer, payload.len() as u64, payload, is_relay);
         }
         pending.drain(..off);
         if pending.len() > MAX_UDP_PENDING_BUF {
@@ -1078,6 +1126,8 @@ async fn handle_reality_xudp(
         SessionUdpRouter::new(transport.clone(), user_egress.is_some(), UDP_IDLE_TIMEOUT);
     router.sniff_quic(!cfg.disable_sniffing);
 
+    let udp_audit = r2bx_common::auditlog::track_udp_shared(&cfg.tag, user.uid, client_ip);
+    let down_audit = udp_audit.clone();
     let tls_filter = Arc::new(Mutex::new(VisionTlsFilter::default()));
     let peer_sessions: Arc<Mutex<HashMap<SocketAddr, u16>>> = Arc::new(Mutex::new(HashMap::new()));
     let last_sid = Arc::new(AtomicU16::new(0));
@@ -1131,6 +1181,7 @@ async fn handle_reality_xudp(
                 continue;
             }
             down_user.add_down(pkt.len() as u64);
+            crate::live::udp_audit_down(&down_audit, &from, pkt.len() as u64);
             if let Some(bh) = &down_bucket {
                 bh.wait(pkt.len()).await;
             }
@@ -1281,7 +1332,7 @@ async fn handle_reality_xudp(
                 if let Some(bh) = &bucket {
                     bh.wait(payload.len()).await;
                 }
-                if let Some(peer) = router
+                let peer = router
                     .send(
                         &target_dest,
                         &payload,
@@ -1291,8 +1342,17 @@ async fn handle_reality_xudp(
                         &cancel,
                         &act,
                     )
-                    .await
-                {
+                    .await;
+                crate::live::udp_audit_up(
+                    &udp_audit,
+                    &cfg.limiter,
+                    user_egress.is_some(),
+                    &target_dest,
+                    peer,
+                    payload.len() as u64,
+                    &payload,
+                );
+                if let Some(peer) = peer {
                     let mut peers = peer_sessions.lock();
                     if peers.len() >= MAX_XUDP_SESSIONS {
                         peers.clear();
@@ -1383,6 +1443,7 @@ where
     if req.command != CMD_TCP {
         return Err(io::Error::new(io::ErrorKind::Unsupported, "unsupported vless command"));
     }
+    let user = user.track_audit(&cfg.tag, client_ip);
 
     let mut initial = Vec::new();
     if !cfg.disable_sniffing || req.dest.port == PROBE_PORT {
@@ -1446,8 +1507,9 @@ where
     }
     // ip_watch after block rules (V2bX-pro order): rejected attempts never count.
     if cfg.limiter.has_ip_watch() {
+        let watched = ech_sni.as_deref().unwrap_or(&target_host);
         cfg.limiter
-            .check_ip_watch(user.uid, &client_ip_str, &orig_host, &target_host);
+            .check_ip_watch(user.uid, &client_ip_str, &orig_host, watched);
     }
     if req.dest.port == PROBE_PORT && !initial.is_empty() {
         if let Some(resp) = match_probe_response(&target_host, &initial) {
@@ -1486,6 +1548,8 @@ where
     let mut tcp = dial_tcp(&req.dest, &cfg.dial_cfg, override_outbound.as_ref())
         .await
         .map_err(|e| io::Error::other(e.to_string()))?;
+    let target_ip = crate::live::tcp_target_ip(&tcp, override_outbound.as_ref(), orig_ip);
+    user.audit_open_tcp(&req.dest, target_ip, proto, crate::live::is_relay_label(live_out));
 
     stream.write_all(&VLESS_RESPONSE_HEADER).await?;
     if !initial.is_empty() {
@@ -1502,7 +1566,7 @@ where
 
 #[allow(clippy::too_many_arguments)]
 async fn handle_generic_udp<S>(
-    stream: S,
+    mut stream: S,
     dest: r2bx_common::addr::Destination,
     client_ip: IpAddr,
     user: Arc<UserSlot>,
@@ -1520,7 +1584,34 @@ where
         Host::Domain(_) => None,
     };
     let client_ip_str = client_ip.to_string();
-    if cfg.limiter.check_domain_rule(&target_host) || blocked_quic(&dest, cfg.dial_cfg.allow_quic) {
+    if cfg.limiter.check_domain_rule(&target_host) {
+        return Ok(());
+    }
+    if blocked_quic(&dest, cfg.dial_cfg.allow_quic) {
+        let mut pending = Vec::new();
+        let deadline = tokio::time::Instant::now() + SNIFF_TIMEOUT;
+        let mut rbuf = PooledBuf::acquire();
+        loop {
+            match vless_udp_vn_frame(&pending) {
+                Ok(Some(resp)) => {
+                    let _ = stream.write_all(&resp).await;
+                    let _ = stream.shutdown().await;
+                    break;
+                }
+                Ok(None) => break,
+                Err(()) if pending.len() >= 4096 => break,
+                Err(()) => {
+                    let res = tokio::select! {
+                        _ = cancel.cancelled() => break,
+                        r = tokio::time::timeout_at(deadline, stream.read(&mut rbuf)) => r,
+                    };
+                    match res {
+                        Ok(Ok(n)) if n > 0 => pending.extend_from_slice(&rbuf[..n]),
+                        _ => break,
+                    }
+                }
+            }
+        }
         return Ok(());
     }
     // Once per session (single destination), after the block rule.
@@ -1541,6 +1632,9 @@ where
     let transport = Arc::new(transport);
 
     let (mut s_rd, mut s_wr) = tokio::io::split(stream);
+    let udp_audit = r2bx_common::auditlog::track_udp_shared(&cfg.tag, user.uid, client_ip);
+    let down_audit = udp_audit.clone();
+    let down_dest = dest.clone();
     let done = Arc::new(Cancel::new());
     let down_done = done.clone();
     let down_cancel = cancel.clone();
@@ -1579,6 +1673,7 @@ where
                 continue;
             }
             down_user.add_down(pkt.len() as u64);
+            crate::live::udp_audit_down(&down_audit, &down_dest, pkt.len() as u64);
             if let Some(bh) = &down_bucket {
                 bh.wait(pkt.len()).await;
             }
@@ -1605,6 +1700,7 @@ where
         .then(crate::outbound::QuicSingle::default);
     let mut send_to = dest.clone();
     let mut first_pkt = true;
+    let is_relay = crate::live::is_relay_label(live_out);
     loop {
         // Parse with a cursor and compact once per read: draining per packet
         // memmoved the whole remaining buffer for every small datagram (O(n²)).
@@ -1641,19 +1737,24 @@ where
                         }
                         continue;
                     }
-                    crate::outbound::QuicSingleStep::Flush { packets, to } => {
+                    crate::outbound::QuicSingleStep::Flush { packets, to, sni } => {
                         quic = None;
                         if let Some(to) = to {
                             send_to = to;
                         }
                         for p in &packets {
-                            let _ = transport.send_dest(&send_to, p).await;
+                            let peer = transport.send_dest_target(&send_to, p).await.ok().and_then(|(_, a)| a);
+                            crate::live::udp_audit_up_direct(&udp_audit, &dest, peer, p.len() as u64, p, is_relay);
+                        }
+                        if let Some(s) = sni.as_deref() {
+                            crate::live::udp_audit_sni(&udp_audit, &dest, s);
                         }
                         continue;
                     }
                 }
             }
-            let _ = transport.send_dest(&send_to, payload).await;
+            let peer = transport.send_dest_target(&send_to, payload).await.ok().and_then(|(_, a)| a);
+            crate::live::udp_audit_up_direct(&udp_audit, &dest, peer, payload.len() as u64, payload, is_relay);
         }
         pending.drain(..off);
         if pending.len() > MAX_UDP_PENDING_BUF {
@@ -1706,6 +1807,8 @@ where
     router.sniff_quic(!cfg.disable_sniffing);
 
     let (mut s_rd, mut s_wr) = tokio::io::split(stream);
+    let udp_audit = r2bx_common::auditlog::track_udp_shared(&cfg.tag, user.uid, client_ip);
+    let down_audit = udp_audit.clone();
     let peer_sessions: Arc<Mutex<HashMap<SocketAddr, u16>>> = Arc::new(Mutex::new(HashMap::new()));
     let last_sid = Arc::new(AtomicU16::new(0));
     let done = Arc::new(Cancel::new());
@@ -1755,6 +1858,7 @@ where
                 continue;
             }
             down_user.add_down(pkt.len() as u64);
+            crate::live::udp_audit_down(&down_audit, &from, pkt.len() as u64);
             if let Some(bh) = &down_bucket {
                 bh.wait(pkt.len()).await;
             }
@@ -1875,7 +1979,7 @@ where
                 if let Some(bh) = &bucket {
                     bh.wait(payload.len()).await;
                 }
-                if let Some(peer) = router
+                let peer = router
                     .send(
                         &target_dest,
                         &payload,
@@ -1885,8 +1989,17 @@ where
                         &cancel,
                         &act,
                     )
-                    .await
-                {
+                    .await;
+                crate::live::udp_audit_up(
+                    &udp_audit,
+                    &cfg.limiter,
+                    user_egress.is_some(),
+                    &target_dest,
+                    peer,
+                    payload.len() as u64,
+                    &payload,
+                );
+                if let Some(peer) = peer {
                     let mut peers = peer_sessions.lock();
                     if peers.len() >= MAX_XUDP_SESSIONS {
                         peers.clear();
@@ -1919,4 +2032,49 @@ where
     router.shutdown().await;
     crate::copy::join_or_abort(down_task, crate::copy::RELAY_TASK_GRACE).await;
     Ok(())
+}
+
+/// Extract the first VLESS-framed UDP datagram (`[2B BE len][payload]`) and build
+/// a VLESS response carrying a GREASE Version Negotiation if it is a QUIC Initial.
+/// Returns `Ok(Some(frame))` for a QUIC Initial, `Ok(None)` when the first packet
+/// is complete but not an Initial, and `Err(())` while more bytes are needed.
+fn vless_udp_vn_frame(pending: &[u8]) -> Result<Option<Vec<u8>>, ()> {
+    if pending.len() < 2 {
+        return Err(());
+    }
+    let plen = u16::from_be_bytes([pending[0], pending[1]]) as usize;
+    if pending.len() < 2 + plen {
+        return Err(());
+    }
+    let Some(vn) = crate::quic_probe::version_negotiation(&pending[2..2 + plen]) else {
+        return Ok(None);
+    };
+    let mut out = Vec::with_capacity(4 + vn.len());
+    out.extend_from_slice(&VLESS_RESPONSE_HEADER);
+    out.extend_from_slice(&(vn.len() as u16).to_be_bytes());
+    out.extend_from_slice(&vn);
+    Ok(Some(out))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn blocked_vless_udp_answers_quic_initial_with_version_negotiation() {
+        let initial = crate::quic_sniff::test_client_initials("www.youtube.com", 0).await.remove(0);
+        let mut framed = (initial.len() as u16).to_be_bytes().to_vec();
+        framed.extend_from_slice(&initial);
+        assert!(vless_udp_vn_frame(&framed[..1]).is_err());
+        assert!(vless_udp_vn_frame(&framed[..framed.len() - 1]).is_err());
+        let resp = vless_udp_vn_frame(&framed).unwrap().expect("QUIC Initial gets VN");
+        assert_eq!(&resp[..2], &VLESS_RESPONSE_HEADER);
+        let vn_len = u16::from_be_bytes([resp[2], resp[3]]) as usize;
+        assert_eq!(resp.len(), 4 + vn_len);
+        assert_eq!(&resp[5..9], &[0, 0, 0, 0], "QUIC Version Negotiation");
+
+        let mut non_quic = (4u16).to_be_bytes().to_vec();
+        non_quic.extend_from_slice(b"ping");
+        assert_eq!(vless_udp_vn_frame(&non_quic), Ok(None));
+    }
 }

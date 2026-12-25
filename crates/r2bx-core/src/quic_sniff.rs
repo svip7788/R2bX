@@ -6,6 +6,8 @@
 //! larger than one packet: its CRYPTO frames span two or more Initial packets,
 //! possibly out of order, so they are reassembled by offset.
 
+use std::borrow::Cow;
+
 use rustls::quic::{Keys, Version};
 use rustls::Side;
 
@@ -24,15 +26,25 @@ const VERSION_2: u32 = 0x6b33_43cf;
 pub enum QuicSniff {
     /// The ClientHello is complete, names this host and carries no ECH.
     Sni(String),
-    /// The ClientHello names this host in plaintext but carries ECH (`0xfe0d`), or
-    /// could not be read whole to rule ECH out. GREASE ECH (name = real host) and
-    /// real ECH (name = outer cover host) look the same, so the name must not be
-    /// used to re-address the flow: only to match rules.
+    /// The ClientHello names this host in plaintext and carries ECH (`0xfe0d`).
+    /// GREASE ECH (name = real host) and real ECH (name = outer cover host)
+    /// look the same, so the name must not re-address the flow: deny-only.
     EchSni(String),
     /// A ClientHello is being reassembled; more Initial packets are needed.
     NeedMore,
-    /// Not a client Initial, undecryptable, or a ClientHello without SNI.
+    /// Gave up before the ClientHello completed (packet limit or oversized
+    /// handshake): fail closed (Version Negotiation → TCP), never pass blindly.
+    Incomplete,
+    /// Not a client Initial, undecryptable, or a complete ClientHello without SNI.
     Unknown,
+}
+
+/// QUIC v1/v2 Destination Connection ID (RFC 9000 caps length at 20 bytes).
+/// Stored inline (`Copy`) so per-packet QUIC lookups allocate zero heap memory.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct ConnId {
+    len: u8,
+    bytes: [u8; 20],
 }
 
 /// ClientHello reassembly for one QUIC flow.
@@ -47,7 +59,8 @@ pub struct QuicHello {
 /// starts with (Initial, 0-RTT, Handshake). A client keeps the ID it picked on
 /// every Initial and 0-RTT packet until the server answers, so it tells the
 /// connections to one address apart while their ClientHellos are read.
-pub fn long_header_dcid(datagram: &[u8]) -> Option<&[u8]> {
+#[inline]
+pub fn long_header_dcid(datagram: &[u8]) -> Option<ConnId> {
     if datagram.len() < 6 || datagram[0] & 0x80 == 0 {
         return None;
     }
@@ -59,7 +72,10 @@ pub fn long_header_dcid(datagram: &[u8]) -> Option<&[u8]> {
     if len > 20 {
         return None;
     }
-    datagram.get(6..6 + len)
+    let slice = datagram.get(6..6 + len)?;
+    let mut bytes = [0u8; 20];
+    bytes[..len].copy_from_slice(slice);
+    Some(ConnId { len: len as u8, bytes })
 }
 
 impl QuicHello {
@@ -77,7 +93,7 @@ impl QuicHello {
     pub fn feed(&mut self, datagram: &[u8]) -> QuicSniff {
         self.packets += 1;
         if self.packets > MAX_PACKETS {
-            return QuicSniff::Unknown;
+            return if self.chunks.is_empty() { QuicSniff::Unknown } else { QuicSniff::Incomplete };
         }
         let mut rest = datagram;
         let mut any = false;
@@ -99,8 +115,14 @@ impl QuicHello {
 
     fn verdict(&mut self) -> QuicSniff {
         let hello = self.contiguous();
-        if hello.len() < 4 || hello[0] != 0x01 {
-            return if hello.is_empty() { QuicSniff::NeedMore } else { QuicSniff::Unknown };
+        if hello.is_empty() {
+            return QuicSniff::NeedMore;
+        }
+        if hello[0] != 0x01 {
+            return QuicSniff::Unknown;
+        }
+        if hello.len() < 4 {
+            return QuicSniff::NeedMore;
         }
         let total = 4 + (usize::from(hello[1]) << 16 | usize::from(hello[2]) << 8 | usize::from(hello[3]));
         let complete = hello.len() >= total;
@@ -109,16 +131,20 @@ impl QuicHello {
         // complete ClientHello rules ECH out.
         let (sni, ech) = client_hello_sni_info(&hello);
         if let Some(sni) = sni {
-            return if ech || (!complete && total > MAX_HELLO) {
+            return if ech {
                 QuicSniff::EchSni(sni)
             } else if complete {
                 QuicSniff::Sni(sni)
+            } else if total > MAX_HELLO {
+                QuicSniff::Incomplete
             } else {
                 QuicSniff::NeedMore
             };
         }
-        if complete || total > MAX_HELLO {
+        if complete {
             QuicSniff::Unknown
+        } else if total > MAX_HELLO {
+            QuicSniff::Incomplete
         } else {
             QuicSniff::NeedMore
         }
@@ -130,8 +156,12 @@ impl QuicHello {
         client_hello_sni_info(&self.contiguous()).0
     }
 
-    /// CRYPTO bytes from offset 0 up to the first gap.
-    fn contiguous(&mut self) -> Vec<u8> {
+    /// CRYPTO bytes from offset 0 up to the first gap. Zero-copy on the common
+    /// single-packet ClientHello path.
+    fn contiguous(&mut self) -> Cow<'_, [u8]> {
+        if self.chunks.len() == 1 && self.chunks[0].0 == 0 {
+            return Cow::Borrowed(&self.chunks[0].1);
+        }
         self.chunks.sort_by_key(|c| c.0);
         let mut out: Vec<u8> = Vec::new();
         for (off, data) in &self.chunks {
@@ -143,7 +173,7 @@ impl QuicHello {
                 out.extend_from_slice(&data[out.len() - off..]);
             }
         }
-        out
+        Cow::Owned(out)
     }
 }
 
@@ -521,6 +551,26 @@ mod tests {
         let mut h = QuicHello::default();
         assert_eq!(h.feed(&pkts[0]), QuicSniff::NeedMore);
         assert_eq!(h.feed(&pkts[1]), QuicSniff::Sni("www.netflix.com".into()));
+    }
+
+    #[test]
+    fn short_crypto_prefix_and_packet_limit_do_not_bypass_as_unknown() {
+        // 1..3-byte CRYPTO prefix starting with ClientHello type 0x01 must wait, not Unknown.
+        let hs = test_fixture_hello("safari");
+        let pkts = test_initials_from_hello(&hs, &[2], [9; 8]);
+        let mut h = QuicHello::default();
+        assert_eq!(h.feed(&pkts[0]), QuicSniff::NeedMore);
+        assert_eq!(h.feed(&pkts[1]), QuicSniff::Sni("www.netflix.com".into()));
+
+        // Exceeding MAX_PACKETS on an incomplete ClientHello must not downgrade to Unknown
+        // (callers treat Unknown as pass-through).
+        let cut = after_sni(&hs, "www.netflix.com");
+        let partial = test_initials_from_hello(&hs, &[cut], [10; 8]);
+        let mut h = QuicHello::default();
+        for _ in 0..MAX_PACKETS {
+            assert_eq!(h.feed(&partial[0]), QuicSniff::NeedMore);
+        }
+        assert_eq!(h.feed(&partial[0]), QuicSniff::Incomplete);
     }
 
     #[tokio::test]

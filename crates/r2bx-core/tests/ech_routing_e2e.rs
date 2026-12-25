@@ -305,15 +305,25 @@ async fn ech_sni_only_denies_and_plain_sni_still_names_the_request() {
 
 /// Echo upstream reachable as `localhost:port` whichever family it resolves to.
 async fn localhost_echo() -> u16 {
-    loop {
-        let v4 = echo_on("127.0.0.1:0").await;
-        let port = v4.1;
-        if let Ok(l6) = TcpListener::bind(("::1", port)).await {
-            serve_echo(l6);
-            serve_echo(v4.0);
-            return port;
+    for _ in 0..32 {
+        let (l4, port) = echo_on("127.0.0.1:0").await;
+        match TcpListener::bind(("::1", port)).await {
+            Ok(l6) => {
+                serve_echo(l6);
+                serve_echo(l4);
+                return port;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => continue,
+            Err(_) => {
+                // IPv6 unavailable (e.g. IPv4-only container): ForceIPv4 resolves to 127.0.0.1.
+                serve_echo(l4);
+                return port;
+            }
         }
     }
+    let (l4, port) = echo_on("127.0.0.1:0").await;
+    serve_echo(l4);
+    port
 }
 
 async fn echo_on(addr: &str) -> (TcpListener, u16) {
@@ -376,5 +386,66 @@ async fn shared_ip_competing_names_and_clients_are_decided_per_connection() {
     assert_eq!(request(&mut b, 1, ip(echo), echo.port(), &fixture("chrome")).await, Outcome::Echoed);
     let mut b2 = session(port, UUID_B).await;
     assert_eq!(request(&mut b2, 1, ip(echo), echo.port(), &fixture("real_ech")).await, Outcome::Closed);
+    engine.close_all().await;
+}
+
+#[tokio::test]
+async fn ech_ip_watch_sees_grease_sni_on_ip_destination() {
+    use r2bx_common::types::IPWatch;
+    let echo = echo_server().await;
+    let engine = Engine::new();
+    let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = probe.local_addr().unwrap().port();
+    drop(probe);
+    let options = NodeOptions {
+        allow_private_outbound: true,
+        listen_ip: "127.0.0.1".to_string(),
+        send_ip: "0.0.0.0".to_string(),
+        cert_config: CertConfig {
+            cert_mode: "self".to_string(),
+            cert_domain: "localhost".to_string(),
+            ..CertConfig::default()
+        },
+        ..NodeOptions::default()
+    };
+    let node_info = NodeInfo {
+        id: 2,
+        node_type: "anytls".to_string(),
+        server_port: port,
+        security: SecurityMode::Tls,
+        push_interval: Duration::from_secs(60),
+        pull_interval: Duration::from_secs(60),
+        rules: NodeRules::default(),
+        cert_config: None,
+        dynamic_speed_limit: None,
+        ip_watch: None,
+        conn_limit: None,
+        user_egress: None,
+        core_hash: "test".to_string(),
+        protocol: ProtocolConfig::AnyTls(AnyTlsConfig {
+            padding_scheme: vec!["stop=4".to_string()],
+            fallback_addr: "127.0.0.1".to_string(),
+            fallback_port: 9,
+            server_name: "localhost".to_string(),
+        }),
+    };
+    let limiter = NodeLimiter::new(&LimitConfig::default());
+    limiter.update_ip_watch(Some(&IPWatch {
+        enable: true,
+        targets: vec!["www.netflix.com".into()],
+        threshold: 1,
+    }));
+    engine.add_node("ech-ipwatch".to_string(), &node_info, &options, limiter.clone()).await.unwrap();
+    engine
+        .replace_users(
+            "ech-ipwatch",
+            &[UserInfo { id: 1, uuid: UUID_A.into(), speed_limit: 0, device_limit: 0, conn_limit: 0 }],
+        )
+        .unwrap();
+    let mut t = session(port, UUID_A).await;
+    assert_eq!(request(&mut t, 1, ip(echo), echo.port(), &fixture("chrome")).await, Outcome::Echoed);
+    let vs = limiter.drain_violations();
+    assert_eq!(vs.len(), 1, "ip_watch must count GREASE ECH SNI on raw-IP TCP");
+    assert_eq!(vs[0].target, "www.netflix.com");
     engine.close_all().await;
 }

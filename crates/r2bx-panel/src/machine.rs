@@ -2,7 +2,7 @@ use anyhow::{bail, Context, Result};
 use reqwest::Client as HttpClient;
 use serde::{Deserialize, Serialize};
 
-use r2bx_common::config::MachineConfig;
+use r2bx_common::config::{AccessLogConfig, MachineConfig};
 use r2bx_common::types::de_null_default;
 
 use crate::client::build_http_client;
@@ -37,6 +37,11 @@ pub struct MachineBaseConfig {
     pub push_interval: u64,
     #[serde(default, deserialize_with = "de_null_default")]
     pub pull_interval: u64,
+    /// Optional per-site access audit log policy pushed from Xboard-pro admin.
+    /// Absent (`None`) on older panels; `Some(cfg)` with `enable = false` disables
+    /// audit logging for this panel's nodes even if a global fallback exists.
+    #[serde(default)]
+    pub access_log: Option<AccessLogConfig>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

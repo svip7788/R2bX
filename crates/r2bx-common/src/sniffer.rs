@@ -316,7 +316,11 @@ fn handshake_len(hs: &[u8]) -> Option<usize> {
 /// as Chrome's post-quantum one often is). Callers read on for a short while,
 /// like xray-core and sing-box do, before sniffing.
 pub fn tls_sni_needs_more(data: &[u8]) -> bool {
-    if data.is_empty() || data[0] != 0x16 || (data.len() >= 2 && data[1] != 0x03) {
+    if data.is_empty()
+        || data.len() > MAX_CLIENT_HELLO
+        || data[0] != 0x16
+        || (data.len() >= 2 && data[1] != 0x03)
+    {
         return false;
     }
     let Some(hs) = tls_handshake_bytes(data) else {
@@ -337,10 +341,13 @@ pub fn tls_sni_needs_more(data: &[u8]) -> bool {
 /// SNI or ECH extension is parsed.
 fn sniff_tls_sni_info(data: &[u8]) -> Option<(Option<String>, bool)> {
     let hs = tls_handshake_bytes(data)?;
+    if hs.first() != Some(&0x01) {
+        return None;
+    }
     let (sni, is_ech) = client_hello_sni_info(&hs);
     // A truncated ClientHello cannot rule ECH out (it may sit in the missing
     // part): treat it as ECH so its name is never used to re-address.
-    let is_ech = is_ech || !handshake_len(&hs).is_some_and(|t| hs.len() >= t);
+    let is_ech = is_ech || handshake_len(&hs).is_none_or(|t| hs.len() < t);
     if is_ech || sni.is_some() {
         Some((sni, is_ech))
     } else {
@@ -574,6 +581,23 @@ mod tests {
         // An absurd declared length is not waited for.
         let huge = [0x16, 0x03, 0x01, 0x40, 0x00, 0x01, 0xff, 0xff, 0xff];
         assert!(!tls_sni_needs_more(&huge));
+    }
+
+    #[test]
+    fn non_client_hello_and_oversized_buffers_do_not_misclassify_or_grow_unbounded() {
+        // Non-ClientHello records starting with 0x16 0x03 must never be tagged as TLS/ECH.
+        for non_ch in [
+            &b"\x16\x03\x03\x00\x30\x02\x00\x00\x2c"[..], // ServerHello
+            b"\x16\x03\x01\x00\x00",                       // empty handshake record
+            b"\x16\x03\xff\x00\x02\x00\x00",               // arbitrary binary
+        ] {
+            assert_eq!(sniff_tcp(non_ch), None, "{non_ch:?}");
+        }
+        // A partial ClientHello followed by non-handshake garbage must stop waiting
+        // instead of letting callers buffer unbounded data.
+        let mut garbage = vec![0x16, 0x03, 0x01, 0x00, 0x08, 0x01, 0x00, 0x10, 0x00, 0, 0, 0, 0];
+        garbage.extend(std::iter::repeat_n(0x17u8, MAX_CLIENT_HELLO + 64));
+        assert!(!tls_sni_needs_more(&garbage));
     }
 
     fn hex_fixture(text: &str) -> Vec<u8> {

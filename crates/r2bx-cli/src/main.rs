@@ -123,6 +123,23 @@ async fn main() -> Result<()> {
 
 fn check_config(config_path: &Path) -> Result<()> {
     let conf = Conf::load_from_path(config_path)?;
+    if let Some(al) = &conf.access_log
+        && al.enable
+    {
+        if al.endpoints.is_empty() {
+            bail!("AccessLog.Enable is true but AccessLog.Endpoints is empty");
+        }
+        for ep in &al.endpoints {
+            let parsed = reqwest::Url::parse(ep.trim())
+                .with_context(|| format!("invalid AccessLog endpoint {ep:?}"))?;
+            if !matches!(parsed.scheme(), "http" | "https") {
+                bail!("AccessLog endpoint must use http:// or https://: {ep:?}");
+            }
+        }
+        if al.token.trim().is_empty() {
+            bail!("AccessLog.Enable is true but AccessLog.Token is empty");
+        }
+    }
     let machines = conf.enabled_machines();
     if !machines.is_empty() {
         for m in &machines {
@@ -228,6 +245,7 @@ impl RunningRuntime {
         // Rebuilt below from the new config.
         self.failed.clear();
         r2bx_common::config::set_allow_custom_dns(conf.allow_custom_dns);
+        r2bx_common::auditlog::set_global_config(conf.access_log.as_ref());
         let machines = conf.enabled_machines();
         if !machines.is_empty() {
             if !conf.nodes.is_empty() {
@@ -345,6 +363,9 @@ impl RunningRuntime {
         for h in closing {
             let _ = h.await;
         }
+        r2bx_common::auditlog::shutdown_all();
+        // Brief window for background audit uploaders to flush final batches.
+        tokio::time::sleep(Duration::from_millis(300)).await;
     }
 }
 

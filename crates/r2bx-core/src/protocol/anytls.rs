@@ -1114,6 +1114,7 @@ async fn run_stream_task<W: AsyncWrite + Unpin + Send + 'static>(
 
     // 3. Immediately acknowledge stream open (v2 SYNACK) so clients waiting for SYNACK
     //    proceed to send TLS ClientHello / HTTP payload without stalling on sniff/dial.
+    let user = user.track_audit(&cfg.tag, client_ip);
     send_synack(&writer, peer_version, sid, "").await;
 
     let mut dest = Destination::tcp(host, port);
@@ -1137,8 +1138,8 @@ async fn run_stream_task<W: AsyncWrite + Unpin + Send + 'static>(
             Err(_) => {} // Server-speaks-first protocol (e.g. SSH/SMTP): proceed to dial directly.
         }
     }
-    // A ClientHello split across frames (Chrome's post-quantum one): read on for
-    // up to SNIFF_TIMEOUT so its SNI, not the client-resolved IP, picks the address.
+    // A ClientHello split across frames (e.g. post-quantum key shares): read on for
+    // up to SNIFF_TIMEOUT so SNI and ECH presence are both known before routing.
     if !cfg.disable_sniffing && tls_sni_needs_more(&initial) {
         let deadline = tokio::time::Instant::now() + SNIFF_TIMEOUT;
         while tls_sni_needs_more(&initial) {
@@ -1202,8 +1203,9 @@ async fn run_stream_task<W: AsyncWrite + Unpin + Send + 'static>(
     }
     // ip_watch after block rules (V2bX-pro order): rejected attempts never count.
     if cfg.limiter.has_ip_watch() {
+        let watched = ech_sni.as_deref().unwrap_or(&target_host);
         cfg.limiter
-            .check_ip_watch(user.uid, &client_ip_str, &orig_host, &target_host);
+            .check_ip_watch(user.uid, &client_ip_str, &orig_host, watched);
     }
 
     // 7. Plaintext HTTP latency probe fast-reply (port 80 `/generate_204`, `cp.cloudflare.com`, etc.)
@@ -1247,6 +1249,8 @@ async fn run_stream_task<W: AsyncWrite + Unpin + Send + 'static>(
             }
         }
     };
+    let target_ip = crate::live::tcp_target_ip(&stream, override_outbound.as_ref(), orig_ip);
+    user.audit_open_tcp(&dest, target_ip, proto, crate::live::is_relay_label(live_out));
 
     let (rd, mut wr) = stream.into_split();
     if !initial.is_empty() {
@@ -1490,6 +1494,8 @@ async fn run_uot_v2_stream<W: AsyncWrite + Unpin + Send + 'static>(
     router.sniff_quic(!cfg.disable_sniffing);
 
     // Downlink UDP reader task (0 bytes buffered while idle)
+    let udp_audit = r2bx_common::auditlog::track_udp_shared(&cfg.tag, user.uid, client_ip);
+    let down_audit = udp_audit.clone();
     let done = Arc::new(Cancel::new());
     let down_done = done.clone();
     let down_tr = transport.clone();
@@ -1539,6 +1545,7 @@ async fn run_uot_v2_stream<W: AsyncWrite + Unpin + Send + 'static>(
                 continue;
             }
             down_user.add_down(n as u64);
+            crate::live::udp_audit_down(&down_audit, &from, n as u64);
             if let Some(bh) = &down_bucket {
                 bh.wait(n).await;
             }
@@ -1618,7 +1625,7 @@ async fn run_uot_v2_stream<W: AsyncWrite + Unpin + Send + 'static>(
                 bh.wait(payload.len()).await;
             }
 
-            router
+            let peer = router
                 .send(
                     pkt_dest,
                     payload,
@@ -1629,6 +1636,15 @@ async fn run_uot_v2_stream<W: AsyncWrite + Unpin + Send + 'static>(
                     &act,
                 )
                 .await;
+            crate::live::udp_audit_up(
+                &udp_audit,
+                &cfg.limiter,
+                user_egress.is_some(),
+                pkt_dest,
+                peer,
+                payload.len() as u64,
+                payload,
+            );
         }
         buf.drain(..off);
 
