@@ -164,7 +164,7 @@
         <div class="card-title">异常用户风险榜</div>
         <span class="muted" id="riskCoverage"></span>
       </div>
-      <p class="muted risk-note">分数仅用于安排复核顺序。相同规则在同一时段只计分一次，多项规则取最高分。35 分起为中危，70 分起为高危。旧版告警保留原始记录，不参与计分。流量按小时汇总。</p>
+      <p class="muted risk-note">分数仅用于安排复核顺序。相同规则在同一时段只计分一次，多项规则取最高分。35 分起为中危，70 分起为高危。流量按小时汇总。</p>
       <div class="table-wrap">
         <table>
           <thead>
@@ -588,9 +588,9 @@ async function loadDashboard() {
         <div class="kpi-sub">高危 ${fmtNum(ov.high_risk_users)} · 中危 ${fmtNum(ov.medium_risk_users)} · 关注 ${fmtNum(watch)}</div>
       </div>
       <div class="kpi">
-        <div class="kpi-label">已记录告警总数</div>
+        <div class="kpi-label">告警总数</div>
         <div class="kpi-val">${fmtNum(ov.alert_count)}</div>
-        <div class="kpi-sub">其中 ${fmtNum(ov.unscored_alert_count)} 条未计分</div>
+        <div class="kpi-sub">近 ${ov.hours} 小时内按当前规则触发</div>
       </div>
       <div class="kpi">
         <div class="kpi-label">总连接次数 / 记录数</div>
@@ -620,9 +620,9 @@ async function loadDashboard() {
             ? '<span class="pill pill-med">中危</span>'
             : '<span class="pill pill-watch">关注</span>';
         const tags = '<div class="tag-list">' + u.reasons.map(r => `<span class="tag">${esc(r)}</span>`).join('') + '</div>';
-        const detail = u.sample_detail ? `<div class="muted">${u.risk_score ? '' : '历史原文 · '}${esc(u.sample_detail)}</div>` : '';
+        const detail = u.sample_detail ? `<div class="muted">${esc(u.sample_detail)}</div>` : '';
         return `<tr>
-          <td>${lvl} <span class="muted mono" style="font-size:11px">${u.risk_score ? u.risk_score + '分' : '未计分'}</span></td>
+          <td>${lvl} <span class="muted mono" style="font-size:11px">${u.risk_score}分</span></td>
           <td><span class="trunc" title="${esc(u.site)}">${esc(u.site)}</span></td>
           <td class="mono"><span class="click" data-act="drill-user" data-site="${esc(u.site)}" data-uid="${u.uid}" data-hours="${ov.hours}">${u.uid}</span></td>
           <td class="risk-detail">${tags}${detail}</td>

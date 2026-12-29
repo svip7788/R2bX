@@ -15,7 +15,15 @@ use tracing::info;
 
 use crate::anomaly::AlertSummary;
 use crate::config::ClickHouseConfig;
-use crate::risk::{level_for, risk_score, rule_label};
+use crate::risk::{current_rule_ids, level_for, risk_score, rule_label};
+
+// IDs come only from the static scoring policy. Apply before grouping and LIMIT.
+fn current_rules_sql() -> String {
+    current_rule_ids()
+        .map(|id| format!("'{id}'"))
+        .collect::<Vec<_>>()
+        .join(",")
+}
 
 #[derive(Clone)]
 pub struct ClickHouseClient {
@@ -169,6 +177,7 @@ pub struct AlertTotals {
     pub high_risk_users: usize,
     pub medium_risk_users: usize,
     pub alert_count: u64,
+    // Retained for clients using the original dashboard response shape.
     pub unscored_alert_count: u64,
 }
 
@@ -224,10 +233,10 @@ fn rank_accounts(rows: Vec<UserAlertAgg>) -> (AlertTotals, Vec<SuspiciousUser>) 
     let mut totals = AlertTotals::default();
     let mut by_user = HashMap::new();
     for row in rows {
-        totals.alert_count += row.alert_count;
         if row.score() == 0 {
-            totals.unscored_alert_count += row.alert_count;
+            continue;
         }
+        totals.alert_count += row.alert_count;
         by_user
             .entry((row.site.clone(), row.uid))
             .or_insert_with(Vec::new)
@@ -238,7 +247,7 @@ fn rank_accounts(rows: Vec<UserAlertAgg>) -> (AlertTotals, Vec<SuspiciousUser>) 
     for ((site, uid), mut signals) in by_user {
         // Display the strongest evidence first, even if a later signal was low priority.
         signals.sort_by_key(|s| std::cmp::Reverse((s.score(), s.last_alert_ms)));
-        let risk_score = risk_score(signals.iter().map(|s| (s.rule.as_str(), s.signal_windows)));
+        let risk_score = signals[0].score();
         let risk_level = level_for(risk_score);
         match risk_level {
             "high" => totals.high_risk_users += 1,
@@ -247,13 +256,9 @@ fn rank_accounts(rows: Vec<UserAlertAgg>) -> (AlertTotals, Vec<SuspiciousUser>) 
         }
         let reasons = signals
             .iter()
-            .map(|s| {
-                let label = rule_label(&s.rule);
-                if s.score() > 0 {
-                    format!("{label} · {} 个时段", s.signal_windows)
-                } else {
-                    label.to_owned()
-                }
+            .filter_map(|s| {
+                let label = rule_label(&s.rule)?;
+                Some(format!("{label} · {} 个时段", s.signal_windows))
             })
             .collect();
         users.push(SuspiciousUser {
@@ -817,8 +822,10 @@ impl ClickHouseClient {
              FROM {db}.anomalies AS t
              WHERE t.detected_at >= fromUnixTimestamp64Milli({{end_ms:Int64}}) - INTERVAL {{hours:UInt32}} HOUR
                AND t.detected_at <= fromUnixTimestamp64Milli({{end_ms:Int64}}){site_cond}
+               AND t.rule IN ({})
              ORDER BY t.detected_at DESC
-             LIMIT {{limit:UInt32}}"
+             LIMIT {{limit:UInt32}}",
+            current_rules_sql()
         );
         self.query_rows::<AlertSummary>(&sql, &params).await
     }
@@ -878,7 +885,9 @@ impl ClickHouseClient {
              FROM {db}.anomalies AS t
              WHERE t.detected_at >= fromUnixTimestamp64Milli({{end_ms:Int64}}) - INTERVAL {{hours:UInt32}} HOUR
                AND t.detected_at <= fromUnixTimestamp64Milli({{end_ms:Int64}}){site_cond}
-             GROUP BY t.site, t.uid, t.rule"
+               AND t.rule IN ({})
+             GROUP BY t.site, t.uid, t.rule",
+            current_rules_sql()
         );
         let top_targets_sql = format!(
             "SELECT
@@ -964,12 +973,14 @@ impl ClickHouseClient {
             .into_iter()
             .filter(|a| (start_ms..=end_ms).contains(&a.detected_at_ms))
             .filter(|a| site.is_none_or(|s| s.trim().is_empty() || a.site == s.trim()))
-            .take(50)
-            .map(|alert| DashboardAlert {
-                rule_label: rule_label(&alert.rule),
-                unscored: risk_score([(alert.rule.as_str(), 1)]) == 0,
-                alert,
+            .filter_map(|alert| {
+                Some(DashboardAlert {
+                    rule_label: rule_label(&alert.rule)?,
+                    unscored: false,
+                    alert,
+                })
             })
+            .take(50)
             .collect();
 
         let ov = ov_rows.into_iter().next().unwrap_or(OverviewRow {
@@ -1081,19 +1092,36 @@ mod tests {
             signal("a", 2, "probe_watch", 228, 228),
             signal("b", 2, "port_scan", 1000, 1000),
         ]);
-        assert_eq!(totals.alerted_users, 4);
+        assert_eq!(totals.alerted_users, 3);
+        assert_eq!(users.len(), 3);
         assert_eq!(totals.medium_risk_users, 1);
         assert_eq!(totals.high_risk_users, 1);
-        assert_eq!(totals.alert_count, 1830);
-        assert_eq!(totals.unscored_alert_count, 1400);
+        assert_eq!(totals.alert_count, 430);
+        assert_eq!(totals.unscored_alert_count, 0);
         assert_eq!(users[0].site, "b");
         assert_eq!(users[0].risk_level, "high");
         assert_eq!(users[1].site, "a");
         assert_eq!(users[1].risk_level, "medium");
-        assert_eq!(users[1].alert_count, 600);
+        assert_eq!(users[1].risk_score, 40);
+        assert_eq!(users[1].alert_count, 200);
+        assert_eq!(users[1].reasons, ["集中高频短连接 · 1 个时段"]);
+        assert_eq!(users[1].last_alert_ms, Some(200 * 60_000));
         assert_eq!(users[1].sample_detail, "sample for cc_burst");
         assert_eq!(users[2].risk_level, "watch");
-        assert_eq!(users[3].risk_score, 0);
+        assert_eq!(users[2].risk_score, 15);
+    }
+
+    #[test]
+    fn legacy_only_period_has_no_visible_alerts() {
+        let (totals, users) = rank_accounts(vec![
+            signal("a", 1, "cc_flood", 5, 5),
+            signal("a", 2, "port_scan", 4, 4),
+            signal("a", 3, "up_spike", 8, 8),
+            signal("a", 4, "unknown", 1, 1),
+        ]);
+        assert!(users.is_empty());
+        assert_eq!(totals.alerted_users, 0);
+        assert_eq!(totals.alert_count, 0);
     }
 
     #[test]
@@ -1104,10 +1132,10 @@ mod tests {
         rows.push(signal("b", 0, "up_spike", 38, 38));
         let (totals, users) = rank_accounts(rows);
         assert_eq!(users.len(), 30);
-        assert_eq!(totals.alerted_users, 76);
+        assert_eq!(totals.alerted_users, 75);
         assert_eq!(totals.high_risk_users, 75);
-        assert_eq!(totals.alert_count, 488);
-        assert_eq!(totals.unscored_alert_count, 38);
+        assert_eq!(totals.alert_count, 450);
+        assert_eq!(totals.unscored_alert_count, 0);
         assert!(users.iter().all(|u| u.risk_level == "high"));
     }
 
@@ -1122,12 +1150,15 @@ mod tests {
                 assert_eq!(params["param_hours"], "24");
                 assert_eq!(params["param_site"], "demo");
                 assert!(params.contains_key("param_end_ms"));
+                assert!(sql.contains("AND t.rule IN ("));
+                assert!(sql.contains("'cc_burst'") && sql.contains("'probe_watch'"));
+                assert!(!sql.contains("'cc_flood'"));
                 if sql.contains("AS signal_windows") {
                     assert!(sql.contains("GROUP BY t.site, t.uid, t.rule"));
                     assert!(!sql.contains("LIMIT"));
                     return json!({
-                        "site": "demo", "uid": 42, "rule": "cc_flood", "alert_count": 228,
-                        "signal_windows": 100, "last_alert_ms": now_unix_ms(), "sample_detail": "old"
+                        "site": "demo", "uid": 42, "rule": "probe_watch", "alert_count": 228,
+                        "signal_windows": 100, "last_alert_ms": now_unix_ms(), "sample_detail": "probe"
                     }).to_string();
                 }
                 assert!(sql.contains("LIMIT"));
@@ -1165,11 +1196,17 @@ mod tests {
             window_sec: 60,
             detail: "cached".to_owned(),
         };
-        let live = vec![
+        let mut live: Vec<_> = (0..50)
+            .map(|_| AlertSummary {
+                rule: "cc_flood".to_string(),
+                ..cached("demo", now_unix_ms())
+            })
+            .collect();
+        live.extend([
             cached("demo", 0),
             cached("other", now_unix_ms()),
             cached("demo", now_unix_ms()),
-        ];
+        ]);
         let result = client
             .query_dashboard(24, Some("demo"), live)
             .await
