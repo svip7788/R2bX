@@ -26,7 +26,7 @@ use tracing::debug;
 use r2bx_common::addr::{Destination, Host};
 use r2bx_common::buf_pool::PooledBuf;
 use r2bx_common::config::NodeOptions;
-use r2bx_common::limiter::{ConnGuard, LimitCheck, NodeLimiter};
+use r2bx_common::limiter::{BtAction, ConnGuard, LimitCheck, NodeLimiter};
 use r2bx_common::probe::{match_probe_response, PROBE_PORT};
 use r2bx_common::ratelimit::BucketHolder;
 use r2bx_common::sniffer::{sniff_tcp, tls_sni_needs_more};
@@ -549,10 +549,14 @@ async fn handle_tcp_stream(
         if let Some(sniff) = sniff_tcp(&initial) {
             proto = sniff.protocol;
             if let Some(bt) = sniff.bt
-                && !cfg.limiter.allow_bt()
+                && cfg.limiter.handle_bittorrent(
+                    user.uid,
+                    &client_ip_str,
+                    &dest.to_string(),
+                    bt,
+                    true,
+                ) != BtAction::Allow
             {
-                cfg.limiter
-                    .ban_bittorrent(user.uid, &client_ip_str, &dest.to_string(), bt);
                 let _ = send.finish();
                 return;
             }

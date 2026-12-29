@@ -15,7 +15,7 @@ use crate::config::LimitConfig;
 use crate::ipwatch::{is_non_public_ip, IpPrefix, IpWatchMonitor};
 use crate::outbound::{parse_outbound, ParsedOutbound};
 use crate::ratelimit::{now_unix, BucketHolder, TokenBucket};
-use crate::sniffer::BtSignature;
+use crate::sniffer::{BtConfirmer, BtSignature};
 use crate::sshguard::SshGuard;
 use crate::types::{
     DynamicSpeedLimit, IPWatch, NodeRules, OnlineUser, UserEgress, UserInfo, UserTraffic,
@@ -314,6 +314,8 @@ pub struct NodeLimiter {
     devices: Mutex<FxHashMap<i64, UserDeviceState>>,
     alive: RwLock<AliveState>,
     bt_banned: RwLock<FxHashMap<i64, i64>>,
+    bt_confirm: BtConfirmer,
+    utp_confirm: BtConfirmer,
     conns: Mutex<FxHashMap<i64, UserConnTable>>,
 
     rules: ArcSwap<RulesSnapshot>,
@@ -328,6 +330,17 @@ pub struct NodeLimiter {
     ssh_guard: SshGuard,
     /// Set once the node is being removed: no new connection may register.
     stopped: AtomicBool,
+}
+
+/// Action to take on a connection/datagram that matched a BitTorrent signature.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BtAction {
+    /// Forward normally (`allow_bt` is on, or unconfirmed weak uTP signal).
+    Allow,
+    /// Block/drop only this BT connection or datagram without banning or reporting.
+    Drop,
+    /// Confirmed active BT swarm: user was banned, connections closed, violation queued.
+    Ban,
 }
 
 pub enum LimitCheck {
@@ -357,6 +370,8 @@ impl NodeLimiter {
             devices: Mutex::new(FxHashMap::default()),
             alive: RwLock::new(AliveState::default()),
             bt_banned: RwLock::new(FxHashMap::default()),
+            bt_confirm: BtConfirmer::new(),
+            utp_confirm: BtConfirmer::new(),
             conns: Mutex::new(FxHashMap::default()),
             rules: ArcSwap::from_pointee(RulesSnapshot::default()),
             egress: ArcSwap::from_pointee(None),
@@ -1150,6 +1165,40 @@ impl NodeLimiter {
         n
     }
 
+    /// Enforce BitTorrent policy for a sniffed signature:
+    /// - Idle DHT (`ping` / `find_node` / response) is dropped silently with no ban.
+    /// - Weak uTP SYN is forwarded until 3 distinct destinations confirm within 60s.
+    /// - Active BT signals (TCP handshake, trackers, DHT with `info_hash`) drop the
+    ///   single connection/datagram immediately and only escalate to a temporary ban
+    ///   + violation report once 3 distinct destinations hit within 60s.
+    pub fn handle_bittorrent(
+        &self,
+        uid: i64,
+        ip: &str,
+        dest: &str,
+        signature: BtSignature,
+        first_of_flow: bool,
+    ) -> BtAction {
+        if self.allow_bt() {
+            return BtAction::Allow;
+        }
+        if signature.is_drop_only() {
+            return BtAction::Drop;
+        }
+        if signature.is_weak() {
+            if first_of_flow && self.utp_confirm.confirm(uid, dest) {
+                self.ban_bittorrent(uid, ip, dest, signature);
+                return BtAction::Ban;
+            }
+            return BtAction::Allow;
+        }
+        if self.bt_confirm.confirm(uid, dest) {
+            self.ban_bittorrent(uid, ip, dest, signature);
+            return BtAction::Ban;
+        }
+        BtAction::Drop
+    }
+
     pub fn ban_bittorrent(&self, uid: i64, ip: &str, dest: &str, signature: BtSignature) {
         let now = now_unix();
         self.bt_banned
@@ -1904,5 +1953,58 @@ mod tests {
         assert_eq!(l.match_relay_outbound("1.2.3.4", None, 443), None);
         assert_eq!(l.match_relay_outbound("example.com", None, 443), None);
         crate::config::set_allow_custom_dns(false);
+    }
+
+    #[test]
+    fn bt_policy_drops_idle_and_stray_hits_then_bans_on_three_distinct_targets() {
+        let l = NodeLimiter::new(&LimitConfig::default());
+        let ip: IpAddr = "1.2.3.4".parse().unwrap();
+        let (_guard, cancel) = match l.check_and_register(42, ip, true) {
+            LimitCheck::Allowed { guard, cancel, .. } => (guard, cancel),
+            LimitCheck::Rejected(r) => panic!("{r}"),
+        };
+
+        // Idle DHT across many targets is always Drop; normal connections stay alive.
+        for i in 0..5 {
+            assert_eq!(
+                l.handle_bittorrent(42, "1.2.3.4", &format!("198.51.100.{i}:42585"), BtSignature::DhtIdle, true),
+                BtAction::Drop
+            );
+        }
+        assert!(!cancel.is_cancelled());
+        assert!(l.drain_violations().is_empty());
+
+        // Stray active hits (even repeated retries to the same target) only drop that flow.
+        for _ in 0..5 {
+            assert_eq!(
+                l.handle_bittorrent(42, "1.2.3.4", "207.241.226.111:6969", BtSignature::UdpTracker, true),
+                BtAction::Drop
+            );
+        }
+        assert_eq!(
+            l.handle_bittorrent(42, "1.2.3.4", "207.241.231.226:6969", BtSignature::HttpTracker, true),
+            BtAction::Drop
+        );
+        assert!(!cancel.is_cancelled());
+        assert!(l.drain_violations().is_empty());
+
+        // Third distinct active target (mixed TCP/UDP signatures) confirms and bans.
+        assert_eq!(
+            l.handle_bittorrent(42, "1.2.3.4", "89.149.219.89:47214", BtSignature::PeerHandshake, true),
+            BtAction::Ban
+        );
+        assert!(cancel.is_cancelled(), "confirmed BT closes live connections");
+        assert!(matches!(l.check_and_register(42, ip, true), LimitCheck::Rejected("bt_banned")));
+        let v = l.drain_violations();
+        assert_eq!(v.len(), 1);
+        assert_eq!(v[0].kind, "bt");
+        assert_eq!(v[0].detail, BtSignature::PeerHandshake.detail());
+
+        // allow_bt bypasses everything.
+        l.set_allow_bt(true);
+        assert_eq!(
+            l.handle_bittorrent(43, "1.2.3.4", "89.149.219.89:47214", BtSignature::PeerHandshake, true),
+            BtAction::Allow
+        );
     }
 }

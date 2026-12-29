@@ -21,7 +21,7 @@ use tracing::{debug, warn};
 use r2bx_common::addr::{normalize_ip, Destination, Host};
 use r2bx_common::buf_pool::PooledBuf;
 use r2bx_common::config::NodeOptions;
-use r2bx_common::limiter::{ConnGuard, LimitCheck, NodeLimiter};
+use r2bx_common::limiter::{BtAction, ConnGuard, LimitCheck, NodeLimiter};
 use r2bx_common::probe::{match_probe_response, PROBE_PORT};
 use r2bx_common::ratelimit::BucketHolder;
 use r2bx_common::sniffer::{sniff_tcp, tls_sni_needs_more};
@@ -35,7 +35,7 @@ use crate::outbound::{
     bind_tcp_listener, dial_tcp, DialConfig, OutUdpTransport, SessionUdpRouter,
 };
 use crate::protocol::udp_guard::{
-    blocked_quic, check_udp_packet, udp_bittorrent, SeenDests, UdpVerdict,
+    blocked_quic, check_udp_bt, check_udp_packet, SeenDests, UdpVerdict,
 };
 use crate::proxy_proto::read_proxy_protocol;
 
@@ -467,10 +467,14 @@ async fn handle_reality_vless(
         if let Some(sniff) = sniff_tcp(&initial_plain) {
             proto = sniff.protocol;
             if let Some(bt) = sniff.bt
-                && !cfg.limiter.allow_bt()
+                && cfg.limiter.handle_bittorrent(
+                    user.uid,
+                    &client_ip_str,
+                    &req.dest.to_string(),
+                    bt,
+                    true,
+                ) != BtAction::Allow
             {
-                cfg.limiter
-                    .ban_bittorrent(user.uid, &client_ip_str, &req.dest.to_string(), bt);
                 return Ok(());
             }
             if cfg.limiter.check_protocol_rule(sniff.protocol) {
@@ -1025,14 +1029,16 @@ async fn handle_reality_udp(
             off += 2 + plen;
             // The weak uTP signal only counts on the flow's first datagram.
             let first = std::mem::take(&mut first_pkt);
-            if !cfg.disable_sniffing
-                && let Some(bt) = udp_bittorrent(&cfg.limiter, user.uid, payload, first)
-            {
-                cfg.limiter
-                    .ban_bittorrent(user.uid, &client_ip_str, &dest.to_string(), bt);
-                done.cancel();
-                crate::copy::join_or_abort(down_task, crate::copy::RELAY_TASK_GRACE).await;
-                return Ok(());
+            if !cfg.disable_sniffing {
+                match check_udp_bt(&cfg.limiter, user.uid, &client_ip_str, &dest, payload, first) {
+                    BtAction::Allow => {}
+                    BtAction::Drop => continue,
+                    BtAction::Ban => {
+                        done.cancel();
+                        crate::copy::join_or_abort(down_task, crate::copy::RELAY_TASK_GRACE).await;
+                        return Ok(());
+                    }
+                }
             }
             if user.live_pending() {
                 user.live_open("udp", &dest, crate::live::udp_proto(payload), live_out);
@@ -1481,10 +1487,14 @@ where
         if let Some(sniff) = sniff_tcp(&initial) {
             proto = sniff.protocol;
             if let Some(bt) = sniff.bt
-                && !cfg.limiter.allow_bt()
+                && cfg.limiter.handle_bittorrent(
+                    user.uid,
+                    &client_ip_str,
+                    &req.dest.to_string(),
+                    bt,
+                    true,
+                ) != BtAction::Allow
             {
-                cfg.limiter
-                    .ban_bittorrent(user.uid, &client_ip_str, &req.dest.to_string(), bt);
                 return Ok(());
             }
             if cfg.limiter.check_protocol_rule(sniff.protocol) {
@@ -1720,14 +1730,16 @@ where
             off += 2 + plen;
             // The weak uTP signal only counts on the flow's first datagram.
             let first = std::mem::take(&mut first_pkt);
-            if !cfg.disable_sniffing
-                && let Some(bt) = udp_bittorrent(&cfg.limiter, user.uid, payload, first)
-            {
-                cfg.limiter
-                    .ban_bittorrent(user.uid, &client_ip_str, &dest.to_string(), bt);
-                done.cancel();
-                crate::copy::join_or_abort(down_task, crate::copy::RELAY_TASK_GRACE).await;
-                return Ok(());
+            if !cfg.disable_sniffing {
+                match check_udp_bt(&cfg.limiter, user.uid, &client_ip_str, &dest, payload, first) {
+                    BtAction::Allow => {}
+                    BtAction::Drop => continue,
+                    BtAction::Ban => {
+                        done.cancel();
+                        crate::copy::join_or_abort(down_task, crate::copy::RELAY_TASK_GRACE).await;
+                        return Ok(());
+                    }
+                }
             }
             if user.live_pending() {
                 user.live_open("udp", &dest, crate::live::udp_proto(payload), live_out);

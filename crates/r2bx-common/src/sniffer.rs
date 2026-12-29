@@ -1,17 +1,20 @@
 //! Zero-copy first-packet protocol & domain sniffer (TLS SNI, HTTP Host, BitTorrent).
 //!
-//! BitTorrent detection mirrors V2bX-pro (`core/xray/app/dispatcher/sniffer.go` +
-//! `bittorrent.go`): TCP peer handshake, plaintext HTTP tracker announce/scrape,
-//! UDP tracker connect (BEP 15), Mainline DHT (BEP 5) and uTP ST_SYN (BEP 29).
-//! uTP is a weak single-packet signal: it only counts as BitTorrent once the same
-//! user has produced [`UTP_CONFIRM_HITS`] hits within [`UTP_WINDOW`] (see [`confirm_utp`]).
+//! BitTorrent detection covers TCP peer handshake (BEP 3), plaintext HTTP tracker
+//! announce/scrape (BEP 3 / BEP 48), UDP tracker connect (BEP 15), Mainline DHT
+//! (BEP 5) and uTP ST_SYN (BEP 29).
+//! Idle DHT housekeeping (`ping` / `find_node` / responses without `info_hash`) is
+//! marked drop-only so background clients with no active torrents never trigger bans.
+//! Active BT hits are blocked per connection/datagram immediately and only escalate
+//! to a temporary user ban + violation report once the user hits
+//! [`BT_CONFIRM_TARGETS`] distinct destinations within [`BT_CONFIRM_WINDOW`].
 
 use std::borrow::Cow;
-use std::sync::LazyLock;
+use std::hash::Hasher;
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHasher};
 
 pub const BITTORRENT: &str = "bittorrent";
 
@@ -23,8 +26,12 @@ pub enum BtSignature {
     PeerHandshake,
     /// Plaintext HTTP tracker announce/scrape (BEP 3 / BEP 48).
     HttpTracker,
-    /// Mainline DHT query or response (BEP 5).
+    /// Active Mainline DHT torrent lookup/announce (`get_peers` / `announce_peer`
+    /// carrying `info_hash`, BEP 5).
     Dht,
+    /// Idle Mainline DHT routing-table traffic (`ping` / `find_node` / responses
+    /// without `info_hash`, BEP 5): dropped silently, never bans or reports.
+    DhtIdle,
     /// UDP tracker connect (BEP 15).
     UdpTracker,
     /// uTP ST_SYN (BEP 29): the only weak signal, see [`Self::is_weak`].
@@ -32,11 +39,19 @@ pub enum BtSignature {
 }
 
 impl BtSignature {
-    /// Must be confirmed with [`confirm_utp`] before banning, because a single
-    /// 20-byte datagram can collide with game/VoIP traffic.
+    /// Weak single-packet signal: forwarded until confirmed across
+    /// [`BT_CONFIRM_TARGETS`] distinct destinations so a single 20-byte datagram
+    /// never breaks game/VoIP traffic.
     #[inline]
     pub fn is_weak(self) -> bool {
         matches!(self, Self::Utp)
+    }
+
+    /// Background BT noise (no torrent `info_hash`): dropped silently without
+    /// counting toward a ban or reporting a violation.
+    #[inline]
+    pub fn is_drop_only(self) -> bool {
+        matches!(self, Self::DhtIdle)
     }
 
     /// Violation text shown in the panel.
@@ -44,7 +59,8 @@ impl BtSignature {
         match self {
             Self::PeerHandshake => "检测到 BitTorrent 协议：TCP 握手",
             Self::HttpTracker => "检测到 BitTorrent 协议：HTTP Tracker",
-            Self::Dht => "检测到 BitTorrent 协议：DHT",
+            Self::Dht => "检测到 BitTorrent 协议：DHT 查种",
+            Self::DhtIdle => "检测到 BitTorrent 协议：DHT 心跳",
             Self::UdpTracker => "检测到 BitTorrent 协议：UDP Tracker",
             Self::Utp => "检测到 BitTorrent 协议：uTP（1 分钟内 3 次）",
         }
@@ -139,11 +155,12 @@ pub fn sniff_tcp(data: &[u8]) -> Option<SniffResult> {
     None
 }
 
-/// Sniff a UDP datagram for BitTorrent: DHT and UDP tracker connect (strong, they stay
-/// plaintext under MSE/PE) and uTP ST_SYN (weak, see [`BtSignature::is_weak`]).
+/// Sniff a UDP datagram for BitTorrent: DHT (active `info_hash` lookup vs idle
+/// housekeeping), UDP tracker connect (BEP 15) and uTP ST_SYN (weak, see
+/// [`BtSignature::is_weak`]).
 pub fn sniff_udp(data: &[u8]) -> Option<SniffResult> {
-    if is_dht_message(data) {
-        return Some(SniffResult::bittorrent(None, BtSignature::Dht));
+    if let Some(dht) = classify_dht_message(data) {
+        return Some(SniffResult::bittorrent(None, dht));
     }
     if is_udp_tracker_connect(data) {
         return Some(SniffResult::bittorrent(None, BtSignature::UdpTracker));
@@ -166,18 +183,28 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
 /// Mainline DHT (KRPC, BEP 5) query or response. Requires a complete bencoded dict
 /// (`d...e`, >= 32 bytes) carrying both the `a`/`r` body with a 20-byte node id and
 /// the matching `y` type, so arbitrary bencode-looking payloads do not match.
-fn is_dht_message(p: &[u8]) -> bool {
+/// Only queries carrying `9:info_hash20:` (`get_peers` / `announce_peer`) count as
+/// active torrent lookups; `ping` / `find_node` / responses are idle housekeeping.
+fn classify_dht_message(p: &[u8]) -> Option<BtSignature> {
     if p.len() < 32 || p[0] != b'd' || p[p.len() - 1] != b'e' {
-        return false;
+        return None;
     }
-    (contains(p, b"1:ad2:id20:") && contains(p, b"1:y1:q"))
-        || (contains(p, b"1:rd2:id20:") && contains(p, b"1:y1:r"))
+    if contains(p, b"1:ad2:id20:") && contains(p, b"1:y1:q") {
+        if contains(p, b"9:info_hash20:") {
+            return Some(BtSignature::Dht);
+        }
+        return Some(BtSignature::DhtIdle);
+    }
+    if contains(p, b"1:rd2:id20:") && contains(p, b"1:y1:r") {
+        return Some(BtSignature::DhtIdle);
+    }
+    None
 }
 
-/// UDP tracker protocol connect request (BEP 15): magic protocol id + action 0.
+/// UDP tracker protocol connect request (BEP 15): exact 16 bytes, magic protocol id + action 0.
 fn is_udp_tracker_connect(p: &[u8]) -> bool {
     const PROTOCOL_ID: u64 = 0x0417_2710_1980;
-    p.len() >= 16
+    p.len() == 16
         && u64::from_be_bytes([p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7]]) == PROTOCOL_ID
         && p[8..12] == [0, 0, 0, 0]
 }
@@ -228,71 +255,92 @@ fn is_strict_utp_syn(b: &[u8]) -> bool {
     b.len() >= 20 && b[12..16] != [0, 0, 0, 0] && b[18..20] == [0, 0]
 }
 
-/// Sliding window in which uTP hits are counted per user.
-pub const UTP_WINDOW: Duration = Duration::from_secs(60);
-/// Hits within [`UTP_WINDOW`] needed before uTP is treated as BitTorrent.
-pub const UTP_CONFIRM_HITS: usize = 3;
-const UTP_SWEEP_INTERVAL: Duration = Duration::from_secs(300);
-const UTP_MAX_TRACKED_USERS: usize = 65_536;
+/// Sliding window in which distinct BT targets are counted per user before banning.
+pub const BT_CONFIRM_WINDOW: Duration = Duration::from_secs(60);
+/// Distinct destinations within [`BT_CONFIRM_WINDOW`] required before a user is banned.
+pub const BT_CONFIRM_TARGETS: usize = 3;
+const BT_SWEEP_INTERVAL: Duration = Duration::from_secs(300);
+const BT_MAX_TRACKED_USERS: usize = 65_536;
 
-struct UtpHits {
-    hits: Vec<Instant>,
+fn dest_hash(dest: &str) -> u64 {
+    let mut h = FxHasher::default();
+    for b in dest.bytes() {
+        h.write_u8(b.to_ascii_lowercase());
+    }
+    h.finish()
+}
+
+struct BtTargetHits {
+    targets: Vec<(u64, Instant)>,
     last_seen: Instant,
 }
 
-struct UtpInner {
-    users: FxHashMap<i64, UtpHits>,
+struct BtConfirmerInner {
+    users: FxHashMap<i64, BtTargetHits>,
     last_sweep: Option<Instant>,
 }
 
-/// Bounded, time-pruned per-user uTP hit counter (V2bX-pro `confirmUTP`).
-pub struct UtpConfirmer {
-    inner: Mutex<UtpInner>,
+/// Bounded, time-pruned per-user distinct-destination counter for BT confirmation.
+pub struct BtConfirmer {
+    inner: Mutex<BtConfirmerInner>,
 }
 
-impl Default for UtpConfirmer {
+impl Default for BtConfirmer {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl UtpConfirmer {
+impl BtConfirmer {
     pub fn new() -> Self {
         Self {
-            inner: Mutex::new(UtpInner {
+            inner: Mutex::new(BtConfirmerInner {
                 users: FxHashMap::default(),
                 last_sweep: None,
             }),
         }
     }
 
-    /// Record a uTP hit for `uid` at `now`; true once the user reached
-    /// [`UTP_CONFIRM_HITS`] hits within [`UTP_WINDOW`] (the counter then resets).
-    pub fn confirm_at(&self, uid: i64, now: Instant) -> bool {
+    /// Record a hit for `(uid, dest)` now; returns `true` once the user reached
+    /// [`BT_CONFIRM_TARGETS`] distinct destinations within [`BT_CONFIRM_WINDOW`].
+    pub fn confirm(&self, uid: i64, dest: &str) -> bool {
+        self.confirm_at(uid, dest, Instant::now())
+    }
+
+    /// Record a hit for `(uid, dest)` at `now`; true once the user reached
+    /// [`BT_CONFIRM_TARGETS`] distinct destinations within [`BT_CONFIRM_WINDOW`]
+    /// (the counter then resets). Repeated retries to the same `dest` only refresh
+    /// its timestamp and never escalate on their own.
+    pub fn confirm_at(&self, uid: i64, dest: &str, now: Instant) -> bool {
         let mut inner = self.inner.lock();
         let sweep_due = inner
             .last_sweep
-            .is_none_or(|t| now.saturating_duration_since(t) >= UTP_SWEEP_INTERVAL);
-        if sweep_due || inner.users.len() >= UTP_MAX_TRACKED_USERS {
+            .is_none_or(|t| now.saturating_duration_since(t) >= BT_SWEEP_INTERVAL);
+        if sweep_due || inner.users.len() >= BT_MAX_TRACKED_USERS {
             inner.last_sweep = Some(now);
             inner
                 .users
-                .retain(|_, s| now.saturating_duration_since(s.last_seen) < UTP_WINDOW);
+                .retain(|_, s| now.saturating_duration_since(s.last_seen) < BT_CONFIRM_WINDOW);
         }
-        if inner.users.len() >= UTP_MAX_TRACKED_USERS && !inner.users.contains_key(&uid) {
+        if inner.users.len() >= BT_MAX_TRACKED_USERS && !inner.users.contains_key(&uid) {
             // Every slot belongs to a user active within the window: stay bounded.
             return false;
         }
-        let s = inner.users.entry(uid).or_insert_with(|| UtpHits {
-            hits: Vec::with_capacity(UTP_CONFIRM_HITS),
+        let s = inner.users.entry(uid).or_insert_with(|| BtTargetHits {
+            targets: Vec::with_capacity(BT_CONFIRM_TARGETS),
             last_seen: now,
         });
         s.last_seen = now;
-        s.hits
-            .retain(|&t| now.saturating_duration_since(t) < UTP_WINDOW);
-        s.hits.push(now);
-        if s.hits.len() >= UTP_CONFIRM_HITS {
-            s.hits.clear();
+        s.targets
+            .retain(|&(_, t)| now.saturating_duration_since(t) < BT_CONFIRM_WINDOW);
+        let key = dest_hash(dest);
+        if let Some((_, ts)) = s.targets.iter_mut().find(|(k, _)| *k == key) {
+            *ts = now;
+        } else {
+            s.targets.push((key, now));
+        }
+        if s.targets.len() >= BT_CONFIRM_TARGETS {
+            s.targets.clear();
             return true;
         }
         false
@@ -302,14 +350,6 @@ impl UtpConfirmer {
     fn tracked(&self) -> usize {
         self.inner.lock().users.len()
     }
-}
-
-static UTP_CONFIRMER: LazyLock<UtpConfirmer> = LazyLock::new(UtpConfirmer::new);
-
-/// Record a uTP hit for `uid`; true when uTP is confirmed as BitTorrent for that user
-/// (3 hits within 1 minute), so a single uTP-looking datagram never causes a ban.
-pub fn confirm_utp(uid: i64) -> bool {
-    UTP_CONFIRMER.confirm_at(uid, Instant::now())
 }
 
 /// Extract SNI from a TLS ClientHello record.
@@ -801,8 +841,19 @@ mod tests {
         // Non-canonical key order (the old `1:q` window branch could never match).
         let reordered = format!("d1:t2:aa1:y1:q1:q9:get_peers1:ad2:id20:{ID}9:info_hash20:{ID}ee");
         assert_eq!(bt(sniff_udp(reordered.as_bytes())), Some(BtSignature::Dht));
+        let announce = format!(
+            "d1:ad2:id20:{ID}12:implied_porti1e9:info_hash20:{ID}4:porti6881e5:token2:aae1:q13:announce_peer1:t2:aa1:y1:qe"
+        );
+        assert_eq!(bt(sniff_udp(announce.as_bytes())), Some(BtSignature::Dht));
+
+        // Idle DHT housekeeping (ping, find_node, responses) has no info_hash and must
+        // never be classified as active torrent lookup.
+        let ping = format!("d1:ad2:id20:{ID}e1:q4:ping1:t2:aa1:y1:qe");
+        let find_node = format!("d1:ad2:id20:{ID}6:target20:{ID}e1:q9:find_node1:t2:aa1:y1:qe");
         let response = format!("d1:rd2:id20:{ID}5:token8:aoeusnthe1:t2:aa1:y1:re");
-        assert_eq!(bt(sniff_udp(response.as_bytes())), Some(BtSignature::Dht));
+        for idle in [ping, find_node, response] {
+            assert_eq!(bt(sniff_udp(idle.as_bytes())), Some(BtSignature::DhtIdle));
+        }
     }
 
     #[test]
@@ -836,6 +887,11 @@ mod tests {
         );
         assert!(
             sniff_udp(b"\x00\x00\x04\x17\x27\x10\x19\x80\x00\x00\x00\x00\x12\x34\x56").is_none()
+        );
+        // BEP 15 connect request is always exactly 16 bytes.
+        assert!(
+            sniff_udp(b"\x00\x00\x04\x17\x27\x10\x19\x80\x00\x00\x00\x00\x12\x34\x56\x78\x99")
+                .is_none()
         );
     }
 
@@ -899,10 +955,11 @@ mod tests {
     }
 
     #[test]
-    fn only_utp_is_weak_and_every_signature_reads_differently() {
+    fn signature_classification_and_detail_texts() {
         use BtSignature::*;
-        let all = [PeerHandshake, HttpTracker, Dht, UdpTracker, Utp];
+        let all = [PeerHandshake, HttpTracker, Dht, DhtIdle, UdpTracker, Utp];
         assert!(all.iter().all(|s| s.is_weak() == (*s == Utp)));
+        assert!(all.iter().all(|s| s.is_drop_only() == (*s == DhtIdle)));
         let texts: std::collections::HashSet<_> = all.iter().map(|s| s.detail()).collect();
         assert_eq!(texts.len(), all.len());
         // The panel cuts the detail to 64 characters in the ban reason.
@@ -910,41 +967,48 @@ mod tests {
     }
 
     #[test]
-    fn utp_needs_three_hits_within_a_minute() {
-        let c = UtpConfirmer::new();
+    fn bt_confirmer_needs_three_distinct_targets_within_a_minute() {
+        let c = BtConfirmer::new();
         let now = Instant::now();
-        assert!(!c.confirm_at(7, now));
-        assert!(!c.confirm_at(7, now + Duration::from_secs(10)));
+        // Repeated retries to the same target never confirm.
+        for i in 0..10u64 {
+            assert!(!c.confirm_at(7, "198.51.100.1:6969", now + Duration::from_secs(i)));
+        }
+        assert!(!c.confirm_at(7, "198.51.100.2:6969", now + Duration::from_secs(10)));
         // Another user's hits are independent.
-        assert!(!c.confirm_at(8, now + Duration::from_secs(15)));
+        assert!(!c.confirm_at(8, "198.51.100.3:6969", now + Duration::from_secs(15)));
         assert!(
-            c.confirm_at(7, now + Duration::from_secs(20)),
-            "third hit confirms"
+            c.confirm_at(7, "198.51.100.3:6969", now + Duration::from_secs(20)),
+            "third distinct target confirms"
         );
         // Counter resets after a confirmation...
-        assert!(!c.confirm_at(7, now + Duration::from_secs(25)));
-        assert!(!c.confirm_at(7, now + Duration::from_secs(30)));
+        assert!(!c.confirm_at(7, "198.51.100.4:6969", now + Duration::from_secs(25)));
+        assert!(!c.confirm_at(7, "198.51.100.5:6969", now + Duration::from_secs(30)));
         // ...and hits older than the window expire.
-        let later = now + Duration::from_secs(30) + UTP_WINDOW + Duration::from_secs(1);
-        assert!(!c.confirm_at(7, later));
-        assert!(!c.confirm_at(7, later + Duration::from_secs(1)));
-        assert!(c.confirm_at(7, later + Duration::from_secs(2)));
+        let later = now + Duration::from_secs(30) + BT_CONFIRM_WINDOW + Duration::from_secs(1);
+        assert!(!c.confirm_at(7, "198.51.100.6:6969", later));
+        assert!(!c.confirm_at(7, "198.51.100.7:6969", later + Duration::from_secs(1)));
+        assert!(c.confirm_at(7, "198.51.100.8:6969", later + Duration::from_secs(2)));
         // Hits spread wider than the window never confirm.
-        let c = UtpConfirmer::new();
+        let c = BtConfirmer::new();
         for i in 0..10u64 {
-            assert!(!c.confirm_at(9, now + Duration::from_secs(31 * i)));
+            assert!(!c.confirm_at(
+                9,
+                &format!("198.51.100.{}:6969", i + 1),
+                now + Duration::from_secs(31 * i)
+            ));
         }
     }
 
     #[test]
-    fn utp_confirmer_prunes_idle_users() {
-        let c = UtpConfirmer::new();
+    fn bt_confirmer_prunes_idle_users() {
+        let c = BtConfirmer::new();
         let now = Instant::now();
         for uid in 0..100 {
-            c.confirm_at(uid, now);
+            c.confirm_at(uid, "198.51.100.1:6969", now);
         }
         assert_eq!(c.tracked(), 100);
-        c.confirm_at(1000, now + UTP_SWEEP_INTERVAL);
+        c.confirm_at(1000, "198.51.100.1:6969", now + BT_SWEEP_INTERVAL);
         assert_eq!(c.tracked(), 1, "idle users swept");
     }
 }
