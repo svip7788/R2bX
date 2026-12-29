@@ -204,6 +204,7 @@
             </select>
           </label>
           <button class="btn btn-primary" id="regularSearch">排查规律低流量账号</button>
+          <button class="btn" id="regularExport" disabled title="导出本次查询的所有分页结果，可用 Excel 打开">导出全部 CSV</button>
         </div>
       </div>
       <p class="muted risk-note">按北京时间（UTC+8）统计，不含今天。沿用上方站点筛选，仅纳入所选日期每天 24 小时均有汇总记录的站点。按连接开始时间统计分钟数，同一分钟内发起多次连接只计一次。结果仅供复核，不计入风险分，也不会触发告警。</p>
@@ -438,6 +439,7 @@ async function api(path, opts = {}) {
   const res = await fetch(path, { credentials: 'same-origin', ...opts });
   if (opts.signal?.aborted) throw new DOMException('Aborted', 'AbortError');
   if (res.status === 401) {
+    resetRegular();
     $('loginMask').classList.remove('hidden');
     throw new Error('UNAUTH');
   }
@@ -960,6 +962,7 @@ function resetRegular() {
   regular.result = null;
   regular.page = 1;
   $('regularSearch').disabled = false;
+  $('regularExport').disabled = true;
   $('regularResults').classList.add('hidden');
   $('regularHead').innerHTML = $('regularBody').innerHTML = '';
   regularStatus('手动查询预计需要 10 至 30 秒。' + ($('regularDays').value === '3' ? '3 天结果仅供初筛。' : ''));
@@ -969,13 +972,64 @@ function regularDate(ms) {
   return new Date(ms + 8 * 3600000).toISOString().slice(0, 10);
 }
 
+function regularDates(result) {
+  return Array.from({ length: result.days }, (_, i) => regularDate(result.start_ms + i * 86400000));
+}
+
+function probeShare(u) {
+  return (100 * u.probe_conns / Math.max(1, u.connections)).toFixed(1) + '%';
+}
+
+function csvCell(value) {
+  if (typeof value === 'number') return String(value);
+  let text = String(value ?? '');
+  // Quoting alone does not prevent spreadsheet formulas in site names.
+  if (/^\s*[=+@\-＝＋＠－]/u.test(text) || /^[\t\r\n]/.test(text)) text = "'" + text;
+  return '"' + text.replace(/"/g, '""') + '"';
+}
+
+function exportRegular() {
+  // Use the complete snapshot behind the table, even when viewing another page.
+  const result = regular.result;
+  if (regular.request || !result?.items.length) return;
+  const dates = regularDates(result);
+  const header = [
+    '站点', '用户 ID', '访问规律', '规律依据', '每日流量上限 (MiB)',
+    '每日最少节点数', '每日最多节点数', '每天都访问的相同节点数',
+    '参考域名连接数', '参考域名占比', '总连接数', '总流量 (字节)', '单日峰值 (字节)',
+    ...dates.flatMap(day => [day + ' 流量 (字节)', day + ' 节点数', day + ' 连接数', day + ' 发起连接的分钟数']),
+  ];
+  const line = cells => cells.map(csvCell).join(',') + '\r\n';
+  const rows = ['\uFEFF', line(header)];
+  for (const u of result.items) {
+    const daily = new Map(u.daily.map(d => [d.day, d]));
+    rows.push(line([
+      u.site, u.uid, u.pattern, u.regularity, result.max_mib,
+      u.min_nodes, u.max_nodes, u.repeated_nodes, u.probe_conns, probeShare(u),
+      u.connections, u.total_bytes, u.peak_bytes,
+      ...dates.flatMap(day => {
+        const d = daily.get(day);
+        return [d?.bytes, d?.nodes, d?.connections, d?.minutes];
+      }),
+    ]));
+  }
+  const url = URL.createObjectURL(new Blob(rows, { type: 'text/csv;charset=utf-8' }));
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = `规律低流量账号_${dates[0]}至${dates[dates.length - 1]}_每日上限${result.max_mib}MiB.csv`;
+  document.body.append(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 30000);
+}
+
 function renderRegularPage(page) {
   const result = regular.result;
   if (!result || !result.items.length) return;
   const pages = Math.ceil(result.items.length / regular.pageSize);
   regular.page = Math.min(Math.max(1, page), pages);
   const start = (regular.page - 1) * regular.pageSize;
-  const dates = Array.from({ length: result.days }, (_, i) => regularDate(result.start_ms + i * 86400000));
+  const dates = regularDates(result);
   $('regularHead').innerHTML = `<tr>
     <th>站点 / 用户 ID</th><th>规律与依据</th><th>每日节点数</th><th>参考域名占比</th>
     <th>总连接数</th><th>总流量 / 日峰值</th>
@@ -989,7 +1043,7 @@ function renderRegularPage(page) {
         <button class="btn btn-xs click mono" data-regular-index="${start + i}">UID ${esc(u.uid)} · 查明细</button></td>
       <td class="regular-reason">${esc(u.pattern)}<span class="muted">${esc(u.regularity)}</span></td>
       <td class="mono">${range}<span class="muted">每天都访问 ${fmtNum(u.repeated_nodes)} 个</span></td>
-      <td class="mono">${(100 * u.probe_conns / Math.max(1, u.connections)).toFixed(1)}%</td>
+      <td class="mono">${probeShare(u)}</td>
       <td class="mono">${fmtNum(u.connections)}</td>
       <td class="mono">${fmtBytes(u.total_bytes)}<span class="muted">峰值 ${fmtBytes(u.peak_bytes)}</span></td>
       ${dates.map(day => {
@@ -1004,6 +1058,7 @@ function renderRegularPage(page) {
   $('regularNext').disabled = regular.page === pages;
   $('regularPager').classList.toggle('hidden', pages === 1);
   $('regularResults').classList.remove('hidden');
+  $('regularExport').disabled = false;
 }
 
 async function searchRegular() {
@@ -1044,6 +1099,7 @@ async function searchRegular() {
 for (const id of ['dashSite', 'regularDays', 'regularMax']) $(id).addEventListener('change', resetRegular);
 $('logoutBtn').addEventListener('click', resetRegular);
 $('regularSearch').addEventListener('click', searchRegular);
+$('regularExport').addEventListener('click', exportRegular);
 $('regularPrev').addEventListener('click', () => renderRegularPage(regular.page - 1));
 $('regularNext').addEventListener('click', () => renderRegularPage(regular.page + 1));
 $('regularBody').addEventListener('click', ev => {
