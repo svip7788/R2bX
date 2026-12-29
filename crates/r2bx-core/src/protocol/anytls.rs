@@ -57,8 +57,12 @@ const MAX_FRAME_PAYLOAD: usize = 0xffff;
 const MAX_STREAM_QUEUE_BYTES: usize = 1024 * 1024;
 const MAX_STREAM_QUEUE_FRAMES: usize = 256;
 const MAX_SESSION_QUEUE_BYTES: usize = 4 * 1024 * 1024;
-/// Most queued uplink frames written to the target in one `writev`.
+/// Most queued uplink frames written to the target in one `writev`, and the byte
+/// count past which no further frame joins the batch. The queue only frees space
+/// between batches, so a batch must stay small enough for a rate-limited user or
+/// a slow target to finish it well within [`STREAM_SEND_STALL`].
 const UPLINK_BATCH: usize = 16;
+const UPLINK_BATCH_BYTES: usize = 256 * 1024;
 /// Downlink read sizes: frame header + payload fill exactly one TLS record
 /// (interactive streams) or four (bulk transfers, once a read fills the small
 /// buffer). A 16 KiB payload would push the 7-byte header into a record of its
@@ -68,9 +72,10 @@ const UPLINK_BATCH: usize = 16;
 const DOWNLINK_CHUNK: usize = 16 * 1024 - FRAME_HEADER_LEN;
 const DOWNLINK_CHUNK_BULK: usize = 4 * 16 * 1024 - FRAME_HEADER_LEN;
 /// Once a single stream fills its 1 MiB / 256-frame buffer and stops draining,
-/// wait at most this long before aborting only that stream so other streams stay
-/// responsive.
-const STREAM_SEND_STALL: Duration = Duration::from_secs(5);
+/// wait at most this long before aborting only that stream, so it can't freeze
+/// the shared session reader for good. Slow is not stuck: at 5 s, uploads by
+/// rate-limited users or to slow targets were cut off midway.
+const STREAM_SEND_STALL: Duration = Duration::from_secs(30);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(30);
 const SNIFF_TIMEOUT: Duration = Duration::from_millis(500);
@@ -453,8 +458,21 @@ impl StreamRx {
         self.0.recv().await
     }
 
-    fn try_recv(&mut self) -> Result<UpChunk, bool> {
-        self.0.try_pop()
+    /// Add frames that are already queued to `batch`, up to [`UPLINK_BATCH`] frames
+    /// or [`UPLINK_BATCH_BYTES`]. Returns the batch's total bytes and whether the
+    /// stream has ended.
+    fn fill_batch(&mut self, batch: &mut Vec<UpChunk>) -> (usize, bool) {
+        let mut total: usize = batch.iter().map(UpChunk::len).sum();
+        while batch.len() < UPLINK_BATCH && total < UPLINK_BATCH_BYTES {
+            match self.0.try_pop() {
+                Ok(chunk) => {
+                    total += chunk.len();
+                    batch.push(chunk);
+                }
+                Err(ended) => return (total, ended),
+            }
+        }
+        (total, false)
     }
 }
 
@@ -1518,17 +1536,8 @@ async fn run_stream_task<W: AsyncWrite + Unpin + Send + 'static>(
             if let Some(data) = first {
                 batch.push(data);
                 // Frames that queued up meanwhile go out in the same write.
-                while batch.len() < UPLINK_BATCH {
-                    match up_rx.try_recv() {
-                        Ok(d) => batch.push(d),
-                        Err(false) => break,
-                        Err(true) => {
-                            fin = true;
-                            break;
-                        }
-                    }
-                }
-                let total: usize = batch.iter().map(UpChunk::len).sum();
+                let total;
+                (total, fin) = up_rx.fill_batch(&mut batch);
                 up_act.touch();
                 up_user.add_up(total as u64);
                 if let Some(bh) = &up_bucket {
@@ -2121,5 +2130,60 @@ mod tests {
         assert!(q1.is_closed());
         assert_eq!(sess_bytes.load(Ordering::Relaxed), 0);
         assert!(matches!(q1.try_push(UpChunk::Owned(vec![1u8; 8])), Err(None)));
+    }
+
+    fn full_queue() -> (Arc<StreamQueue>, StreamRx) {
+        let q = StreamQueue::new(Arc::new(AtomicUsize::new(0)), Arc::new(Notify::new()));
+        while q.try_push(UpChunk::Owned(vec![1u8; 64 * 1024])).is_ok() {}
+        let rx = StreamRx(q.clone());
+        (q, rx)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slow_stream_survives_a_long_drain_gap_but_a_stuck_one_is_aborted() {
+        let closed = Cancel::new();
+        // One batch of a rate-limited upload can take well over 5 s to go out.
+        let (q, mut rx) = full_queue();
+        let drain = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(20)).await;
+            assert!(rx.recv().await.is_some());
+            rx
+        });
+        assert!(
+            q.push_or_wait(UpChunk::Owned(vec![1u8; 1024]), &closed).await,
+            "a slowly draining stream must not be aborted"
+        );
+        drop(drain.await.unwrap());
+
+        let (q, _rx) = full_queue();
+        let start = tokio::time::Instant::now();
+        assert!(!q.push_or_wait(UpChunk::Owned(vec![1u8; 1024]), &closed).await);
+        let waited = start.elapsed();
+        assert!(
+            waited >= STREAM_SEND_STALL && waited < STREAM_SEND_STALL + Duration::from_secs(1),
+            "aborted after {waited:?}"
+        );
+    }
+
+    #[test]
+    fn uplink_batch_is_bounded_by_bytes_and_frames_and_reports_the_end() {
+        // Bulk frames: a batch must not swallow the whole 1 MiB queue at once.
+        let (q, mut rx) = full_queue();
+        let mut batch = Vec::new();
+        assert_eq!(rx.fill_batch(&mut batch), (UPLINK_BATCH_BYTES, false));
+        assert_eq!(batch.len(), 4);
+
+        // Small frames: bounded by count, and nothing queued before FIN is lost.
+        drop(rx);
+        let q2 = StreamQueue::new(q.session_bytes.clone(), q.session_space.clone());
+        let mut rx = StreamRx(q2.clone());
+        for _ in 0..UPLINK_BATCH + 2 {
+            assert!(q2.try_push(UpChunk::Owned(vec![1u8; 10])).is_ok());
+        }
+        q2.finish_eof();
+        batch.clear();
+        assert_eq!(rx.fill_batch(&mut batch), (UPLINK_BATCH * 10, false));
+        batch.clear();
+        assert_eq!(rx.fill_batch(&mut batch), (20, true));
     }
 }

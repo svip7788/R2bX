@@ -1013,11 +1013,13 @@ impl NodeLimiter {
                             known += 1;
                         }
                     }
-                } else if !authoritative_ws && device_limit > 0 && alive_count > device_limit {
-                    // Without a global IP list we cannot tell whether an incoming IP is the
-                    // user's own device switching nodes; only reject via scalar count when
-                    // already strictly over the limit (local multi-device & panel `excess`
-                    // still enforce immediately).
+                } else if !authoritative_ws
+                    && (alive_count > device_limit || (alive_count == device_limit && known > 0))
+                {
+                    // Without a global IP list we cannot tell whether an incoming IP is one
+                    // of the user's own devices switching nodes. At exactly the limit, admit
+                    // only the first device on this node, so switching works but each node
+                    // can't hand out a whole extra set of devices.
                     known = alive_count;
                 }
                 if !allowed_by_global && device_limit > 0 && known >= device_limit {
@@ -2023,6 +2025,29 @@ mod tests {
             l.handle_bittorrent(43, "1.2.3.4", "89.149.219.89:47214", BtSignature::PeerHandshake, true),
             BtAction::Allow
         );
+    }
+
+    #[test]
+    fn http_count_at_the_limit_admits_only_one_switching_device_per_node() {
+        // Devices admitted on this node while `alive` are online elsewhere.
+        let admitted = |limit: usize, alive: usize| {
+            let l = NodeLimiter::new(&LimitConfig::default());
+            l.sync_users(&[u(1, 0, limit, 0)]);
+            l.update_alive_counts([(1, alive)].into_iter().collect(), 32, FxHashMap::default());
+            let guards: Vec<_> = (1..=10u8)
+                .filter_map(|i| match l.check_and_register(1, IpAddr::from([198, 51, 100, i]), true) {
+                    LimitCheck::Allowed { guard, .. } => Some(guard),
+                    LimitCheck::Rejected(_) => None,
+                })
+                .collect();
+            guards.len()
+        };
+        for limit in [1, 3, 5] {
+            assert_eq!(admitted(limit, limit), 1, "limit {limit}: one device may switch here");
+            assert_eq!(admitted(limit, limit + 1), 0, "limit {limit}: already over");
+            assert_eq!(admitted(limit, 0), limit, "limit {limit}: nothing online elsewhere");
+        }
+        assert_eq!(admitted(0, 3), 10, "no device limit");
     }
 
     #[test]
