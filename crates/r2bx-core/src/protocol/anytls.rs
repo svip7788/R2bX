@@ -79,6 +79,11 @@ const STREAM_SEND_STALL: Duration = Duration::from_secs(30);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(30);
 const SNIFF_TIMEOUT: Duration = Duration::from_millis(500);
+/// Ports whose server speaks first: FTP, SSH, SMTP (25/587/2525), POP3, IMAP,
+/// MySQL and VNC. The client stays silent until greeted, so waiting for its first
+/// bytes only delays the connection. STARTTLS comes after the greeting, so there
+/// is no SNI to miss either.
+const SERVER_FIRST_PORTS: [u16; 10] = [21, SSH_PORT, 25, 110, 143, 587, 2525, 3306, 5900, 5901];
 const PROBE_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_STREAMS_PER_SESSION: usize = 1024;
 const MAX_UOT_BUF: usize = 128 * 1024;
@@ -1215,6 +1220,12 @@ where
     loop_res
 }
 
+/// Whether to wait for the client's first bytes when a stream opened with only its
+/// destination. Bytes that arrived with the destination are sniffed on any port.
+fn peeks_first_bytes(port: u16, disable_sniffing: bool) -> bool {
+    port == PROBE_PORT || (!disable_sniffing && !SERVER_FIRST_PORTS.contains(&port))
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_stream_task<W: AsyncWrite + Unpin + Send + 'static>(
     sid: u32,
@@ -1319,10 +1330,8 @@ async fn run_stream_task<W: AsyncWrite + Unpin + Send + 'static>(
 
     // 4. If first PSH only carried the destination address, wait briefly (<=500ms)
     //    for the first business bytes so SNI/HTTP/BT sniffing and HTTP probe fast-reply work.
-    //    Skip server-speaks-first SSH port 22.
-    let need_peek =
-        initial.is_empty() && port != SSH_PORT && (!cfg.disable_sniffing || port == PROBE_PORT);
-    if need_peek {
+    //    Server-speaks-first ports are dialed at once.
+    if initial.is_empty() && peeks_first_bytes(port, cfg.disable_sniffing) {
         let peeked = tokio::select! {
             _ = session_closed.cancelled() => return,
             _ = lim_cancel.cancelled() => {
@@ -1345,7 +1354,7 @@ async fn run_stream_task<W: AsyncWrite + Unpin + Send + 'static>(
                 let _ = writer.write_control(CMD_FIN, sid, &[]).await;
                 return;
             }
-            Err(_) => {} // Server-speaks-first protocol (e.g. SMTP): proceed to dial directly.
+            Err(_) => {} // Server speaks first on some other port: proceed to dial directly.
         }
     }
     // A ClientHello split across frames (e.g. post-quantum key shares): read on for
@@ -2130,6 +2139,20 @@ mod tests {
         assert!(q1.is_closed());
         assert_eq!(sess_bytes.load(Ordering::Relaxed), 0);
         assert!(matches!(q1.try_push(UpChunk::Owned(vec![1u8; 8])), Err(None)));
+    }
+
+    #[test]
+    fn server_first_ports_skip_the_sniff_wait_and_client_first_ports_keep_it() {
+        for port in [21, 22, 25, 110, 143, 587, 2525, 3306, 5900] {
+            assert!(!peeks_first_bytes(port, false), "port {port} would wait for nothing");
+        }
+        // Implicit-TLS mail ports start with a ClientHello, like HTTPS.
+        for port in [80, 443, 465, 853, 993, 995, 8080, 8443, 51413] {
+            assert!(peeks_first_bytes(port, false), "port {port} would lose sniffing");
+        }
+        // The local latency probe works even with sniffing off.
+        assert!(peeks_first_bytes(PROBE_PORT, true));
+        assert!(!peeks_first_bytes(443, true));
     }
 
     fn full_queue() -> (Arc<StreamQueue>, StreamRx) {
