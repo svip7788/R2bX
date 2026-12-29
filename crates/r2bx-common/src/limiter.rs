@@ -23,6 +23,9 @@ use crate::types::{
 };
 
 const ALIVE_IPS_MAX_AGE: Duration = Duration::from_secs(600);
+/// Proactively request a fresh WS `sync.devices` baseline before `ALIVE_IPS_MAX_AGE`
+/// expires so quiet nodes never lose their IP-deduplicated device table.
+const ALIVE_IPS_REFRESH: Duration = Duration::from_secs(480);
 const DEFAULT_BT_BAN_SECS: u64 = 120;
 /// Same user + same kind is reported at most once per window (V2bX-pro
 /// `violation.Report`); the panel merges a user's reports of one kind over the
@@ -836,6 +839,15 @@ impl NodeLimiter {
         self.alive.write().device_rev.take().is_some()
     }
 
+    /// True when the WS device IP table is missing or approaching expiry, so the
+    /// controller should proactively request a fresh `sync.devices` snapshot.
+    pub fn needs_device_refresh(&self) -> bool {
+        self.alive
+            .read()
+            .alive_ips_at
+            .is_none_or(|t| t.elapsed() >= ALIVE_IPS_REFRESH)
+    }
+
     pub fn update_ws_devices(
         &self,
         users: FxHashMap<i64, Vec<String>>,
@@ -975,11 +987,12 @@ impl NodeLimiter {
                 }
             }
             let alive_count = alive.alive_count.get(&uid).copied().unwrap_or(0);
-            let global_ips = alive
+            let global_ips_map = alive
                 .alive_ips_at
                 .filter(|t| t.elapsed() < ALIVE_IPS_MAX_AGE)
-                .and_then(|_| alive.alive_ips.as_ref())
-                .and_then(|m| m.get(&uid));
+                .and_then(|_| alive.alive_ips.as_ref());
+            let authoritative_ws = global_ips_map.is_some() && alive.device_rev.is_some();
+            let global_ips = global_ips_map.and_then(|m| m.get(&uid));
 
             let mut devs = self.devices.lock();
             let st = devs.entry(uid).or_default();
@@ -1000,7 +1013,11 @@ impl NodeLimiter {
                             known += 1;
                         }
                     }
-                } else if alive_count > known {
+                } else if !authoritative_ws && device_limit > 0 && alive_count > device_limit {
+                    // Without a global IP list we cannot tell whether an incoming IP is the
+                    // user's own device switching nodes; only reject via scalar count when
+                    // already strictly over the limit (local multi-device & panel `excess`
+                    // still enforce immediately).
                     known = alive_count;
                 }
                 if !allowed_by_global && device_limit > 0 && known >= device_limit {
@@ -2006,5 +2023,50 @@ mod tests {
             l.handle_bittorrent(43, "1.2.3.4", "89.149.219.89:47214", BtSignature::PeerHandshake, true),
             BtAction::Allow
         );
+    }
+
+    #[test]
+    fn single_device_can_switch_nodes_without_ws_ip_list_and_fresh_ws_ignores_stale_count() {
+        let l = NodeLimiter::new(&LimitConfig::default());
+        l.sync_users(&[u(1, 0, 1, 0), u(2, 0, 1, 0)]);
+
+        // HTTP-only fallback: user 1 has 1 device online elsewhere (at limit, not over).
+        // Without a global IP list this node cannot tell if it's the same phone switching nodes,
+        // so it must admit the first local device instead of locking the user out of node switches.
+        l.update_alive_counts([(1, 1), (2, 2)].into_iter().collect(), 32, FxHashMap::default());
+        let g1 = match l.check_and_register(1, "198.51.100.1".parse().unwrap(), true) {
+            LimitCheck::Allowed { guard, .. } => guard,
+            LimitCheck::Rejected(r) => panic!("single device switching nodes was falsely rejected: {r}"),
+        };
+        // A second distinct device on THIS node is still rejected immediately.
+        assert!(matches!(
+            l.check_and_register(1, "198.51.100.2".parse().unwrap(), true),
+            LimitCheck::Rejected("device_limit")
+        ));
+        // User 2 is strictly OVER limit globally (alive_count=2 > device_limit=1): rejected.
+        assert!(matches!(
+            l.check_and_register(2, "198.51.100.3".parse().unwrap(), true),
+            LimitCheck::Rejected("device_limit")
+        ));
+        drop(g1);
+
+        // Once a fresh versioned WS device table arrives without user 2 (0 global devices),
+        // stale HTTP alive_count must never reject user 2.
+        assert!(l.needs_device_refresh());
+        l.update_ws_devices(
+            FxHashMap::default(),
+            32,
+            FxHashMap::default(),
+            WsDeviceUpdate::Full { rev: "r1".into() },
+        );
+        assert!(!l.needs_device_refresh());
+        l.alive.write().alive_ips_at = Some(Instant::now() - ALIVE_IPS_REFRESH);
+        assert!(l.needs_device_refresh(), "should refresh proactively before ALIVE_IPS_MAX_AGE");
+        l.alive.write().alive_ips_at = Some(Instant::now());
+        l.update_alive_counts([(2, 2)].into_iter().collect(), 32, FxHashMap::default());
+        assert!(matches!(
+            l.check_and_register(2, "198.51.100.3".parse().unwrap(), true),
+            LimitCheck::Allowed { .. }
+        ));
     }
 }

@@ -217,7 +217,9 @@ async fn run_node_loop(
     };
     // The initial user list was fetched just before this loop started.
     let mut user_sync = UserSync { last_poll: Some(Instant::now()), ..UserSync::default() };
-    let mut device_sync = DeviceSync::default();
+    // Request a full WS `sync.devices` baseline once connected so cross-node
+    // IP-deduplicated device limits start immediately instead of falling back to HTTP counts.
+    let mut device_sync = DeviceSync { pending: true, ..DeviceSync::default() };
     let min_report_bytes = (cfg.options.min_report_traffic.max(0) as u64) * 1024;
 
     loop {
@@ -327,6 +329,9 @@ async fn run_node_loop(
                         }
                     }
                 }
+                if ws_online && limiter.needs_device_refresh() {
+                    device_sync.pending = true;
+                }
                 if alive_due {
                     let Some(alive_res) = or_shutdown(&shutdown, client.get_user_alive()).await else { break };
                     if let Ok(alive) = alive_res {
@@ -395,9 +400,10 @@ impl DeviceSync {
                 None
             }
             // The WS client queues this before any frames from a new session.
-            // Keep forwarding it for the regular HTTP user and config refresh.
+            // Request a fresh baseline immediately and keep forwarding for config/user refresh.
             "sync.config" if evt.data.is_null() => {
                 limiter.invalidate_device_revision();
+                self.pending = true;
                 Some(evt)
             }
             _ => Some(evt),
@@ -1172,6 +1178,10 @@ mod tests {
         sync.receive("n", &node, full.clone());
         let reconnect = ev("sync.config", json!(null));
         assert!(sync.route("n", &node, reconnect).is_some());
+        assert!(
+            sync.pending,
+            "WS reconnect must immediately request a fresh sync.devices baseline"
+        );
         sync.receive("n", &node, patch.clone());
         assert!(sync.pending);
         sync.receive("n", &node, full);

@@ -306,7 +306,7 @@ async fn connect_socket(socket: TcpSocket, target: SocketAddr) -> Result<TcpStre
     Ok(stream)
 }
 
-fn set_keepalive(stream: &TcpStream) {
+pub(crate) fn set_keepalive(stream: &TcpStream) {
     let ka = socket2::TcpKeepalive::new().with_time(TCP_KEEPALIVE);
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     let ka = ka.with_interval(TCP_KEEPALIVE);

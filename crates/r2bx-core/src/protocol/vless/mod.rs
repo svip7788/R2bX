@@ -136,6 +136,7 @@ pub async fn spawn_server(
                     match res {
                         Ok((mut tcp, mut peer)) => {
                             let _ = tcp.set_nodelay(true);
+                            crate::outbound::set_keepalive(&tcp);
                             let shared = shared.clone();
                             tokio::spawn(async move {
                                 if shared.enable_proxy_protocol {

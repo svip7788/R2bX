@@ -137,6 +137,7 @@ async fn anytls_v2_proxy_and_fallback_e2e() {
     };
 
     let tag = "test-anytls".to_string();
+    let limiter_for_kick = limiter.clone();
     engine
         .add_node(tag.clone(), &node_info, &options, limiter)
         .await
@@ -586,7 +587,7 @@ async fn anytls_v2_proxy_and_fallback_e2e() {
         let tcp = TcpStream::connect(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), anytls_port))
             .await
             .unwrap();
-        let mut tls = connector.connect(server_name, tcp).await.unwrap();
+        let mut tls = connector.connect(server_name.clone(), tcp).await.unwrap();
         tls.write_all(b"GET / HTTP/1.0\r\n\r\n").await.unwrap();
         let mut resp = vec![0u8; 128];
         let n = tokio::time::timeout(Duration::from_secs(2), tls.read(&mut resp))
@@ -595,6 +596,177 @@ async fn anytls_v2_proxy_and_fallback_e2e() {
             .unwrap();
         let text = String::from_utf8_lossy(&resp[..n]);
         assert!(text.contains("FALLBACK"), "expected fallback response, got: {text}");
+    }
+
+    // 8. Single slow/throttled stream must not HOL-block other streams on the same AnyTLS session:
+    //    bursting 20 frames into a slow-draining stream (far above old 8-frame cap) must not
+    //    freeze stream 2 on the same session.
+    {
+        // User 43 has a 1 Mbps speed limit so stream 1's uplink pauses inside `bucket.wait()`,
+        // filling its per-stream queue while stream 2 opens on the same TLS session.
+        let slow_uuid = "22222222-3333-4444-5555-666666666666";
+        engine
+            .upsert_users(
+                &tag,
+                &[UserInfo {
+                    id: 43,
+                    uuid: slow_uuid.to_string(),
+                    speed_limit: 1, // 1 Mbps (~125 KB/s): 20 * 16 KiB takes >2.5s to drain
+                    device_limit: 0,
+                    conn_limit: 0,
+                }],
+            )
+            .unwrap();
+
+        let sink_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let sink_addr = sink_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut s, _) = sink_listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            while let Ok(n) = s.read(&mut buf).await {
+                if n == 0 {
+                    break;
+                }
+            }
+        });
+
+        let tcp = TcpStream::connect(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), anytls_port))
+            .await
+            .unwrap();
+        let mut tls = connector.connect(server_name.clone(), tcp).await.unwrap();
+        let mut init = Sha256::digest(slow_uuid.as_bytes()).to_vec();
+        init.extend_from_slice(&0u16.to_be_bytes());
+        init.extend_from_slice(&frame(4, 0, b"v=2\npadding-md5=deadbeef"));
+        tls.write_all(&init).await.unwrap();
+        let mut hdr = [0u8; 7];
+        for _ in 0..2 {
+            tls.read_exact(&mut hdr).await.unwrap();
+            let mut skip = vec![0u8; u16::from_be_bytes([hdr[5], hdr[6]]) as usize];
+            tls.read_exact(&mut skip).await.unwrap();
+        }
+
+        // Open stream 1 and burst 20 x 16 KiB frames (320 KiB -> >2.5s at 1 Mbps, >8-frame old cap).
+        tls.write_all(&frame(1, 1, b"")).await.unwrap();
+        let mut s1_addr = Vec::new();
+        write_socksaddr(&Host::Ip(sink_addr.ip()), sink_addr.port(), &mut s1_addr).unwrap();
+        tls.write_all(&frame(2, 1, &s1_addr)).await.unwrap();
+        tls.read_exact(&mut hdr).await.unwrap();
+        assert_eq!((hdr[0], u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]])), (7, 1));
+
+        let payload = vec![b'x'; 16 * 1024];
+        for _ in 0..20 {
+            tls.write_all(&frame(2, 1, &payload)).await.unwrap();
+        }
+
+        // Immediately open stream 2 (port 80 local probe) on the SAME session:
+        // must get SYNACK + 204 in well under 1s (not blocked behind stream 1's 2.5s drain!).
+        tls.write_all(&frame(1, 2, b"")).await.unwrap();
+        let mut s2 = Vec::new();
+        write_socksaddr(&Host::Domain("cp.cloudflare.com".into()), 80, &mut s2).unwrap();
+        s2.extend_from_slice(b"GET /generate_204 HTTP/1.1\r\nHost: cp.cloudflare.com\r\n\r\n");
+        tls.write_all(&frame(2, 2, &s2)).await.unwrap();
+
+        let got_s2 = tokio::time::timeout(Duration::from_millis(800), async {
+            loop {
+                tls.read_exact(&mut hdr).await.unwrap();
+                let len = u16::from_be_bytes([hdr[5], hdr[6]]) as usize;
+                let mut body = vec![0u8; len];
+                tls.read_exact(&mut body).await.unwrap();
+                let sid = u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]);
+                if hdr[0] == 2 && sid == 2 {
+                    return body;
+                }
+            }
+        })
+        .await
+        .expect("stream 2 was HOL-blocked by burst on throttled stream 1");
+        assert!(String::from_utf8_lossy(&got_s2).starts_with("HTTP/1.1 204 No Content"));
+    }
+
+    // 9. High-RTT (>200ms) 2-frame TLS open still sniffs SNI ("localhost") instead of dialing 192.0.2.1.
+    {
+        let tcp = TcpStream::connect(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), anytls_port))
+            .await
+            .unwrap();
+        let mut tls = connector.connect(server_name.clone(), tcp).await.unwrap();
+        let mut init = Sha256::digest(user_uuid.as_bytes()).to_vec();
+        init.extend_from_slice(&0u16.to_be_bytes());
+        init.extend_from_slice(&frame(4, 0, b"v=2\npadding-md5=deadbeef"));
+        tls.write_all(&init).await.unwrap();
+        let mut hdr = [0u8; 7];
+        for _ in 0..2 {
+            tls.read_exact(&mut hdr).await.unwrap();
+            let mut skip = vec![0u8; u16::from_be_bytes([hdr[5], hdr[6]]) as usize];
+            tls.read_exact(&mut skip).await.unwrap();
+        }
+
+        // Send unroutable TEST-NET IP + echo_addr.port(); only SNI sniffing can redirect to localhost.
+        tls.write_all(&frame(1, 1, b"")).await.unwrap();
+        let mut addr_only = Vec::new();
+        write_socksaddr(&Host::Ip("192.0.2.1".parse().unwrap()), echo_addr.port(), &mut addr_only)
+            .unwrap();
+        tls.write_all(&frame(2, 1, &addr_only)).await.unwrap();
+        tls.read_exact(&mut hdr).await.unwrap();
+        assert_eq!(hdr[0], 7);
+
+        // Simulate 260ms WAN RTT before ClientHello arrives (past old 200ms SNIFF_TIMEOUT).
+        tokio::time::sleep(Duration::from_millis(260)).await;
+        let hello = big_client_hello("localhost");
+        tls.write_all(&frame(2, 1, &hello)).await.unwrap();
+
+        let mut echoed = Vec::new();
+        let read_echo = async {
+            while echoed.len() < hello.len() {
+                tls.read_exact(&mut hdr).await.unwrap();
+                let len = u16::from_be_bytes([hdr[5], hdr[6]]) as usize;
+                let mut body = vec![0u8; len];
+                tls.read_exact(&mut body).await.unwrap();
+                assert_eq!(hdr[0], 2, "expected echoed PSH, got cmd {}", hdr[0]);
+                echoed.extend_from_slice(&body);
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(2), read_echo)
+            .await
+            .expect("high-RTT 2-frame open missed SNI sniff (dialed 192.0.2.1 instead of localhost)");
+        assert_eq!(echoed, hello);
+    }
+
+    // 10. Cancelling a stream (e.g. limiter kick) while waiting in need_peek must send CMD_FIN
+    //     so the client does not hang until its own timeout.
+    {
+        let tcp = TcpStream::connect(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), anytls_port))
+            .await
+            .unwrap();
+        let mut tls = connector.connect(server_name, tcp).await.unwrap();
+        let mut init = Sha256::digest(user_uuid.as_bytes()).to_vec();
+        init.extend_from_slice(&0u16.to_be_bytes());
+        init.extend_from_slice(&frame(4, 0, b"v=2\npadding-md5=deadbeef"));
+        tls.write_all(&init).await.unwrap();
+        let mut hdr = [0u8; 7];
+        for _ in 0..2 {
+            tls.read_exact(&mut hdr).await.unwrap();
+            let mut skip = vec![0u8; u16::from_be_bytes([hdr[5], hdr[6]]) as usize];
+            tls.read_exact(&mut skip).await.unwrap();
+        }
+
+        // Open stream 1 with addr only; server enters need_peek waiting for first bytes.
+        tls.write_all(&frame(1, 1, b"")).await.unwrap();
+        let mut addr_only = Vec::new();
+        write_socksaddr(&Host::Ip(echo_addr.ip()), echo_addr.port(), &mut addr_only).unwrap();
+        tls.write_all(&frame(2, 1, &addr_only)).await.unwrap();
+        tls.read_exact(&mut hdr).await.unwrap();
+        assert_eq!(hdr[0], 7);
+
+        // Kick user's connections while stream 1 is still in need_peek.
+        limiter_for_kick.close_user_conns(42);
+
+        let got_fin = tokio::time::timeout(Duration::from_secs(1), async {
+            tls.read_exact(&mut hdr).await.unwrap();
+            (hdr[0], u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]))
+        })
+        .await
+        .expect("cancelled stream never sent CMD_FIN; client would hang until timeout");
+        assert_eq!(got_fin, (3, 1), "expected CMD_FIN for sid=1");
     }
 
     engine.close_all().await;

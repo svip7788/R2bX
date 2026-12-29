@@ -1,15 +1,17 @@
+use std::collections::VecDeque;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use md5::{Digest as Md5Digest, Md5};
+use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio::sync::mpsc;
+use tokio::sync::Notify;
 use r2bx_common::cancel::Cancel;
 use tokio::task::JoinHandle;
 use tokio_rustls::TlsAcceptor;
@@ -49,11 +51,14 @@ const CMD_HEART_RESPONSE: u8 = 9;
 const CMD_SERVER_SETTINGS: u8 = 10;
 
 const MAX_FRAME_PAYLOAD: usize = 0xffff;
-/// Per-stream uplink queue depth (frames). 8 × ≤64 KiB (512 KiB) keeps high-RTT
-/// uploads pipelined while capping memory when a target reads slowly.
-const STREAM_QUEUE_FRAMES: usize = 8;
+/// Per-stream and per-session uplink buffer caps. Absorbs bursts of small UoT
+/// frames or pipelined uplink during `dial_tcp` / rate-limiting without stalling
+/// other streams on the multiplexed session, while bounding worst-case RAM.
+const MAX_STREAM_QUEUE_BYTES: usize = 1024 * 1024;
+const MAX_STREAM_QUEUE_FRAMES: usize = 256;
+const MAX_SESSION_QUEUE_BYTES: usize = 4 * 1024 * 1024;
 /// Most queued uplink frames written to the target in one `writev`.
-const UPLINK_BATCH: usize = STREAM_QUEUE_FRAMES;
+const UPLINK_BATCH: usize = 16;
 /// Downlink read sizes: frame header + payload fill exactly one TLS record
 /// (interactive streams) or four (bulk transfers, once a read fills the small
 /// buffer). A 16 KiB payload would push the 7-byte header into a record of its
@@ -62,12 +67,13 @@ const UPLINK_BATCH: usize = STREAM_QUEUE_FRAMES;
 /// phones often are) downloaded ~20% slower than from V2bX-pro.
 const DOWNLINK_CHUNK: usize = 16 * 1024 - FRAME_HEADER_LEN;
 const DOWNLINK_CHUNK_BULK: usize = 4 * 16 * 1024 - FRAME_HEADER_LEN;
-/// A stream whose queue stays full this long (target not reading) is reset so it
-/// can't freeze the shared session reader for every other stream.
-const STREAM_SEND_STALL: Duration = Duration::from_secs(30);
-const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(4);
+/// Once a single stream fills its 1 MiB / 256-frame buffer and stops draining,
+/// wait at most this long before aborting only that stream so other streams stay
+/// responsive.
+const STREAM_SEND_STALL: Duration = Duration::from_secs(5);
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(30);
-const SNIFF_TIMEOUT: Duration = Duration::from_millis(200);
+const SNIFF_TIMEOUT: Duration = Duration::from_millis(500);
 const PROBE_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_STREAMS_PER_SESSION: usize = 1024;
 const MAX_UOT_BUF: usize = 128 * 1024;
@@ -300,6 +306,161 @@ impl UpChunk {
     #[inline]
     fn len(&self) -> usize {
         self.as_slice().len()
+    }
+}
+
+struct QueueInner {
+    chunks: VecDeque<UpChunk>,
+    bytes: usize,
+    eof: bool,
+    closed: bool,
+}
+
+/// Byte- and frame-bounded per-stream uplink queue with a shared session-wide
+/// byte cap. An empty stream always admits its first frame immediately so one
+/// flooded stream can never starve a newly opened stream's header or probe.
+struct StreamQueue {
+    inner: Mutex<QueueInner>,
+    session_bytes: Arc<AtomicUsize>,
+    has_data: Notify,
+    session_space: Arc<Notify>,
+}
+
+impl StreamQueue {
+    fn new(session_bytes: Arc<AtomicUsize>, session_space: Arc<Notify>) -> Arc<Self> {
+        Arc::new(Self {
+            inner: Mutex::new(QueueInner {
+                chunks: VecDeque::new(),
+                bytes: 0,
+                eof: false,
+                closed: false,
+            }),
+            session_bytes,
+            has_data: Notify::new(),
+            session_space,
+        })
+    }
+
+    #[inline]
+    fn is_closed(&self) -> bool {
+        self.inner.lock().closed
+    }
+
+    /// `Ok(())` pushed; `Err(None)` closed/eof; `Err(Some(chunk))` full.
+    fn try_push(&self, chunk: UpChunk) -> Result<(), Option<UpChunk>> {
+        let mut q = self.inner.lock();
+        if q.closed || q.eof {
+            return Err(None);
+        }
+        let n = chunk.len();
+        let cur_session = self.session_bytes.load(Ordering::Relaxed);
+        let fits = q.chunks.is_empty()
+            || (q.chunks.len() < MAX_STREAM_QUEUE_FRAMES
+                && q.bytes.saturating_add(n) <= MAX_STREAM_QUEUE_BYTES
+                && cur_session.saturating_add(n) <= MAX_SESSION_QUEUE_BYTES);
+        if !fits {
+            return Err(Some(chunk));
+        }
+        q.bytes += n;
+        q.chunks.push_back(chunk);
+        self.session_bytes.fetch_add(n, Ordering::Relaxed);
+        drop(q);
+        self.has_data.notify_one();
+        Ok(())
+    }
+
+    async fn push_or_wait(&self, chunk: UpChunk, session_closed: &Cancel) -> bool {
+        let mut chunk = match self.try_push(chunk) {
+            Ok(()) => return true,
+            Err(None) => return false,
+            Err(Some(c)) => c,
+        };
+        let deadline = tokio::time::Instant::now() + STREAM_SEND_STALL;
+        loop {
+            let space = self.session_space.notified();
+            tokio::pin!(space);
+            space.as_mut().enable();
+            match self.try_push(chunk) {
+                Ok(()) => return true,
+                Err(None) => return false,
+                Err(Some(c)) => chunk = c,
+            }
+            tokio::select! {
+                biased;
+                _ = session_closed.cancelled() => return false,
+                res = tokio::time::timeout_at(deadline, &mut space) => {
+                    if res.is_err() {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+
+    fn finish_eof(&self) {
+        let mut q = self.inner.lock();
+        q.eof = true;
+        drop(q);
+        self.has_data.notify_one();
+    }
+
+    fn close_consumer(&self) {
+        let mut q = self.inner.lock();
+        q.closed = true;
+        let freed = std::mem::take(&mut q.bytes);
+        q.chunks.clear();
+        drop(q);
+        if freed > 0 {
+            self.session_bytes.fetch_sub(freed, Ordering::Relaxed);
+        }
+        self.session_space.notify_one();
+    }
+
+    fn try_pop(&self) -> Result<UpChunk, bool> {
+        let mut q = self.inner.lock();
+        if let Some(chunk) = q.chunks.pop_front() {
+            let n = chunk.len();
+            q.bytes -= n;
+            drop(q);
+            self.session_bytes.fetch_sub(n, Ordering::Relaxed);
+            self.session_space.notify_one();
+            return Ok(chunk);
+        }
+        Err(q.eof || q.closed)
+    }
+
+    async fn recv(&self) -> Option<UpChunk> {
+        loop {
+            let data = self.has_data.notified();
+            tokio::pin!(data);
+            data.as_mut().enable();
+            match self.try_pop() {
+                Ok(chunk) => return Some(chunk),
+                Err(true) => return None,
+                Err(false) => {}
+            }
+            data.await;
+        }
+    }
+}
+
+/// Consumer half of [`StreamQueue`]; guarantees buffered bytes are accounted back
+/// to the session whenever a stream task exits or is aborted.
+struct StreamRx(Arc<StreamQueue>);
+
+impl StreamRx {
+    async fn recv(&mut self) -> Option<UpChunk> {
+        self.0.recv().await
+    }
+
+    fn try_recv(&mut self) -> Result<UpChunk, bool> {
+        self.0.try_pop()
+    }
+}
+
+impl Drop for StreamRx {
+    fn drop(&mut self) {
+        self.0.close_consumer();
     }
 }
 
@@ -619,6 +780,7 @@ pub async fn spawn_server(
                     match res {
                         Ok((mut tcp, mut peer)) => {
                             let _ = tcp.set_nodelay(true);
+                            crate::outbound::set_keepalive(&tcp);
                             let acceptor = acceptor.clone();
                             let shared = shared.clone();
                             tokio::spawn(async move {
@@ -663,7 +825,7 @@ pub async fn spawn_server(
 }
 
 struct StreamEntry {
-    tx: mpsc::Sender<UpChunk>,
+    queue: Arc<StreamQueue>,
     cancel: Arc<Cancel>,
 }
 
@@ -736,13 +898,19 @@ where
 
     let padlen = u16::from_be_bytes([head[32], head[33]]) as usize;
     if padlen > 0 {
-        let mut sink = [0u8; 1024];
-        let mut rem = padlen;
-        while rem > 0 {
-            let take = rem.min(sink.len());
-            reader.read_exact_raw(&mut sink[..take]).await?;
-            rem -= take;
-        }
+        let drain = async {
+            let mut sink = [0u8; 1024];
+            let mut rem = padlen;
+            while rem > 0 {
+                let take = rem.min(sink.len());
+                reader.read_exact_raw(&mut sink[..take]).await?;
+                rem -= take;
+            }
+            Ok::<(), io::Error>(())
+        };
+        tokio::time::timeout(HANDSHAKE_TIMEOUT, drain)
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "auth padding timeout"))??;
     }
 
     // 2. Direct serialized TLS writer shared by streams (0 queue RAM, 0 cross-thread hops).
@@ -764,6 +932,8 @@ where
     let mut peer_version: u8 = 1;
     let mut handshake_done = false;
     let mut streams: FxHashMap<u32, StreamEntry> = FxHashMap::default();
+    let session_queued_bytes = Arc::new(AtomicUsize::new(0));
+    let session_space = Arc::new(Notify::new());
     let mut fhdr = [0u8; 7];
     let mut last_read = Instant::now();
     let mut heartbeat_sent_at: Option<Instant> = None;
@@ -785,7 +955,7 @@ where
       loop {
         // Reclaim closed stream entries opportunistically so map stays bounded.
         if streams.len() > 64 {
-            streams.retain(|_, e| !e.tx.is_closed());
+            streams.retain(|_, e| !e.queue.is_closed());
         }
 
         let got_hdr = loop {
@@ -932,7 +1102,7 @@ where
                     .await;
                     continue;
                 }
-                streams.retain(|_, e| !e.tx.is_closed());
+                streams.retain(|_, e| !e.queue.is_closed());
                 if streams.len() >= MAX_STREAMS_PER_SESSION {
                     reject_stream_bounded(
                         &writer,
@@ -945,12 +1115,16 @@ where
                     continue;
                 }
                 if !streams.contains_key(&sid) {
-                    let (st_tx, st_rx) = mpsc::channel::<UpChunk>(STREAM_QUEUE_FRAMES);
+                    let queue = StreamQueue::new(
+                        session_queued_bytes.clone(),
+                        session_space.clone(),
+                    );
+                    let st_rx = StreamRx(queue.clone());
                     let st_cancel = Arc::new(Cancel::new());
                     streams.insert(
                         sid,
                         StreamEntry {
-                            tx: st_tx,
+                            queue,
                             cancel: st_cancel.clone(),
                         },
                     );
@@ -982,20 +1156,15 @@ where
                 let payload = reader.read_psh_chunk(len, &mut idle).await?;
 
                 if let Some(entry) = streams.get(&sid) {
-                    // Fast path: queue has room (no timer, no sender clone).
-                    let sent = match entry.tx.try_send(payload) {
-                        Ok(()) => true,
-                        Err(mpsc::error::TrySendError::Closed(_)) => false,
-                        Err(mpsc::error::TrySendError::Full(payload)) => tokio::select! {
-                            _ = session_closed.cancelled() => break Ok(()),
-                            res = tokio::time::timeout(STREAM_SEND_STALL, entry.tx.send(payload)) => {
-                                matches!(res, Ok(Ok(())))
-                            }
-                        },
-                    };
+                    let sent = entry.queue.push_or_wait(payload, &session_closed).await;
+                    if session_closed.is_cancelled() {
+                        break Ok(());
+                    }
                     if !sent {
-                        // Closed, or stalled: abort just this stream.
+                        // Closed, or stalled past STREAM_SEND_STALL: abort only this stream
+                        // and release its buffered bytes back to the session immediately.
                         if let Some(e) = streams.remove(&sid) {
+                            e.queue.close_consumer();
                             e.cancel.cancel();
                         }
                     }
@@ -1006,8 +1175,8 @@ where
                     reader.read_discard(len, &mut idle).await?;
                 }
                 if let Some(e) = streams.remove(&sid) {
-                    // Dropping `e.tx` signals clean EOF to the stream task without aborting in-flight downlink.
-                    drop(e.tx);
+                    // Signals clean EOF to the stream task without dropping in-flight uplink.
+                    e.queue.finish_eof();
                 }
             }
             _ => {
@@ -1035,7 +1204,7 @@ async fn run_stream_task<W: AsyncWrite + Unpin + Send + 'static>(
     peer_version: u8,
     user: Arc<UserSlot>,
     cfg: Arc<SharedCfg>,
-    mut up_rx: mpsc::Receiver<UpChunk>,
+    mut up_rx: StreamRx,
     writer: Arc<SessionWriter<W>>,
     st_cancel: Arc<Cancel>,
     session_closed: Arc<Cancel>,
@@ -1046,7 +1215,18 @@ async fn run_stream_task<W: AsyncWrite + Unpin + Send + 'static>(
         _ = st_cancel.cancelled() => return,
         res = tokio::time::timeout(HANDSHAKE_TIMEOUT, up_rx.recv()) => match res {
             Ok(Some(p)) => p,
-            _ => return,
+            Ok(None) => return,
+            Err(_) => {
+                reject_stream_bounded(
+                    &writer,
+                    peer_version,
+                    sid,
+                    "stream open timeout",
+                    Duration::from_secs(2),
+                )
+                .await;
+                return;
+            }
         }
     };
 
@@ -1119,14 +1299,26 @@ async fn run_stream_task<W: AsyncWrite + Unpin + Send + 'static>(
 
     let mut dest = Destination::tcp(host, port);
 
-    // 4. If first PSH only carried the destination address, wait briefly (<=200ms)
+    // 4. If first PSH only carried the destination address, wait briefly (<=500ms)
     //    for the first business bytes so SNI/HTTP/BT sniffing and HTTP probe fast-reply work.
-    let need_peek = initial.is_empty() && (!cfg.disable_sniffing || port == PROBE_PORT);
+    //    Skip server-speaks-first SSH port 22.
+    let need_peek =
+        initial.is_empty() && port != SSH_PORT && (!cfg.disable_sniffing || port == PROBE_PORT);
     if need_peek {
         let peeked = tokio::select! {
             _ = session_closed.cancelled() => return,
-            _ = lim_cancel.cancelled() => return,
-            _ = st_cancel.cancelled() => return,
+            _ = lim_cancel.cancelled() => {
+                let _ = writer
+                    .write_control_bounded(CMD_FIN, sid, &[], Duration::from_secs(2))
+                    .await;
+                return;
+            }
+            _ = st_cancel.cancelled() => {
+                let _ = writer
+                    .write_control_bounded(CMD_FIN, sid, &[], Duration::from_secs(2))
+                    .await;
+                return;
+            }
             res = tokio::time::timeout(SNIFF_TIMEOUT, up_rx.recv()) => res,
         };
         match peeked {
@@ -1135,7 +1327,7 @@ async fn run_stream_task<W: AsyncWrite + Unpin + Send + 'static>(
                 let _ = writer.write_control(CMD_FIN, sid, &[]).await;
                 return;
             }
-            Err(_) => {} // Server-speaks-first protocol (e.g. SSH/SMTP): proceed to dial directly.
+            Err(_) => {} // Server-speaks-first protocol (e.g. SMTP): proceed to dial directly.
         }
     }
     // A ClientHello split across frames (e.g. post-quantum key shares): read on for
@@ -1145,8 +1337,18 @@ async fn run_stream_task<W: AsyncWrite + Unpin + Send + 'static>(
         while tls_sni_needs_more(&initial) {
             let more = tokio::select! {
                 _ = session_closed.cancelled() => return,
-                _ = lim_cancel.cancelled() => return,
-                _ = st_cancel.cancelled() => return,
+                _ = lim_cancel.cancelled() => {
+                    let _ = writer
+                        .write_control_bounded(CMD_FIN, sid, &[], Duration::from_secs(2))
+                        .await;
+                    return;
+                }
+                _ = st_cancel.cancelled() => {
+                    let _ = writer
+                        .write_control_bounded(CMD_FIN, sid, &[], Duration::from_secs(2))
+                        .await;
+                    return;
+                }
                 res = tokio::time::timeout_at(deadline, up_rx.recv()) => res,
             };
             match more {
@@ -1244,8 +1446,18 @@ async fn run_stream_task<W: AsyncWrite + Unpin + Send + 'static>(
     // 9. Dial outbound TCP (inside per-stream task -> zero HOL blocking!)
     let stream = tokio::select! {
         _ = session_closed.cancelled() => return,
-        _ = lim_cancel.cancelled() => return,
-        _ = st_cancel.cancelled() => return,
+        _ = lim_cancel.cancelled() => {
+            let _ = writer
+                .write_control_bounded(CMD_FIN, sid, &[], Duration::from_secs(2))
+                .await;
+            return;
+        }
+        _ = st_cancel.cancelled() => {
+            let _ = writer
+                .write_control_bounded(CMD_FIN, sid, &[], Duration::from_secs(2))
+                .await;
+            return;
+        }
         res = dial_tcp(&dest, &cfg.dial_cfg, override_outbound.as_ref()) => match res {
             Ok(s) => s,
             Err(e) => {
@@ -1309,8 +1521,8 @@ async fn run_stream_task<W: AsyncWrite + Unpin + Send + 'static>(
                 while batch.len() < UPLINK_BATCH {
                     match up_rx.try_recv() {
                         Ok(d) => batch.push(d),
-                        Err(mpsc::error::TryRecvError::Empty) => break,
-                        Err(mpsc::error::TryRecvError::Disconnected) => {
+                        Err(false) => break,
+                        Err(true) => {
                             fin = true;
                             break;
                         }
@@ -1390,7 +1602,7 @@ async fn run_probe_keepalive<W: AsyncWrite + Unpin>(
     target_host: &str,
     mut pending: Vec<u8>,
     first_resp: Vec<u8>,
-    up_rx: &mut mpsc::Receiver<UpChunk>,
+    up_rx: &mut StreamRx,
     writer: &SessionWriter<W>,
     lim_cancel: &Arc<Cancel>,
     session_closed: &Arc<Cancel>,
@@ -1443,7 +1655,7 @@ async fn run_uot_v2_stream<W: AsyncWrite + Unpin + Send + 'static>(
     bucket: Option<Arc<BucketHolder>>,
     _guard: ConnGuard,
     cfg: Arc<SharedCfg>,
-    mut up_rx: mpsc::Receiver<UpChunk>,
+    mut up_rx: StreamRx,
     writer: Arc<SessionWriter<W>>,
     lim_cancel: Arc<Cancel>,
     st_cancel: Arc<Cancel>,
@@ -1473,11 +1685,26 @@ async fn run_uot_v2_stream<W: AsyncWrite + Unpin + Send + 'static>(
         }
         let chunk = tokio::select! {
             _ = session_closed.cancelled() => return,
-            _ = lim_cancel.cancelled() => return,
-            _ = st_cancel.cancelled() => return,
+            _ = lim_cancel.cancelled() => {
+                let _ = writer
+                    .write_control_bounded(CMD_FIN, sid, &[], Duration::from_secs(2))
+                    .await;
+                return;
+            }
+            _ = st_cancel.cancelled() => {
+                let _ = writer
+                    .write_control_bounded(CMD_FIN, sid, &[], Duration::from_secs(2))
+                    .await;
+                return;
+            }
             res = tokio::time::timeout(HANDSHAKE_TIMEOUT, up_rx.recv()) => match res {
                 Ok(Some(c)) => c,
-                _ => return,
+                _ => {
+                    let _ = writer
+                        .write_control_bounded(CMD_FIN, sid, &[], Duration::from_secs(2))
+                        .await;
+                    return;
+                }
             }
         };
         buf.extend_from_slice(chunk.as_slice());
@@ -1865,5 +2092,34 @@ mod tests {
         let mut hdr = [0u8; FRAME_HEADER_LEN];
         server.read_exact(&mut hdr).await.unwrap();
         assert_eq!(hdr[0], CMD_FIN);
+    }
+
+    #[tokio::test]
+    async fn stream_queue_bounds_session_bytes_without_starving_empty_streams() {
+        let sess_bytes = Arc::new(AtomicUsize::new(0));
+        let sess_space = Arc::new(Notify::new());
+        let q1 = StreamQueue::new(sess_bytes.clone(), sess_space.clone());
+        let q2 = StreamQueue::new(sess_bytes.clone(), sess_space.clone());
+        let rx1 = StreamRx(q1.clone());
+        let mut rx2 = StreamRx(q2.clone());
+
+        // Fill q1 to its 1 MiB cap: next push returns Full without blocking.
+        for _ in 0..16 {
+            assert!(q1.try_push(UpChunk::Owned(vec![1u8; 64 * 1024])).is_ok());
+        }
+        assert_eq!(sess_bytes.load(Ordering::Relaxed), MAX_STREAM_QUEUE_BYTES);
+        assert!(matches!(q1.try_push(UpChunk::Owned(vec![1u8; 1024])), Err(Some(_))));
+
+        // Even if session budget is full, an empty stream's first frame is always admitted.
+        sess_bytes.store(MAX_SESSION_QUEUE_BYTES, Ordering::Relaxed);
+        assert!(q2.try_push(UpChunk::Owned(vec![2u8; 128])).is_ok());
+        assert_eq!(rx2.recv().await.unwrap().len(), 128);
+        sess_bytes.store(MAX_STREAM_QUEUE_BYTES, Ordering::Relaxed);
+
+        // Dropping consumer releases all buffered bytes back to the session.
+        drop(rx1);
+        assert!(q1.is_closed());
+        assert_eq!(sess_bytes.load(Ordering::Relaxed), 0);
+        assert!(matches!(q1.try_push(UpChunk::Owned(vec![1u8; 8])), Err(None)));
     }
 }
