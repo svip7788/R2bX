@@ -334,6 +334,9 @@ pub async fn run_anomaly_sink(
             }
         }
         for row in &batch {
+            if matches!(row.rule, "probe_watch" | "other_watch") {
+                continue;
+            }
             send_external_notifications(&client, &anomaly_cfg, row).await;
         }
     }

@@ -1,17 +1,20 @@
 //! Axum HTTP router for node ingestion, admin query APIs, metrics, and embedded SPA UI.
 
+use std::collections::{HashSet, VecDeque};
 use std::io::Read;
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
 
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Query, State};
-use axum::http::{header, HeaderMap, StatusCode};
+use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use r2bx_common::audit_proto::{decode_batch_msgpack, decode_batch_zstd, AuditRecord};
+use r2bx_common::audit_proto::{AuditRecord, RecordKind, decode_batch_msgpack, decode_batch_zstd};
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use tokio::sync::mpsc;
 
 use crate::anomaly::AnomalyDetector;
@@ -23,6 +26,8 @@ use crate::ingest::Metrics;
 const INDEX_HTML: &str = include_str!("web/index.html");
 
 pub struct AppState {
+    pub accepted: parking_lot::Mutex<AcceptedBatches>,
+    pub regular: crate::regular::Cache,
     pub cfg: AuditdConfig,
     pub auth: AuthGuard,
     pub ch: ClickHouseClient,
@@ -31,8 +36,40 @@ pub struct AppState {
     pub metrics: Arc<Metrics>,
 }
 
+// A node retries the same compressed payload after a timeout. Remember only
+// successfully admitted bodies, never rejected requests or their raw contents.
+#[derive(Default)]
+pub struct AcceptedBatches {
+    fingerprints: HashSet<[u8; 32]>,
+    order: VecDeque<(Instant, [u8; 32])>,
+}
+
+impl AcceptedBatches {
+    fn contains(&mut self, fingerprint: &[u8; 32], now: Instant) -> bool {
+        while self
+            .order
+            .front()
+            .is_some_and(|(ts, _)| now.saturating_duration_since(*ts) >= Duration::from_secs(600))
+        {
+            self.fingerprints.remove(&self.order.pop_front().unwrap().1);
+        }
+        self.fingerprints.contains(fingerprint)
+    }
+
+    fn remember(&mut self, fingerprint: [u8; 32], now: Instant) {
+        if self.order.len() >= 65_536 {
+            self.fingerprints.remove(&self.order.pop_front().unwrap().1);
+        }
+        self.fingerprints.insert(fingerprint);
+        self.order.push_back((now, fingerprint));
+    }
+}
+
 pub fn build_router(state: Arc<AppState>) -> Router {
-    let body_limit = state.cfg.max_compressed_body_bytes.clamp(1024 * 1024, 128 * 1024 * 1024);
+    let body_limit = state
+        .cfg
+        .max_compressed_body_bytes
+        .clamp(1024 * 1024, 128 * 1024 * 1024);
     Router::new()
         .route("/", get(serve_index))
         .route("/healthz", get(healthz))
@@ -46,6 +83,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/v1/auth/me", get(me_handler))
         .route("/api/v1/health", get(admin_health_handler))
         .route("/api/v1/dashboard", get(dashboard_handler))
+        .route("/api/v1/regular-accounts", get(regular_accounts_handler))
         .route("/api/v1/logs", get(logs_handler))
         .route("/api/v1/logs/export", get(export_logs_handler))
         .route("/api/v1/forensics", get(forensics_handler))
@@ -83,7 +121,10 @@ async fn metrics_handler(State(st): State<Arc<AppState>>, headers: HeaderMap) ->
     }
     (
         StatusCode::OK,
-        [(header::CONTENT_TYPE, "text/plain; version=0.0.4; charset=utf-8")],
+        [(
+            header::CONTENT_TYPE,
+            "text/plain; version=0.0.4; charset=utf-8",
+        )],
         st.metrics.render_prometheus(),
     )
         .into_response()
@@ -109,29 +150,33 @@ async fn ingest_handler(
         .to_ascii_lowercase();
     let max_dec = st.cfg.max_decompressed_body_bytes.max(1024 * 1024);
 
-    let decoded = tokio::task::spawn_blocking(move || match encoding.as_str() {
-        "zstd" => decode_batch_zstd(&body, max_dec),
-        "gzip" => {
-            let dec = flate2::read::GzDecoder::new(body.as_ref());
-            let mut limited = dec.take((max_dec as u64).saturating_add(1));
-            let mut raw = Vec::new();
-            limited.read_to_end(&mut raw)?;
-            if raw.len() > max_dec {
-                anyhow::bail!("gzip decompressed batch exceeds limit");
+    let decoded = tokio::task::spawn_blocking(move || {
+        let fingerprint: [u8; 32] = Sha256::digest(&body).into();
+        let decoded = match encoding.as_str() {
+            "zstd" => decode_batch_zstd(&body, max_dec),
+            "gzip" => {
+                let dec = flate2::read::GzDecoder::new(body.as_ref());
+                let mut limited = dec.take((max_dec as u64).saturating_add(1));
+                let mut raw = Vec::new();
+                limited.read_to_end(&mut raw)?;
+                if raw.len() > max_dec {
+                    anyhow::bail!("gzip decompressed batch exceeds limit");
+                }
+                decode_batch_msgpack(&raw)
             }
-            decode_batch_msgpack(&raw)
-        }
-        "" => {
-            if body.len() > max_dec {
-                anyhow::bail!("raw batch exceeds limit");
+            "" => {
+                if body.len() > max_dec {
+                    anyhow::bail!("raw batch exceeds limit");
+                }
+                decode_batch_msgpack(&body)
             }
-            decode_batch_msgpack(&body)
-        }
-        other => anyhow::bail!("unsupported Content-Encoding: {other}"),
+            other => anyhow::bail!("unsupported Content-Encoding: {other}"),
+        }?;
+        Ok::<_, anyhow::Error>((fingerprint, decoded))
     })
     .await;
 
-    let (batch, records) = match decoded {
+    let (fingerprint, (batch, mut records)) = match decoded {
         Ok(Ok(v)) => v,
         Ok(Err(e)) => {
             return (StatusCode::BAD_REQUEST, format!("invalid batch: {e}")).into_response();
@@ -146,6 +191,28 @@ async fn ingest_handler(
     };
 
     st.metrics.ingest_requests.fetch_add(1, Ordering::Relaxed);
+    // Even if the queue has since filled, acknowledge any previous success.
+    // A rejected batch must not alter detector or accounting state.
+    let persist = records.iter().any(|r| r.kind != RecordKind::Interval);
+    let permit = {
+        let mut accepted = st.accepted.lock();
+        let now = Instant::now();
+        if accepted.contains(&fingerprint, now) {
+            return StatusCode::ACCEPTED.into_response();
+        }
+        let permit = if persist {
+            match st.batch_tx.try_reserve() {
+                Ok(permit) => Some(permit),
+                Err(_) => {
+                    return (StatusCode::SERVICE_UNAVAILABLE, "ingest buffer full").into_response();
+                }
+            }
+        } else {
+            None
+        };
+        accepted.remember(fingerprint, now);
+        permit
+    };
     if batch.dropped > 0 {
         st.metrics
             .node_dropped
@@ -153,19 +220,22 @@ async fn ingest_handler(
     }
 
     if !records.is_empty() {
-        let rows = records.len() as u64;
-        let conns: u64 = records.iter().map(|r| r.conns.max(1) as u64).sum();
         let alerts = st.anomaly.observe(&records);
         if alerts > 0 {
             st.metrics
                 .anomalies_total
                 .fetch_add(alerts, Ordering::Relaxed);
         }
-        if st.batch_tx.try_send(records).is_err() {
-            return (StatusCode::SERVICE_UNAVAILABLE, "ingest buffer full").into_response();
+        if let Some(permit) = permit {
+            // Periodic deltas are for live risk analysis only. The final row
+            // remains the single source of truth for access logs and rollups.
+            records.retain(|r| r.kind != RecordKind::Interval);
+            let rows = records.len() as u64;
+            let conns: u64 = records.iter().map(|r| r.conns.max(1) as u64).sum();
+            permit.send(records);
+            st.metrics.ingest_rows.fetch_add(rows, Ordering::Relaxed);
+            st.metrics.ingest_conns.fetch_add(conns, Ordering::Relaxed);
         }
-        st.metrics.ingest_rows.fetch_add(rows, Ordering::Relaxed);
-        st.metrics.ingest_conns.fetch_add(conns, Ordering::Relaxed);
     }
 
     StatusCode::ACCEPTED.into_response()
@@ -246,6 +316,24 @@ async fn admin_health_handler(State(st): State<Arc<AppState>>, headers: HeaderMa
 struct DashboardParams {
     hours: Option<u32>,
     site: Option<String>,
+}
+
+async fn regular_accounts_handler(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(p): Query<crate::regular::Filter>,
+) -> Response {
+    if let Err(r) = require_admin(&st, &headers) {
+        return r;
+    }
+    match st.regular.query(&st.ch, p).await {
+        Ok(result) => Json(result).into_response(),
+        Err(e) => (
+            StatusCode::BAD_GATEWAY,
+            Json(serde_json::json!({ "error": format!("{e:#}") })),
+        )
+            .into_response(),
+    }
 }
 
 async fn dashboard_handler(
@@ -354,11 +442,7 @@ async fn anomalies_handler(
     }
     let hours = p.hours.unwrap_or(24);
     let limit = p.limit.unwrap_or(100);
-    match st
-        .ch
-        .query_anomalies(hours, p.site.as_deref(), limit)
-        .await
-    {
+    match st.ch.query_anomalies(hours, p.site.as_deref(), limit).await {
         Ok(items) => Json(serde_json::json!({ "items": items })).into_response(),
         Err(e) => (
             StatusCode::BAD_GATEWAY,
@@ -371,10 +455,87 @@ async fn anomalies_handler(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use r2bx_common::audit_proto::{encode_batch_zstd, now_unix_ms, NET_TCP, OUT_DIRECT};
-    use std::time::Duration;
+    use r2bx_common::audit_proto::{NET_TCP, OUT_DIRECT, encode_batch_zstd, now_unix_ms};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn queue_refusal_retry_and_live_deltas_cannot_inflate_counts() {
+        let mut cfg = AuditdConfig {
+            ingest_tokens: vec!["node".into()],
+            ..Default::default()
+        };
+        cfg.anomaly.cc_conn_threshold = 50;
+        let (batch_tx, mut rx) = mpsc::channel(1);
+        batch_tx.try_send(vec![]).unwrap();
+        let (sink, _events) = mpsc::channel(8);
+        let state = Arc::new(AppState {
+            auth: AuthGuard::from_config(&cfg),
+            ch: ClickHouseClient::new(reqwest::Client::new(), cfg.clickhouse.clone()),
+            anomaly: AnomalyDetector::new(cfg.anomaly.clone(), sink),
+            metrics: Default::default(),
+            accepted: Default::default(),
+            regular: Default::default(),
+            cfg,
+            batch_tx,
+        });
+        let upload = |body: Bytes| {
+            let mut headers = HeaderMap::new();
+            headers.insert(header::AUTHORIZATION, "Bearer node".parse().unwrap());
+            headers.insert(header::CONTENT_ENCODING, "zstd".parse().unwrap());
+            ingest_handler(State(state.clone()), headers, body)
+        };
+        let record = AuditRecord {
+            kind: RecordKind::Legacy,
+            site: "test".into(),
+            uid: 1,
+            node_id: 2,
+            started_at_ms: now_unix_ms() - 100,
+            duration_ms: 25,
+            net: NET_TCP,
+            proto: "tls".into(),
+            client_ip: "192.0.2.1".parse().unwrap(),
+            host: "target.example".into(),
+            port: 443,
+            target_ip: None,
+            up: 10000,
+            down: 20000,
+            conns: 30,
+            out: OUT_DIRECT,
+        };
+        let delta = AuditRecord {
+            kind: RecordKind::Interval,
+            conns: 0,
+            ..record.clone()
+        };
+        let body: Bytes = encode_batch_zstd("agent", 3, &[record.clone(), delta.clone()])
+            .unwrap()
+            .into();
+        assert_eq!(
+            upload(body.clone()).await.status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(state.metrics.node_dropped.load(Ordering::Relaxed), 0);
+        assert!(rx.try_recv().unwrap().is_empty());
+        // First delivery succeeds, ACK gets lost and the queue is now full.
+        for _ in 0..2 {
+            assert_eq!(upload(body.clone()).await.status(), StatusCode::ACCEPTED);
+        }
+        let deltas = encode_batch_zstd("agent", 0, &[delta]).unwrap();
+        assert_eq!(upload(deltas.into()).await.status(), StatusCode::ACCEPTED);
+        assert!(state.anomaly.recent_alerts().is_empty());
+        assert_eq!(rx.try_recv().unwrap(), vec![record]);
+        assert!(rx.try_recv().is_err());
+        let snapshot = state.metrics.snapshot();
+        assert_eq!(
+            (
+                snapshot.ingest_rows,
+                snapshot.ingest_conns,
+                snapshot.node_dropped
+            ),
+            (1, 30, 3)
+        );
+    }
 
     /// Full end-to-end pipeline test:
     /// R2bX Zstd+MessagePack batch -> r2bx-auditd /api/v1/ingest -> AnomalyDetector ->
@@ -395,7 +556,9 @@ mod tests {
                     let mut hdr_end = None;
                     let mut cl = 0usize;
                     loop {
-                        let Ok(n) = sock.read(&mut tmp).await else { return };
+                        let Ok(n) = sock.read(&mut tmp).await else {
+                            return;
+                        };
                         if n == 0 {
                             break;
                         }
@@ -428,7 +591,9 @@ mod tests {
                     let body = buf[he..he + cl].to_vec();
                     let _ = ch_tx.send((first_line, body)).await;
                     let _ = sock
-                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
                         .await;
                 });
             }
@@ -448,7 +613,10 @@ mod tests {
         cfg.wal.dir = wal_dir.to_string_lossy().into_owned();
         cfg.anomaly.cc_conn_threshold = 50;
 
-        let http = reqwest::Client::builder().timeout(Duration::from_secs(5)).build().unwrap();
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
         let wal = Arc::new(crate::wal::DiskWal::open(&cfg.wal.dir, cfg.wal.max_bytes).unwrap());
         let metrics = Arc::new(Metrics::default());
         let (batch_tx, batch_rx) = mpsc::channel(64);
@@ -470,6 +638,8 @@ mod tests {
         ));
 
         let state = Arc::new(AppState {
+            accepted: Default::default(),
+            regular: Default::default(),
             auth: AuthGuard::from_config(&cfg),
             ch: ClickHouseClient::new(http.clone(), cfg.clickhouse.clone()),
             cfg,
@@ -486,6 +656,7 @@ mod tests {
 
         // 3. Push a Zstd+MessagePack batch containing a CC burst (conns=80)
         let rec = AuditRecord {
+            kind: RecordKind::Legacy,
             started_at_ms: now_unix_ms(),
             duration_ms: 120,
             site: Arc::from("https://panel.test"),
@@ -552,7 +723,12 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(m.status(), StatusCode::OK);
-        assert!(m.text().await.unwrap().contains("auditd_ingest_conns_total 80"));
+        assert!(
+            m.text()
+                .await
+                .unwrap()
+                .contains("auditd_ingest_conns_total 80")
+        );
 
         let _ = std::fs::remove_dir_all(&wal_dir);
     }

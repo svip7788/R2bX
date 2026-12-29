@@ -10,7 +10,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Context, Result};
 use rustc_hash::FxHashMap;
-use serde::{Deserialize, Serialize};
+use serde::ser::SerializeMap;
+use serde::{Deserialize, Serialize, Serializer};
 
 pub const PROTOCOL_VERSION: u8 = 1;
 
@@ -97,9 +98,20 @@ pub fn now_unix_ms() -> i64 {
         .unwrap_or(0)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RecordKind {
+    /// An unsampled connection, including all records sent by older nodes.
+    Legacy,
+    /// The complete access log of a sampled connection. Its bytes were reported in intervals.
+    Final,
+    /// A traffic delta for the detector only. Never persist as an access log.
+    Interval,
+}
+
 /// In-memory access audit record produced by R2bX nodes and consumed by `r2bx-auditd`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuditRecord {
+    pub kind: RecordKind,
     pub started_at_ms: i64,
     pub duration_ms: u32,
     pub site: Arc<str>,
@@ -172,7 +184,7 @@ pub struct WireRecord {
     pub out: u8,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct AuditBatch {
     pub version: u8,
     pub agent: String,
@@ -181,10 +193,40 @@ pub struct AuditBatch {
     pub sites: Vec<String>,
     pub protos: Vec<String>,
     pub records: Vec<WireRecord>,
+    /// Sorted indices in `records` whose traffic is covered by interval samples.
+    #[serde(default)]
+    pub sampled: Vec<u32>,
+    /// Kept separate so a v1 server sees only full access logs.
+    #[serde(default)]
+    pub intervals: Vec<WireRecord>,
+}
+
+// Older nodes send a seven-element tuple, which the derived decoder still accepts.
+// A map on the outer envelope lets old decoders ignore extensions while retaining
+// compact positional MessagePack encoding for every WireRecord.
+impl Serialize for AuditBatch {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let fields = 7 + usize::from(!self.sampled.is_empty()) + usize::from(!self.intervals.is_empty());
+        let mut map = serializer.serialize_map(Some(fields))?;
+        map.serialize_entry("version", &self.version)?;
+        map.serialize_entry("agent", &self.agent)?;
+        map.serialize_entry("sent_at_ms", &self.sent_at_ms)?;
+        map.serialize_entry("dropped", &self.dropped)?;
+        map.serialize_entry("sites", &self.sites)?;
+        map.serialize_entry("protos", &self.protos)?;
+        map.serialize_entry("records", &self.records)?;
+        if !self.sampled.is_empty() {
+            map.serialize_entry("sampled", &self.sampled)?;
+        }
+        if !self.intervals.is_empty() {
+            map.serialize_entry("intervals", &self.intervals)?;
+        }
+        map.end()
+    }
 }
 
 /// Flood-guard folding: keeps up to `fold_threshold` individual connections per
-/// `(site, node_id, uid, net, host, target_ip, port)` key in a flush batch, and
+/// `(kind, site, node_id, uid, client_ip, net, host, target_ip, port)` key in a flush batch, and
 /// collapses overflow burst connections (e.g., CC attacks) into a single summed
 /// record (`conns = overflow_count`). Normal traffic stays 100% per-connection.
 pub fn fold_records(records: Vec<AuditRecord>, fold_threshold: u32) -> Vec<AuditRecord> {
@@ -194,9 +236,11 @@ pub fn fold_records(records: Vec<AuditRecord>, fold_threshold: u32) -> Vec<Audit
 
     #[derive(Hash, PartialEq, Eq)]
     struct Key {
+        kind: RecordKind,
         site: Arc<str>,
         node_id: u32,
         uid: u32,
+        client_ip: IpAddr,
         net: u8,
         host: String,
         target_ip: Option<IpAddr>,
@@ -212,10 +256,17 @@ pub fn fold_records(records: Vec<AuditRecord>, fold_threshold: u32) -> Vec<Audit
     let mut out = Vec::with_capacity(records.len());
 
     for rec in records {
+        if rec.kind == RecordKind::Interval {
+            // Never merge distinct sampling periods or manufacture connections.
+            out.push(rec);
+            continue;
+        }
         let key = Key {
+            kind: rec.kind,
             site: rec.site.clone(),
             node_id: rec.node_id,
             uid: rec.uid,
+            client_ip: rec.client_ip,
             net: rec.net,
             host: rec.host.clone(),
             target_ip: rec.target_ip,
@@ -266,6 +317,8 @@ pub fn build_batch(agent: &str, dropped: u64, records: &[AuditRecord]) -> AuditB
     let mut proto_map: FxHashMap<&str, u8> = FxHashMap::default();
     let mut protos: Vec<String> = Vec::new();
     let mut wire = Vec::with_capacity(records.len());
+    let mut sampled = Vec::new();
+    let mut intervals = Vec::new();
 
     for r in records {
         let site_idx = match site_map.get(r.site.as_ref()) {
@@ -290,7 +343,7 @@ pub fn build_batch(agent: &str, dropped: u64, records: &[AuditRecord]) -> AuditB
                 idx
             }
         };
-        wire.push(WireRecord {
+        let row = WireRecord {
             started_at_ms: r.started_at_ms,
             duration_ms: r.duration_ms,
             site_idx,
@@ -304,9 +357,17 @@ pub fn build_batch(agent: &str, dropped: u64, records: &[AuditRecord]) -> AuditB
             target_ip: WireIp::from(r.target_ip),
             up: r.up,
             down: r.down,
-            conns: r.conns.max(1),
+            conns: if r.kind == RecordKind::Interval { r.conns } else { r.conns.max(1) },
             out: r.out,
-        });
+        };
+        if r.kind == RecordKind::Interval {
+            intervals.push(row);
+        } else {
+            if r.kind == RecordKind::Final {
+                sampled.push(wire.len() as u32);
+            }
+            wire.push(row);
+        }
     }
 
     AuditBatch {
@@ -317,6 +378,8 @@ pub fn build_batch(agent: &str, dropped: u64, records: &[AuditRecord]) -> AuditB
         sites,
         protos,
         records: wire,
+        sampled,
+        intervals,
     }
 }
 
@@ -356,8 +419,16 @@ pub fn decode_batch_msgpack(raw: &[u8]) -> Result<(AuditBatch, Vec<AuditRecord>)
     let fallback_site: Arc<str> = Arc::from("local");
     let empty_proto: Arc<str> = Arc::from("");
 
-    let mut records = Vec::with_capacity(batch.records.len());
-    for w in &batch.records {
+    let mut records = Vec::with_capacity(batch.records.len() + batch.intervals.len());
+    let mut sampled = batch.sampled.iter().copied().peekable();
+    for (idx, w) in batch.records.iter().chain(&batch.intervals).enumerate() {
+        let kind = if idx >= batch.records.len() {
+            RecordKind::Interval
+        } else if sampled.next_if_eq(&(idx as u32)).is_some() {
+            RecordKind::Final
+        } else {
+            RecordKind::Legacy
+        };
         let Some(client_ip): Option<IpAddr> = w.client_ip.into() else {
             continue;
         };
@@ -372,6 +443,7 @@ pub fn decode_batch_msgpack(raw: &[u8]) -> Result<(AuditBatch, Vec<AuditRecord>)
         let net = if w.net == NET_UDP { NET_UDP } else { NET_TCP };
         let out = if w.out == OUT_RELAY { OUT_RELAY } else { OUT_DIRECT };
         records.push(AuditRecord {
+            kind,
             started_at_ms: w.started_at_ms,
             duration_ms: w.duration_ms,
             site,
@@ -385,9 +457,12 @@ pub fn decode_batch_msgpack(raw: &[u8]) -> Result<(AuditBatch, Vec<AuditRecord>)
             target_ip: w.target_ip.into(),
             up: w.up,
             down: w.down,
-            conns: w.conns.max(1),
+            conns: if kind == RecordKind::Interval { w.conns } else { w.conns.max(1) },
             out,
         });
+    }
+    if sampled.next().is_some() {
+        bail!("invalid sampled record indices");
     }
     Ok((batch, records))
 }
@@ -398,6 +473,7 @@ mod tests {
 
     fn sample(uid: u32, host: &str, started_at_ms: i64, up: u64) -> AuditRecord {
         AuditRecord {
+            kind: RecordKind::Legacy,
             started_at_ms,
             duration_ms: 50,
             site: Arc::from("https://panel.example.com"),
@@ -459,6 +535,87 @@ mod tests {
         assert_eq!(burst[0].started_at_ms, 1_700_000_000_050);
         // Last burst item starts at +240ms and lasts 50ms -> span = 290 - 50 = 240ms
         assert_eq!(burst[0].duration_ms, 240);
+    }
+
+    #[test]
+    fn compact_v1_batches_and_extended_envelopes_are_compatible_both_ways() {
+        // The exact positional schema shipped before traffic sampling.
+        #[derive(Serialize, Deserialize)]
+        struct V1 {
+            version: u8,
+            agent: String,
+            sent_at_ms: i64,
+            dropped: u64,
+            sites: Vec<String>,
+            protos: Vec<String>,
+            records: Vec<WireRecord>,
+        }
+        let legacy = sample(3, "legacy.example", 1_700_000_000_000, 3);
+        let batch = build_batch("node", 0, std::slice::from_ref(&legacy));
+        let old = V1 {
+            version: 1,
+            agent: batch.agent,
+            sent_at_ms: batch.sent_at_ms,
+            dropped: batch.dropped,
+            sites: batch.sites,
+            protos: batch.protos,
+            records: batch.records,
+        };
+        let old_wire = rmp_serde::to_vec(&old).unwrap();
+        let (decoded, recs) = decode_batch_msgpack(&old_wire).unwrap();
+        assert!(decoded.sampled.is_empty() && decoded.intervals.is_empty());
+        assert_eq!(recs, vec![legacy.clone()]);
+
+        let full = AuditRecord {
+            kind: RecordKind::Final,
+            duration_ms: 25_000,
+            ..sample(4, "long.example", 1_700_000_000_000, 222)
+        };
+        let interval = AuditRecord {
+            kind: RecordKind::Interval,
+            started_at_ms: full.started_at_ms + 20_000,
+            duration_ms: 5_000,
+            up: 10,
+            down: 2,
+            conns: 0,
+            ..full.clone()
+        };
+        for records in [
+            vec![legacy.clone(), interval.clone(), full.clone()],
+            vec![interval],
+        ] {
+            let wire = encode_batch_zstd("node", 1, &records).unwrap();
+            let raw = zstd::bulk::decompress(&wire, 65536).unwrap();
+            let old_view: V1 = rmp_serde::from_slice(&raw).unwrap();
+            let (new_view, decoded) = decode_batch_zstd(&wire, 65536).unwrap();
+            assert_eq!(old_view.version, 1);
+            assert_eq!(old_view.records, new_view.records);
+            assert_eq!(old_view.records.len(), records.len() - 1);
+            assert_eq!(new_view.intervals.len(), 1);
+            assert_eq!(decoded.len(), records.len());
+            assert!(records.iter().all(|r| decoded.contains(r)));
+            if !old_view.records.is_empty() {
+                assert_eq!(old_view.records[1].up, full.up);
+                assert_eq!(old_view.records[1].conns, 1);
+            }
+        }
+    }
+
+    #[test]
+    fn fold_preserves_sampling_boundaries_and_client_attribution() {
+        let mut row = sample(3, "x.example", 1_700_000_000_000, 3);
+        let mut records = vec![row.clone(), row.clone()];
+        row.kind = RecordKind::Final;
+        records.extend([row.clone(), row.clone()]);
+        row.client_ip = "192.0.2.3".parse().unwrap();
+        records.push(row.clone());
+        row.kind = RecordKind::Interval;
+        row.conns = 0;
+        records.extend([row.clone(), row.clone(), row]);
+        let folded = fold_records(records, 1);
+        assert_eq!(folded.len(), 8);
+        assert_eq!(folded.iter().map(|r| r.conns).sum::<u32>(), 5);
+        assert_eq!(folded.iter().filter(|r| r.kind == RecordKind::Interval).count(), 3);
     }
 
     #[test]

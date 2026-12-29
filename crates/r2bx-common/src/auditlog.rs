@@ -11,7 +11,7 @@
 use std::collections::VecDeque;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, OnceLock};
+use std::sync::{Arc, LazyLock, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
@@ -24,7 +24,7 @@ use tracing::{debug, info, warn};
 use crate::addr::Destination;
 use crate::audit_proto::{
     encode_batch_zstd, fold_records, host_ignored, normalize_ip, normalize_site_key, now_unix_ms,
-    parse_tag, AuditRecord, NET_TCP, NET_UDP, OUT_DIRECT, OUT_RELAY,
+    parse_tag, AuditRecord, RecordKind, NET_TCP, NET_UDP, OUT_DIRECT, OUT_RELAY,
 };
 use crate::config::AccessLogConfig;
 
@@ -33,6 +33,9 @@ pub const MAX_UDP_AUDIT_DESTS: usize = 1024;
 const UDP_EVICT_BATCH: usize = 256;
 const PRIMARY_FAILOVER_STREAK: u32 = 3;
 const PRIMARY_PROBE_INTERVAL: Duration = Duration::from_secs(60);
+const SAMPLE_PERIOD_MS: i64 = 5_000;
+const SAMPLE_GROUPS: usize = 20;
+const MAX_SAMPLED_SESSIONS: usize = 65_536;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct SinkKey {
@@ -105,6 +108,7 @@ fn default_agent_name() -> String {
 
 pub struct AuditSink {
     tx: mpsc::Sender<AuditRecord>,
+    track: mpsc::Sender<TrackedSession>,
     dropped: Arc<AtomicU64>,
     ignore_hosts: Arc<[String]>,
     shutdown: Arc<Notify>,
@@ -113,11 +117,13 @@ pub struct AuditSink {
 impl AuditSink {
     fn start(key: SinkKey) -> Arc<Self> {
         let (tx, rx) = mpsc::channel(key.queue_capacity);
+        let (track, sessions) = mpsc::channel(MAX_SAMPLED_SESSIONS);
         let dropped = Arc::new(AtomicU64::new(0));
         let ignore_hosts: Arc<[String]> = Arc::from(key.ignore_hosts.clone().into_boxed_slice());
         let shutdown = Arc::new(Notify::new());
         let sink = Arc::new(Self {
             tx,
+            track,
             dropped: dropped.clone(),
             ignore_hosts,
             shutdown: shutdown.clone(),
@@ -125,6 +131,7 @@ impl AuditSink {
 
         match tokio::runtime::Handle::try_current() {
             Ok(rt) => {
+                rt.spawn(run_sampler(Arc::downgrade(&sink), sessions));
                 rt.spawn(run_uploader(key, rx, dropped, shutdown));
             }
             Err(_) => {
@@ -140,9 +147,23 @@ impl AuditSink {
         if host_ignored(&rec.host, &self.ignore_hosts) {
             return;
         }
-        if self.tx.try_send(rec).is_err() {
+        // Keep headroom for complete access records during a sampling burst.
+        if (rec.kind == RecordKind::Interval && self.tx.capacity() <= self.tx.max_capacity() / 8)
+            || self.tx.try_send(rec).is_err()
+        {
             self.dropped.fetch_add(1, Ordering::Relaxed);
         }
+    }
+
+    fn finish(&self, mut rec: AuditRecord, mut progress: SampleProgress) {
+        if progress.sampled() {
+            rec.kind = RecordKind::Final;
+            let end = rec.started_at_ms.saturating_add(rec.duration_ms as i64);
+            if let Some(tail) = progress.advance(rec.started_at_ms, end, rec.up, rec.down) {
+                self.try_push(tail.into_record(rec.clone()));
+            }
+        }
+        self.try_push(rec);
     }
 
     #[inline]
@@ -152,6 +173,140 @@ impl AuditSink {
 
     fn stop(&self) {
         self.shutdown.notify_one();
+    }
+}
+
+/// Only the sampler and final drop touch this cursor. Packet accounting stays unchanged.
+#[derive(Default)]
+struct SampleProgress {
+    through_ms: i64,
+    up: u64,
+    down: u64,
+}
+
+struct TrafficDelta {
+    started_at_ms: i64,
+    duration_ms: u32,
+    up: u64,
+    down: u64,
+    conns: u32,
+}
+
+impl TrafficDelta {
+    fn into_record(self, mut rec: AuditRecord) -> AuditRecord {
+        rec.kind = RecordKind::Interval;
+        rec.started_at_ms = self.started_at_ms;
+        rec.duration_ms = self.duration_ms;
+        rec.up = self.up;
+        rec.down = self.down;
+        rec.conns = self.conns;
+        rec
+    }
+}
+
+impl SampleProgress {
+    fn sampled(&self) -> bool {
+        self.through_ms != 0
+    }
+
+    fn advance(&mut self, start: i64, now: i64, up: u64, down: u64) -> Option<TrafficDelta> {
+        let first = !self.sampled();
+        if first && now.saturating_sub(start) < SAMPLE_PERIOD_MS {
+            return None;
+        }
+        let since = if first { start } else { self.through_ms };
+        // Advance even when idle so the first burst after an idle period has a short span.
+        self.through_ms = now.max(since);
+        if !first && self.up == up && self.down == down {
+            return None;
+        }
+        let delta = TrafficDelta {
+            started_at_ms: since,
+            duration_ms: now.saturating_sub(since).clamp(0, u32::MAX as i64) as u32,
+            up: up.saturating_sub(self.up),
+            down: down.saturating_sub(self.down),
+            conns: u32::from(first),
+        };
+        self.up = up;
+        self.down = down;
+        Some(delta)
+    }
+}
+
+enum TrackedSession {
+    Tcp(Weak<AuditConn>),
+    Udp(Weak<Mutex<UdpAuditTracker>>),
+}
+
+impl TrackedSession {
+    fn alive(&self) -> bool {
+        match self {
+            Self::Tcp(weak) => weak.strong_count() != 0,
+            Self::Udp(weak) => weak.strong_count() != 0,
+        }
+    }
+
+    fn sample(&self, now: i64) -> bool {
+        match self {
+            Self::Tcp(weak) => {
+                let Some(conn) = weak.upgrade() else { return false };
+                conn.sample(now);
+            }
+            Self::Udp(weak) => {
+                let Some(session) = weak.upgrade() else { return false };
+                let Some(mut udp) = session.try_lock() else { return true };
+                let records = udp.sample(now);
+                if records.is_empty() {
+                    return true;
+                }
+                let sink = udp.sink.clone();
+                drop(udp);
+                for record in records {
+                    sink.try_push(record);
+                }
+            }
+        }
+        true
+    }
+}
+
+/// A bounded weak registry per sink. A full registry degrades to ordinary final-only
+/// logging. Sampling never owns sessions between ticks or waits for a busy UDP lock.
+async fn run_sampler(sink: Weak<AuditSink>, mut rx: mpsc::Receiver<TrackedSession>) {
+    // Spread sessions across the period so samples don't fill the upload queue in one burst.
+    let mut groups: [VecDeque<TrackedSession>; SAMPLE_GROUPS] = Default::default();
+    let mut cursor = 0;
+    let mut next = 0;
+    let period = Duration::from_millis(SAMPLE_PERIOD_MS as u64 / SAMPLE_GROUPS as u64);
+    let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tick.tick().await;
+        if sink.upgrade().is_none_or(|s| s.tx.is_closed()) {
+            return;
+        }
+        let group = &mut groups[cursor];
+        let mut now = now_unix_ms();
+        for i in 0..group.len() {
+            if i % 256 == 255 {
+                tokio::task::yield_now().await;
+                now = now_unix_ms();
+            }
+            let session = group.pop_front().unwrap();
+            if session.sample(now) {
+                group.push_back(session);
+            }
+        }
+        cursor = (cursor + 1) % SAMPLE_GROUPS;
+        let mut active = groups.iter().map(VecDeque::len).sum::<usize>();
+        for _ in 0..rx.len() {
+            let Ok(session) = rx.try_recv() else { break };
+            if active < MAX_SAMPLED_SESSIONS && session.alive() {
+                groups[next].push_back(session);
+                next = (next + 1) % SAMPLE_GROUPS;
+                active += 1;
+            }
+        }
     }
 }
 
@@ -358,7 +513,7 @@ pub fn track(tag: &str, uid: i64, client_ip: IpAddr) -> Option<Arc<AuditConn>> {
 #[cold]
 fn track_slow(tag: &str, uid: u32, client_ip: IpAddr) -> Option<Arc<AuditConn>> {
     let (sink, site, node_id) = GLOBAL.sink_for_tag(tag)?;
-    Some(Arc::new(AuditConn {
+    let conn = Arc::new(AuditConn {
         sink,
         site,
         node_id,
@@ -367,7 +522,9 @@ fn track_slow(tag: &str, uid: u32, client_ip: IpAddr) -> Option<Arc<AuditConn>> 
         opened: OnceLock::new(),
         up: AtomicU64::new(0),
         down: AtomicU64::new(0),
-    }))
+    });
+    let _ = conn.sink.track.try_send(TrackedSession::Tcp(Arc::downgrade(&conn)));
+    Some(conn)
 }
 
 /// Create a per-session multi-destination UDP audit tracker if enabled for `tag`.
@@ -402,6 +559,7 @@ struct OpenedMeta {
     port: u16,
     target_ip: Option<IpAddr>,
     out: u8,
+    progress: Mutex<SampleProgress>,
 }
 
 /// Per-connection audit handle held on a connection's `UserSlot`.
@@ -473,16 +631,26 @@ impl AuditConn {
             port,
             target_ip: target_ip.map(normalize_ip),
             out: if is_relay { OUT_RELAY } else { OUT_DIRECT },
+            progress: Mutex::default(),
         });
     }
-}
 
-impl Drop for AuditConn {
-    fn drop(&mut self) {
-        let Some(meta) = self.opened.get() else {
-            return;
-        };
-        let rec = AuditRecord {
+    fn sample(&self, now: i64) {
+        let Some(meta) = self.opened.get() else { return };
+        let delta = meta.progress.lock().advance(
+            meta.started_at_ms,
+            now,
+            self.up.load(Ordering::Relaxed),
+            self.down.load(Ordering::Relaxed),
+        );
+        if let Some(delta) = delta {
+            self.sink.try_push(delta.into_record(self.record(meta)));
+        }
+    }
+
+    fn record(&self, meta: &OpenedMeta) -> AuditRecord {
+        AuditRecord {
+            kind: RecordKind::Legacy,
             started_at_ms: meta.started_at_ms,
             duration_ms: meta.started.elapsed().as_millis().min(u32::MAX as u128) as u32,
             site: self.site.clone(),
@@ -498,8 +666,15 @@ impl Drop for AuditConn {
             down: self.down.load(Ordering::Relaxed),
             conns: 1,
             out: meta.out,
-        };
-        self.sink.try_push(rec);
+        }
+    }
+}
+
+impl Drop for AuditConn {
+    fn drop(&mut self) {
+        let Some(meta) = self.opened.get() else { return };
+        let progress = std::mem::take(&mut *meta.progress.lock());
+        self.sink.finish(self.record(meta), progress);
     }
 }
 
@@ -513,6 +688,7 @@ struct UdpFlowEntry {
     out: u8,
     up: u64,
     down: u64,
+    progress: SampleProgress,
 }
 
 /// Bounded per-destination audit tracker for multi-dest UDP sessions
@@ -577,6 +753,7 @@ impl UdpAuditTracker {
                 out: if is_relay { OUT_RELAY } else { OUT_DIRECT },
                 up: bytes,
                 down: 0,
+                progress: SampleProgress::default(),
             },
         );
     }
@@ -622,28 +799,47 @@ impl UdpAuditTracker {
         }
     }
 
+    fn sample(&mut self, now: i64) -> Vec<AuditRecord> {
+        let mut records = Vec::new();
+        for e in self.flows.values_mut() {
+            if let Some(delta) = e.progress.advance(e.started_at_ms, now, e.up, e.down) {
+                let rec = e.record(&self.site, self.node_id, self.uid, self.client_ip);
+                records.push(delta.into_record(rec));
+            }
+        }
+        records
+    }
+
     fn emit_entry(&self, e: UdpFlowEntry) {
-        let dur = e
+        let rec = e.record(&self.site, self.node_id, self.uid, self.client_ip);
+        self.sink.finish(rec, e.progress);
+    }
+}
+
+impl UdpFlowEntry {
+    fn record(&self, site: &Arc<str>, node_id: u32, uid: u32, client_ip: IpAddr) -> AuditRecord {
+        let dur = self
             .last_seen_ms
-            .saturating_sub(e.started_at_ms)
+            .saturating_sub(self.started_at_ms)
             .clamp(0, u32::MAX as i64) as u32;
-        self.sink.try_push(AuditRecord {
-            started_at_ms: e.started_at_ms,
+        AuditRecord {
+            kind: RecordKind::Legacy,
+            started_at_ms: self.started_at_ms,
             duration_ms: dur,
-            site: self.site.clone(),
-            node_id: self.node_id,
-            uid: self.uid,
-            client_ip: self.client_ip,
+            site: site.clone(),
+            node_id,
+            uid,
+            client_ip,
             net: NET_UDP,
-            proto: Arc::from(e.proto),
-            host: e.host,
-            port: e.port,
-            target_ip: e.target_ip,
-            up: e.up,
-            down: e.down,
+            proto: Arc::from(self.proto),
+            host: self.host.clone(),
+            port: self.port,
+            target_ip: self.target_ip,
+            up: self.up,
+            down: self.down,
             conns: 1,
-            out: e.out,
-        });
+            out: self.out,
+        }
     }
 }
 
@@ -661,7 +857,11 @@ pub type SharedUdpAudit = Arc<Mutex<UdpAuditTracker>>;
 
 #[inline]
 pub fn track_udp_shared(tag: &str, uid: i64, client_ip: IpAddr) -> Option<SharedUdpAudit> {
-    track_udp(tag, uid, client_ip).map(|t| Arc::new(Mutex::new(t)))
+    let tracker = track_udp(tag, uid, client_ip)?;
+    let tx = tracker.sink.track.clone();
+    let shared = Arc::new(Mutex::new(tracker));
+    let _ = tx.try_send(TrackedSession::Udp(Arc::downgrade(&shared)));
+    Some(shared)
 }
 
 // ---- Background batcher & resilient HTTP/2 uploader ------------------------
@@ -910,6 +1110,114 @@ mod tests {
             max_batch_size: 64,
             ..AccessLogConfig::default()
         }
+    }
+
+    fn recording_sink() -> (Arc<AuditSink>, mpsc::Receiver<AuditRecord>) {
+        let (tx, rx) = mpsc::channel(32);
+        let (track, _) = mpsc::channel(32);
+        let sink = AuditSink {
+            tx,
+            track,
+            dropped: Arc::default(),
+            ignore_hosts: Arc::from([]),
+            shutdown: Arc::default(),
+        };
+        (Arc::new(sink), rx)
+    }
+
+    #[test]
+    fn tcp_sampling_emits_only_deltas_then_one_full_log_and_releases_weak_handle() {
+        let (sink, mut rx) = recording_sink();
+        let mut conn = AuditConn {
+            sink,
+            site: Arc::from("site"),
+            node_id: 3,
+            uid: 1,
+            client_ip: "192.0.2.1".parse().unwrap(),
+            opened: OnceLock::new(),
+            up: AtomicU64::new(0),
+            down: AtomicU64::new(0),
+        };
+        conn.open_tcp("upload.example".into(), 443, None, "tls", false);
+        let start = now_unix_ms() - 190_000;
+        let meta = conn.opened.get_mut().unwrap();
+        meta.started_at_ms = start;
+        meta.started = Instant::now() - Duration::from_secs(190);
+        let conn = Arc::new(conn);
+        let tracked = TrackedSession::Tcp(Arc::downgrade(&conn));
+        conn.add_up(120);
+        assert!(tracked.sample(start + 1_000));
+        assert!(rx.try_recv().is_err());
+        assert!(tracked.sample(start + 6_000));
+        let first = rx.try_recv().unwrap();
+        assert_eq!(first.kind, RecordKind::Interval);
+        assert_eq!((first.duration_ms, first.conns, first.up), (6_000, 1, 120));
+        assert!(tracked.sample(start + 182_000));
+        assert!(rx.try_recv().is_err());
+        conn.add_down(30);
+        conn.add_up(10);
+        assert!(tracked.sample(start + 187_000));
+        let next = rx.try_recv().unwrap();
+        assert_eq!(next.started_at_ms, start + 182_000);
+        assert_eq!((next.duration_ms, next.conns, next.up, next.down), (5_000, 0, 10, 30));
+        conn.add_up(50);
+        drop(conn);
+        assert!(!tracked.sample(start + 192_000));
+        let tail = rx.try_recv().unwrap();
+        let full = rx.try_recv().unwrap();
+        assert_eq!(tail.kind, RecordKind::Interval);
+        assert_eq!((tail.conns, tail.up, tail.down), (0, 50, 0));
+        assert_eq!(full.kind, RecordKind::Final);
+        assert_eq!(full.started_at_ms, start);
+        assert_eq!((full.conns, full.up, full.down), (1, 180, 30));
+        assert_eq!(first.up + next.up + tail.up, full.up);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn udp_sampling_keeps_destinations_separate_and_idle_close_does_not_repeat_bytes() {
+        let (sink, mut rx) = recording_sink();
+        let udp = Arc::new(Mutex::new(UdpAuditTracker {
+            sink,
+            site: Arc::from("site"),
+            node_id: 3,
+            uid: 1,
+            client_ip: "192.0.2.1".parse().unwrap(),
+            flows: FxHashMap::default(),
+            by_peer: FxHashMap::default(),
+        }));
+        let tracked = TrackedSession::Udp(Arc::downgrade(&udp));
+        let start = now_unix_ms() - 600_000;
+        let dest = Destination::udp(Host::Domain("upload.example".into()), 443);
+        let peer = "192.0.2.5".parse().unwrap();
+        {
+            let mut guard = udp.lock();
+            guard.record_up(&dest, Some(peer), 120, "quic", false);
+            guard.record_down(&Destination::udp(Host::Ip(peer), 443), 50);
+            let f = guard.flows.get_mut(&dest).unwrap();
+            f.started_at_ms = start;
+            f.last_seen_ms = start + 1_000;
+            assert!(tracked.sample(start + 5_000)); // busy forwarding, skip without blocking
+            assert!(rx.try_recv().is_err());
+        }
+        assert!(tracked.sample(start + 10_000));
+        let first = rx.try_recv().unwrap();
+        assert_eq!(first.kind, RecordKind::Interval);
+        assert_eq!((first.conns, first.up, first.down), (1, 120, 50));
+        assert!(tracked.sample(start + 590_000));
+        udp.lock().evict_oldest(1);
+        let full = rx.try_recv().unwrap();
+        assert_eq!(full.kind, RecordKind::Final);
+        assert_eq!((full.duration_ms, full.up, full.down), (1_000, 120, 50));
+        assert!(rx.try_recv().is_err());
+
+        udp.lock().record_up(&dest, Some(peer), 40, "", false);
+        drop(udp);
+        assert!(!tracked.sample(now_unix_ms()));
+        let short = rx.try_recv().unwrap();
+        assert_eq!(short.kind, RecordKind::Legacy);
+        assert_eq!((short.conns, short.up, short.down), (1, 40, 0));
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]
