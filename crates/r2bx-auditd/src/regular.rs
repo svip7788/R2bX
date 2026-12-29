@@ -1,6 +1,6 @@
 //! Daily low-volume review is an on-demand admin report, separate from abuse
 //! alerts. Use only completed UTC+8 days, not a moving partial day.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
@@ -79,6 +79,128 @@ struct Snapshot {
     end_ms: i64,
     coverage: Vec<Coverage>,
     items: Vec<Candidate>,
+}
+
+#[derive(Deserialize)]
+struct Conflict {
+    site: String,
+    uid: u32,
+}
+
+#[derive(Deserialize)]
+struct Usage {
+    site: String,
+    uid: u32,
+    day: String,
+    bytes: u64,
+    connections: u64,
+    today: u8,
+}
+
+// Only integer IDs from the database, never caller-provided SQL fragments.
+fn candidate_ids(items: &[Candidate]) -> String {
+    items
+        .iter()
+        .map(|u| u.uid.to_string())
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+// Different panel URLs can serve the same account. A UID alone is not unique
+// across panels. If the same UID and client IP occur under several URLs, withhold
+// those candidates instead of assuming that the accounts can safely be merged.
+async fn exclude_conflicts(
+    ch: &ClickHouseClient,
+    items: &mut Vec<Candidate>,
+    start_ms: i64,
+    now: i64,
+) -> Result<()> {
+    if items.is_empty() {
+        return Ok(());
+    }
+    let sql = format!(
+        "SELECT DISTINCT uid, arrayJoin(sites) AS site FROM
+            (SELECT uid, client_ip, groupUniqArray(site) AS sites
+             FROM {}.access_logs
+             PREWHERE uid IN ({})
+             WHERE started_at >= fromUnixTimestamp64Milli({{start_ms:Int64}})
+               AND started_at <= fromUnixTimestamp64Milli({{now_ms:Int64}})
+               AND client_ip != toIPv6('::') AND client_ip != toIPv6('0.0.0.0')
+             GROUP BY uid, client_ip HAVING length(sites) > 1)
+         SETTINGS max_threads=8",
+        ch.cfg.database,
+        candidate_ids(items)
+    );
+    let params = [
+        ("start_ms".into(), start_ms.to_string()),
+        ("now_ms".into(), now.to_string()),
+    ];
+    let conflicts = ch.query_rows::<Conflict>(&sql, &params).await?;
+    remove_conflicts(items, &conflicts);
+    Ok(())
+}
+
+fn remove_conflicts(items: &mut Vec<Candidate>, conflicts: &[Conflict]) {
+    let blocked: BTreeSet<_> = conflicts.iter().map(|c| (c.site.as_str(), c.uid)).collect();
+    items.retain(|u| !blocked.contains(&(u.site.as_str(), u.uid)));
+}
+
+// Recheck the small set of matches even on cache hits. A late session can
+// change a completed day. Today may disqualify an account but never establish
+// the recurring pattern or contribute to the displayed complete-day totals.
+async fn recheck_usage(
+    ch: &ClickHouseClient,
+    items: &mut Vec<Candidate>,
+    start_ms: i64,
+    end_ms: i64,
+    cap: u64,
+) -> Result<()> {
+    if items.is_empty() {
+        return Ok(());
+    }
+    let sql = format!(
+        "SELECT site, uid, toDate(hour,'Asia/Shanghai') AS day,
+                sum(up+down) AS bytes, sum(conns) AS connections,
+                toUInt8(min(hour) >= fromUnixTimestamp64Milli({{end_ms:Int64}})) AS today
+         FROM {}.user_hourly
+         WHERE hour >= fromUnixTimestamp64Milli({{start_ms:Int64}})
+           AND hour < fromUnixTimestamp64Milli({{end_ms:Int64}}) + INTERVAL 1 DAY
+           AND uid IN ({})
+         GROUP BY site, uid, day",
+        ch.cfg.database,
+        candidate_ids(items)
+    );
+    let params = [
+        ("start_ms".into(), start_ms.to_string()),
+        ("end_ms".into(), end_ms.to_string()),
+    ];
+    let usage = ch.query_rows::<Usage>(&sql, &params).await?;
+    retain_verified(items, &usage, cap);
+    Ok(())
+}
+
+fn retain_verified(items: &mut Vec<Candidate>, usage: &[Usage], cap: u64) {
+    let mut accounts = BTreeMap::new();
+    for row in usage {
+        accounts
+            .entry((row.site.as_str(), row.uid))
+            .or_insert_with(Vec::new)
+            .push(row);
+    }
+    items.retain(|u| {
+        let Some(days) = accounts.get(&(u.site.as_str(), u.uid)) else {
+            return false;
+        };
+        days.iter().all(|row| row.bytes <= cap)
+            && u.daily.iter().all(|d| {
+                days.iter().any(|r| {
+                    r.today == 0
+                        && r.day == d.day
+                        && r.bytes == d.bytes
+                        && r.connections == d.connections
+                })
+            })
+    });
 }
 
 // Two fixed periods. Serialize refreshes and reuse results for all site/volume
@@ -160,7 +282,10 @@ impl Cache {
                 // Discard partial days (e.g. access_logs has shorter retention
                 // than user_hourly). A missing day disqualifies the account.
                 let rows = ch.query_rows::<Observation>(&sql, &params).await?;
-                classify(rows, &coverage, days)
+                let mut items = classify(rows, &coverage, days);
+                // Check every site before applying the requested display filter.
+                exclude_conflicts(ch, &mut items, start_ms, now).await?;
+                items
             } else {
                 Vec::new()
             };
@@ -175,7 +300,7 @@ impl Cache {
             );
         }
         let snapshot = &cache[&days];
-        Ok(Report {
+        let mut report = Report {
             start_ms,
             end_ms,
             days,
@@ -193,7 +318,10 @@ impl Cache {
                 .filter(|c| applies(&c.site) && c.peak_bytes <= max_mib * MIB)
                 .cloned()
                 .collect(),
-        })
+        };
+        drop(cache);
+        recheck_usage(ch, &mut report.items, start_ms, end_ms, max_mib * MIB).await?;
+        Ok(report)
     }
 }
 
@@ -371,6 +499,78 @@ mod tests {
             probe_conns: 2,
             minutes: minutes.to_vec(),
         }
+    }
+
+    fn candidate() -> Candidate {
+        let rows = (1..=3).map(|d| row(d, &[300])).collect();
+        let coverage = [Coverage {
+            site: "one".into(),
+            complete_days: 3,
+        }];
+        classify(rows, &coverage, 3).pop().unwrap()
+    }
+
+    #[test]
+    fn conflicts_only_withhold_the_involved_site_and_uid() {
+        let mut items = vec![
+            candidate(),
+            Candidate {
+                site: "other".into(),
+                ..candidate()
+            },
+            Candidate {
+                uid: 11,
+                ..candidate()
+            },
+        ];
+        let collision = Conflict {
+            site: "one".into(),
+            uid: 10,
+        };
+        remove_conflicts(&mut items, &[collision]);
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].site, "other");
+        assert_eq!(items[1].uid, 11);
+    }
+
+    #[test]
+    fn late_bytes_missing_days_and_heavy_usage_today_veto_cached_candidates() {
+        let item = candidate();
+        let mut usage: Vec<_> = item
+            .daily
+            .iter()
+            .map(|d| Usage {
+                site: item.site.clone(),
+                uid: item.uid,
+                day: d.day.clone(),
+                bytes: d.bytes,
+                connections: d.connections,
+                today: 0,
+            })
+            .collect();
+        let eligible = |rows: &[Usage]| {
+            let mut items = vec![item.clone()];
+            retain_verified(&mut items, rows, 5 * MIB);
+            !items.is_empty()
+        };
+        assert!(eligible(&usage));
+        assert!(!eligible(&usage[1..]));
+        usage[0].bytes += 1;
+        assert!(!eligible(&usage));
+        usage[0].bytes -= 1;
+        usage.push(Usage {
+            site: "one".into(),
+            uid: 10,
+            day: "2026-12-04".into(),
+            bytes: 5 * MIB,
+            connections: 10,
+            today: 1,
+        });
+        assert!(eligible(&usage));
+        usage[3].bytes += 1;
+        assert!(!eligible(&usage));
+        usage[3].site = "independent".into();
+        assert!(eligible(&usage));
     }
 
     #[test]

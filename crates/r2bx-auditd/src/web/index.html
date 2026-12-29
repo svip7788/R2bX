@@ -207,7 +207,8 @@
           <button class="btn" id="regularExport" disabled title="导出本次查询的所有分页结果，可用 Excel 打开">导出全部 CSV</button>
         </div>
       </div>
-      <p class="muted risk-note">按北京时间（UTC+8）统计，不含今天。沿用上方站点筛选，仅纳入所选日期每天 24 小时均有汇总记录的站点。按连接开始时间统计分钟数，同一分钟内发起多次连接只计一次。结果仅供复核，不计入风险分，也不会触发告警。</p>
+      <p class="muted risk-note">按北京时间统计最近完整自然日。今天已超限的账号也会排除。相同 UID 和来源 IP 出现在多个站点时，相关记录不列入结果。切换站点不会跳过此检查。</p>
+      <p class="muted risk-note">仅统计已上报的审计流量，未接入节点及忽略的域名可能缺失。请核对面板每日用量，结果仅供复核，不计入风险分。按发起连接的分钟数统计，同一分钟内多次连接只计一分钟。</p>
       <p class="muted risk-note">优先展示每天重复访问相同节点较多的账号。参考域名包括 cp.cloudflare.com、www.gstatic.com 和 www.google.com 等 11 个域名，统计其在 80、443、8080、8443 端口的连接占比。域名也可能用于正常浏览，无法仅凭占比确认测速或其他用途。</p>
       <div id="regularStatus" class="regular-status muted" role="status" aria-live="polite"></div>
       <div id="regularResults" class="hidden">
@@ -996,7 +997,7 @@ function exportRegular() {
   const header = [
     '站点', '用户 ID', '访问规律', '规律依据', '每日流量上限 (MiB)',
     '每日最少节点数', '每日最多节点数', '每天都访问的相同节点数',
-    '参考域名连接数', '参考域名占比', '总连接数', '总流量 (字节)', '单日峰值 (字节)',
+    '参考域名连接数', '参考域名占比', '总连接数', '审计总流量 (字节)', '审计单日峰值 (字节)',
     ...dates.flatMap(day => [day + ' 流量 (字节)', day + ' 节点数', day + ' 连接数', day + ' 发起连接的分钟数']),
   ];
   const line = cells => cells.map(csvCell).join(',') + '\r\n';
@@ -1032,7 +1033,7 @@ function renderRegularPage(page) {
   const dates = regularDates(result);
   $('regularHead').innerHTML = `<tr>
     <th>站点 / 用户 ID</th><th>规律与依据</th><th>每日节点数</th><th>参考域名占比</th>
-    <th>总连接数</th><th>总流量 / 日峰值</th>
+    <th>总连接数</th><th>审计总流量 / 日峰值</th>
     ${dates.map(day => `<th>${day}</th>`).join('')}
   </tr>`;
   $('regularBody').innerHTML = result.items.slice(start, start + regular.pageSize).map((u, i) => {
