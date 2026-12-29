@@ -4,6 +4,7 @@
 //! Every user-supplied filter value is bound via ClickHouse HTTP query parameters
 //! (`param_<name>=...` + `{name:Type}`) — never interpolated into SQL text.
 
+use std::collections::HashMap;
 use std::net::IpAddr;
 
 use anyhow::{bail, Context, Result};
@@ -14,11 +15,12 @@ use tracing::info;
 
 use crate::anomaly::AlertSummary;
 use crate::config::ClickHouseConfig;
+use crate::risk::{level_for, risk_score, rule_label};
 
 #[derive(Clone)]
 pub struct ClickHouseClient {
     http: reqwest::Client,
-    cfg: ClickHouseConfig,
+    pub(crate) cfg: ClickHouseConfig,
 }
 
 const PUBLIC_DNS_HOST_SQL: &str = "'8.8.8.8','8.8.4.4','1.1.1.1','1.0.0.1','9.9.9.9','149.112.112.112','208.67.222.222','208.67.220.220','223.5.5.5','223.6.6.6','119.29.29.29','114.114.114.114','2001:4860:4860::8888','2001:4860:4860::8844','2606:4700:4700::1111','2606:4700:4700::1001','dns.google','dns.google.com','cloudflare-dns.com','one.one.one.one','dns.quad9.net','doh.pub','dns.alidns.com'";
@@ -157,8 +159,25 @@ pub struct DashboardOverview {
     pub total_up: u64,
     pub total_down: u64,
     pub active_users: u64,
+    #[serde(flatten)]
+    pub alerts: AlertTotals,
+}
+
+#[derive(Debug, Default, Serialize)]
+pub struct AlertTotals {
+    pub alerted_users: usize,
     pub high_risk_users: usize,
+    pub medium_risk_users: usize,
     pub alert_count: u64,
+    pub unscored_alert_count: u64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct DashboardAlert {
+    #[serde(flatten)]
+    pub alert: AlertSummary,
+    pub rule_label: &'static str,
+    pub unscored: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -167,7 +186,8 @@ pub struct DashboardResponse {
     pub hourly_series: Vec<HourlyPoint>,
     pub suspicious_users: Vec<SuspiciousUser>,
     pub top_targets: Vec<TopTargetItem>,
-    pub recent_anomalies: Vec<AlertSummary>,
+    pub recent_anomalies: Vec<DashboardAlert>,
+    pub recent_from_cache: bool,
     pub sites: Vec<String>,
 }
 
@@ -186,9 +206,81 @@ struct UserAlertAgg {
     site: String,
     uid: u32,
     alert_count: u64,
-    rules: Vec<String>,
+    rule: String,
+    signal_windows: u64,
     last_alert_ms: i64,
     sample_detail: String,
+}
+
+impl UserAlertAgg {
+    fn score(&self) -> u32 {
+        risk_score([(self.rule.as_str(), self.signal_windows)])
+    }
+}
+
+/// One row per (site, uid, rule). Count all accounts before applying the display
+/// limit, keeping multiple sites with the same numerical uid strictly separate.
+fn rank_accounts(rows: Vec<UserAlertAgg>) -> (AlertTotals, Vec<SuspiciousUser>) {
+    let mut totals = AlertTotals::default();
+    let mut by_user = HashMap::new();
+    for row in rows {
+        totals.alert_count += row.alert_count;
+        if row.score() == 0 {
+            totals.unscored_alert_count += row.alert_count;
+        }
+        by_user
+            .entry((row.site.clone(), row.uid))
+            .or_insert_with(Vec::new)
+            .push(row);
+    }
+    totals.alerted_users = by_user.len();
+    let mut users = Vec::with_capacity(by_user.len());
+    for ((site, uid), mut signals) in by_user {
+        // Display the strongest evidence first, even if a later signal was low priority.
+        signals.sort_by_key(|s| std::cmp::Reverse((s.score(), s.last_alert_ms)));
+        let risk_score = risk_score(signals.iter().map(|s| (s.rule.as_str(), s.signal_windows)));
+        let risk_level = level_for(risk_score);
+        match risk_level {
+            "high" => totals.high_risk_users += 1,
+            "medium" => totals.medium_risk_users += 1,
+            _ => {}
+        }
+        let reasons = signals
+            .iter()
+            .map(|s| {
+                let label = rule_label(&s.rule);
+                if s.score() > 0 {
+                    format!("{label} · {} 个时段", s.signal_windows)
+                } else {
+                    label.to_owned()
+                }
+            })
+            .collect();
+        users.push(SuspiciousUser {
+            site,
+            uid,
+            risk_level,
+            risk_score,
+            reasons,
+            alert_count: signals.iter().map(|s| s.alert_count).sum(),
+            last_alert_ms: signals.iter().map(|s| s.last_alert_ms).max(),
+            sample_detail: std::mem::take(&mut signals[0].sample_detail),
+            rows: 0,
+            conns: 0,
+            up: 0,
+            down: 0,
+            up_ratio: 0.0,
+        });
+    }
+    users.sort_unstable_by(|a, b| {
+        b.risk_score
+            .cmp(&a.risk_score)
+            .then(b.last_alert_ms.cmp(&a.last_alert_ms))
+            .then(a.site.cmp(&b.site))
+            .then(a.uid.cmp(&b.uid))
+    });
+    users.truncate(30);
+    (totals, users)
 }
 
 #[derive(Debug, Deserialize)]
@@ -359,7 +451,7 @@ impl ClickHouseClient {
         Ok(())
     }
 
-    async fn query_rows<T: DeserializeOwned>(
+    pub(crate) async fn query_rows<T: DeserializeOwned>(
         &self,
         sql: &str,
         params: &[(String, String)],
@@ -683,11 +775,23 @@ impl ClickHouseClient {
         site: Option<&str>,
         limit: u32,
     ) -> Result<Vec<AlertSummary>> {
+        self.query_anomalies_at(hours, site, limit, now_unix_ms())
+            .await
+    }
+
+    async fn query_anomalies_at(
+        &self,
+        hours: u32,
+        site: Option<&str>,
+        limit: u32,
+        end_ms: i64,
+    ) -> Result<Vec<AlertSummary>> {
         let db = &self.cfg.database;
         let hours = hours.clamp(1, 24 * 30);
         let limit = limit.clamp(1, 500);
         let mut params = vec![
             ("hours".into(), hours.to_string()),
+            ("end_ms".into(), end_ms.to_string()),
             ("limit".into(), limit.to_string()),
         ];
         let site_cond = if let Some(s) = site.map(str::trim).filter(|s| !s.is_empty()) {
@@ -711,7 +815,8 @@ impl ClickHouseClient {
                 t.window_sec,
                 t.detail
              FROM {db}.anomalies AS t
-             WHERE t.detected_at >= now64(3) - INTERVAL {{hours:UInt32}} HOUR{site_cond}
+             WHERE t.detected_at >= fromUnixTimestamp64Milli({{end_ms:Int64}}) - INTERVAL {{hours:UInt32}} HOUR
+               AND t.detected_at <= fromUnixTimestamp64Milli({{end_ms:Int64}}){site_cond}
              ORDER BY t.detected_at DESC
              LIMIT {{limit:UInt32}}"
         );
@@ -728,6 +833,7 @@ impl ClickHouseClient {
     ) -> Result<DashboardResponse> {
         let db = &self.cfg.database;
         let hours = hours.clamp(1, 24 * 30);
+        let end_ms = now_unix_ms();
         let mut params = vec![("hours".into(), hours.to_string())];
         let site_cond = if let Some(s) = site.map(str::trim).filter(|s| !s.is_empty()) {
             params.push(("site".into(), s.to_string()));
@@ -758,19 +864,21 @@ impl ClickHouseClient {
              GROUP BY hour
              ORDER BY hour ASC"
         );
+        let mut alert_params = params.clone();
+        alert_params.push(("end_ms".into(), end_ms.to_string()));
         let user_alerts_sql = format!(
             "SELECT
-                site,
-                uid,
+                t.site,
+                t.uid,
+                toString(t.rule) AS rule,
                 count() AS alert_count,
-                groupUniqArray(8)(toString(rule)) AS rules,
-                toUnixTimestamp64Milli(max(detected_at)) AS last_alert_ms,
-                argMax(detail, detected_at) AS sample_detail
-             FROM {db}.anomalies
-             WHERE detected_at >= now64(3) - INTERVAL {{hours:UInt32}} HOUR{site_cond}
-             GROUP BY site, uid
-             ORDER BY alert_count DESC, last_alert_ms DESC
-             LIMIT 50"
+                uniqExact(intDiv(toUnixTimestamp64Milli(t.detected_at), greatest(toInt64(t.window_sec), 1) * 1000)) AS signal_windows,
+                toUnixTimestamp64Milli(max(t.detected_at)) AS last_alert_ms,
+                argMax(t.detail, t.detected_at) AS sample_detail
+             FROM {db}.anomalies AS t
+             WHERE t.detected_at >= fromUnixTimestamp64Milli({{end_ms:Int64}}) - INTERVAL {{hours:UInt32}} HOUR
+               AND t.detected_at <= fromUnixTimestamp64Milli({{end_ms:Int64}}){site_cond}
+             GROUP BY t.site, t.uid, t.rule"
         );
         let top_targets_sql = format!(
             "SELECT
@@ -793,107 +901,76 @@ impl ClickHouseClient {
         let (ov_rows, hourly_series, user_alerts, top_targets, db_anomalies, sites) = tokio::try_join!(
             self.query_rows::<OverviewRow>(&overview_sql, &params),
             self.query_rows::<HourlyPoint>(&series_sql, &params),
-            self.query_rows::<UserAlertAgg>(&user_alerts_sql, &params),
+            self.query_rows::<UserAlertAgg>(&user_alerts_sql, &alert_params),
             self.query_rows::<TopTargetItem>(&top_targets_sql, &params),
-            self.query_anomalies(hours, site, 50),
+            self.query_anomalies_at(hours, site, 50, end_ms),
             async { Ok(self.list_sites().await) }
         )?;
 
-        // Enrich only alerted users with exact traffic stats from user_hourly (zero blind guesses).
-        let hourly_by_user: std::collections::HashMap<(String, u32), UserHourlyAgg> =
-            if user_alerts.is_empty() {
-                std::collections::HashMap::new()
-            } else {
-                let uid_list = user_alerts
-                    .iter()
-                    .map(|a| a.uid.to_string())
-                    .collect::<Vec<_>>()
-                    .join(",");
-                let alert_users_sql = format!(
-                    "SELECT
-                        site,
-                        uid,
-                        toUInt64(sum(rows)) AS rows,
-                        toUInt64(sum(conns)) AS conns,
-                        toUInt64(sum(up)) AS up,
-                        toUInt64(sum(down)) AS down
-                     FROM {db}.user_hourly
-                     WHERE hour >= toStartOfHour(now() - INTERVAL {{hours:UInt32}} HOUR){site_cond}
-                       AND uid IN ({uid_list})
-                     GROUP BY site, uid"
-                );
-                self.query_rows::<UserHourlyAgg>(&alert_users_sql, &params)
-                    .await
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(|u| ((u.site.clone(), u.uid), u))
-                    .collect()
-            };
-
-        let mut suspicious_users: Vec<SuspiciousUser> = Vec::with_capacity(user_alerts.len());
-        for a in user_alerts {
-            let stats = hourly_by_user.get(&(a.site.clone(), a.uid));
-            let (rows, conns, up, down) = stats
-                .map(|s| (s.rows, s.conns, s.up, s.down))
-                .unwrap_or((0, 0, 0, 0));
-            let total = up.saturating_add(down);
-            let up_ratio = if total > 0 {
-                (((up as f64) / (total as f64)) * 1000.0).round() / 1000.0
-            } else {
-                0.0
-            };
-            let mut reasons: Vec<String> = Vec::new();
-            for r in &a.rules {
-                let label = match r.as_str() {
-                    "cc_flood" => "CC 攻击告警",
-                    "port_scan" => "TCP 端口扫描告警",
-                    "up_spike" => "异常发包告警",
-                    other => other,
-                };
-                if !reasons.iter().any(|x| x == label) {
-                    reasons.push(label.to_string());
+        let (alerts, mut suspicious_users) = rank_accounts(user_alerts);
+        // Restrict the hourly lookup to the displayed rows only. A missing traffic
+        // rollup cannot change the score or the total number of alerted users.
+        if !suspicious_users.is_empty() {
+            let uid_list = suspicious_users
+                .iter()
+                .map(|u| u.uid.to_string())
+                .collect::<Vec<_>>()
+                .join(",");
+            let alert_users_sql = format!(
+                "SELECT
+                    site,
+                    uid,
+                    toUInt64(sum(rows)) AS rows,
+                    toUInt64(sum(conns)) AS conns,
+                    toUInt64(sum(up)) AS up,
+                    toUInt64(sum(down)) AS down
+                 FROM {db}.user_hourly
+                 WHERE hour >= toStartOfHour(now() - INTERVAL {{hours:UInt32}} HOUR){site_cond}
+                   AND uid IN ({uid_list})
+                 GROUP BY site, uid"
+            );
+            let hourly = self
+                .query_rows::<UserHourlyAgg>(&alert_users_sql, &params)
+                .await
+                .unwrap_or_default();
+            let by_user: HashMap<_, _> = hourly
+                .iter()
+                .map(|u| ((u.site.as_str(), u.uid), u))
+                .collect();
+            for user in &mut suspicious_users {
+                if let Some(stats) = by_user.get(&(user.site.as_str(), user.uid)) {
+                    user.rows = stats.rows;
+                    user.conns = stats.conns;
+                    user.up = stats.up;
+                    user.down = stats.down;
+                    let total = user.up.saturating_add(user.down);
+                    if total > 0 {
+                        user.up_ratio = ((user.up as f64 / total as f64) * 1000.0).round() / 1000.0;
+                    }
                 }
             }
-            let risk_score = 70u32.saturating_add(a.alert_count.min(30) as u32);
-            suspicious_users.push(SuspiciousUser {
-                site: a.site,
-                uid: a.uid,
-                risk_level: level_for(risk_score),
-                risk_score,
-                reasons,
-                alert_count: a.alert_count,
-                conns,
-                rows,
-                up,
-                down,
-                up_ratio,
-                last_alert_ms: Some(a.last_alert_ms),
-                sample_detail: a.sample_detail,
-            });
         }
 
-        suspicious_users.sort_by(|a, b| {
-            b.alert_count
-                .cmp(&a.alert_count)
-                .then(b.last_alert_ms.cmp(&a.last_alert_ms))
-        });
-        suspicious_users.truncate(30);
-
-        let high_risk_users = suspicious_users
-            .iter()
-            .filter(|u| u.risk_level == "high")
-            .count();
-
-        let recent_anomalies = if !db_anomalies.is_empty() {
-            db_anomalies
-        } else {
+        // Cached samples can precede a database flush. Keep them separate from
+        // persisted counts and never show stale entries for an empty time range.
+        let recent_from_cache = db_anomalies.is_empty();
+        let recent_anomalies = if recent_from_cache {
             live_recent
-                .into_iter()
-                .filter(|a| site.is_none_or(|s| s.trim().is_empty() || a.site == s.trim()))
-                .take(50)
-                .collect()
+        } else {
+            db_anomalies
         };
-        let alert_count = recent_anomalies.len() as u64;
+        let start_ms = end_ms - i64::from(hours) * 3_600_000;
+        let recent_anomalies: Vec<_> = recent_anomalies
+            .into_iter()
+            .filter(|a| (start_ms..=end_ms).contains(&a.detected_at_ms))
+            .filter(|a| site.is_none_or(|s| s.trim().is_empty() || a.site == s.trim()))
+            .take(50)
+            .map(|alert| DashboardAlert {
+                rule_label: rule_label(&alert.rule),
+                unscored: risk_score([(alert.rule.as_str(), 1)]) == 0,
+                alert,
+            })
+            .collect();
 
         let ov = ov_rows.into_iter().next().unwrap_or(OverviewRow {
             total_rows: 0,
@@ -911,25 +988,15 @@ impl ClickHouseClient {
                 total_up: ov.total_up,
                 total_down: ov.total_down,
                 active_users: ov.active_users,
-                high_risk_users,
-                alert_count,
+                alerts,
             },
             hourly_series,
             suspicious_users,
             top_targets,
+            recent_from_cache: recent_from_cache && !recent_anomalies.is_empty(),
             recent_anomalies,
             sites,
         })
-    }
-}
-
-fn level_for(score: u32) -> &'static str {
-    if score >= 70 {
-        "high"
-    } else if score >= 35 {
-        "medium"
-    } else {
-        "watch"
     }
 }
 
@@ -986,5 +1053,135 @@ fn csv_escape(s: &str) -> String {
         format!("\"{}\"", s.replace('"', "\"\""))
     } else {
         s.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn signal(site: &str, uid: u32, rule: &str, count: u64, windows: u64) -> UserAlertAgg {
+        UserAlertAgg {
+            site: site.to_string(),
+            uid,
+            rule: rule.to_string(),
+            alert_count: count,
+            signal_windows: windows,
+            last_alert_ms: count as i64 * 60_000,
+            sample_detail: format!("sample for {rule}"),
+        }
+    }
+
+    #[test]
+    fn risk_isolated_by_site_and_based_on_distinct_windows() {
+        let (totals, users) = rank_accounts(vec![
+            signal("a", 1, "cc_burst", 200, 1),
+            signal("a", 1, "up_spike", 400, 50),
+            signal("b", 1, "scan_host", 2, 2),
+            signal("a", 2, "probe_watch", 228, 228),
+            signal("b", 2, "port_scan", 1000, 1000),
+        ]);
+        assert_eq!(totals.alerted_users, 4);
+        assert_eq!(totals.medium_risk_users, 1);
+        assert_eq!(totals.high_risk_users, 1);
+        assert_eq!(totals.alert_count, 1830);
+        assert_eq!(totals.unscored_alert_count, 1400);
+        assert_eq!(users[0].site, "b");
+        assert_eq!(users[0].risk_level, "high");
+        assert_eq!(users[1].site, "a");
+        assert_eq!(users[1].risk_level, "medium");
+        assert_eq!(users[1].alert_count, 600);
+        assert_eq!(users[1].sample_detail, "sample for cc_burst");
+        assert_eq!(users[2].risk_level, "watch");
+        assert_eq!(users[3].risk_score, 0);
+    }
+
+    #[test]
+    fn totals_are_computed_before_display_limits() {
+        let mut rows: Vec<_> = (0..75)
+            .map(|id| signal("a", id, "scan_sweep", 6, 6))
+            .collect();
+        rows.push(signal("b", 0, "up_spike", 38, 38));
+        let (totals, users) = rank_accounts(rows);
+        assert_eq!(users.len(), 30);
+        assert_eq!(totals.alerted_users, 76);
+        assert_eq!(totals.high_risk_users, 75);
+        assert_eq!(totals.alert_count, 488);
+        assert_eq!(totals.unscored_alert_count, 38);
+        assert!(users.iter().all(|u| u.risk_level == "high"));
+    }
+
+    #[tokio::test]
+    async fn dashboard_limits_only_samples_and_excludes_stale_cache() {
+        use axum::{Router, extract::Query, routing::post};
+        use serde_json::json;
+        use tokio::net::TcpListener;
+
+        async fn reply(Query(params): Query<HashMap<String, String>>, sql: String) -> String {
+            if sql.contains(".anomalies") {
+                assert_eq!(params["param_hours"], "24");
+                assert_eq!(params["param_site"], "demo");
+                assert!(params.contains_key("param_end_ms"));
+                if sql.contains("AS signal_windows") {
+                    assert!(sql.contains("GROUP BY t.site, t.uid, t.rule"));
+                    assert!(!sql.contains("LIMIT"));
+                    return json!({
+                        "site": "demo", "uid": 42, "rule": "cc_flood", "alert_count": 228,
+                        "signal_windows": 100, "last_alert_ms": now_unix_ms(), "sample_detail": "old"
+                    }).to_string();
+                }
+                assert!(sql.contains("LIMIT"));
+            } else if sql.contains("uid IN (42)") {
+                return json!({
+                    "site": "demo", "uid": 42, "rows": 8, "conns": 13, "up": 7, "down": 3
+                })
+                .to_string();
+            }
+            String::new()
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cfg = ClickHouseConfig {
+            url: format!("http://{}", listener.local_addr().unwrap()),
+            ..Default::default()
+        };
+        let server = tokio::spawn(async move {
+            axum::serve(listener, Router::new().route("/", post(reply)))
+                .await
+                .unwrap();
+        });
+        let client = ClickHouseClient::new(reqwest::Client::new(), cfg);
+        let cached = |site: &str, detected_at_ms: i64| AlertSummary {
+            detected_at_ms,
+            rule: "probe_watch".to_owned(),
+            site: site.to_owned(),
+            node_id: 1,
+            uid: 42,
+            client_ip: String::new(),
+            target_ip: String::new(),
+            host: String::new(),
+            port: 0,
+            metric_val: 1,
+            window_sec: 60,
+            detail: "cached".to_owned(),
+        };
+        let live = vec![
+            cached("demo", 0),
+            cached("other", now_unix_ms()),
+            cached("demo", now_unix_ms()),
+        ];
+        let result = client
+            .query_dashboard(24, Some("demo"), live)
+            .await
+            .unwrap();
+        server.abort();
+        let js = serde_json::to_value(result).unwrap();
+        assert_eq!(js["overview"]["alert_count"], 228);
+        assert_eq!(js["overview"]["high_risk_users"], 0);
+        assert_eq!(js["overview"]["alerted_users"], 1);
+        assert_eq!(js["suspicious_users"][0]["up_ratio"], 0.7);
+        assert_eq!(js["recent_from_cache"], true);
+        assert_eq!(js["recent_anomalies"].as_array().unwrap().len(), 1);
+        assert_eq!(js["recent_anomalies"][0]["rule"], "probe_watch");
     }
 }

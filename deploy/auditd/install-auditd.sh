@@ -85,7 +85,7 @@ if [[ ! -f "${INSTALL_DIR}/auditd.json" ]]; then
     "Enable": true,
     "WindowSec": 60,
     "CooldownSec": 300,
-    "CcConnThreshold": 2000,
+    "CcConnThreshold": 3000,
     "ScanTargetThreshold": 300,
     "UpSpikeBytes": 536870912,
     "WebhookUrl": "",

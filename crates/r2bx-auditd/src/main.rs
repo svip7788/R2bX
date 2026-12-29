@@ -3,6 +3,9 @@ mod auth;
 mod clickhouse;
 mod config;
 mod ingest;
+mod regular;
+mod replay;
+mod risk;
 mod rowbinary;
 mod server;
 mod wal;
@@ -62,6 +65,8 @@ enum Commands {
         #[arg(short = 'c', long = "config", default_value = "/etc/r2bx-auditd/auditd.json")]
         config: PathBuf,
     },
+    /// Evaluate historical access rows offline, without sending alerts or changing the database
+    Replay(replay::Options),
     /// Show version
     Version,
 }
@@ -95,6 +100,7 @@ async fn main() -> Result<()> {
             let ch = ClickHouseClient::new(http, cfg.clickhouse);
             ch.init_schema().await
         }
+        Commands::Replay(options) => replay::run(options),
         Commands::Serve { config } => run_serve(config).await,
     }
 }
@@ -147,6 +153,8 @@ async fn run_serve(config_path: PathBuf) -> Result<()> {
 
     let listen_addr = cfg.listen.clone();
     let state = Arc::new(AppState {
+        accepted: Default::default(),
+        regular: Default::default(),
         auth: AuthGuard::from_config(&cfg),
         ch,
         cfg,

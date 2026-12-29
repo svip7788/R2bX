@@ -106,6 +106,7 @@ mod tests {
     #[test]
     fn rowbinary_layout_matches_clickhouse_types() {
         let rec = AuditRecord {
+            kind: r2bx_common::audit_proto::RecordKind::Legacy,
             started_at_ms: 1_700_000_000_123,
             duration_ms: 42,
             site: Arc::from("https://a.test"),
