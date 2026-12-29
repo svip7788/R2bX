@@ -51,6 +51,7 @@ struct Day {
 #[derive(Serialize, Clone)]
 struct Candidate {
     site: String,
+    same_uid_other_site: bool,
     uid: u32,
     pattern: &'static str,
     regularity: String,
@@ -82,12 +83,6 @@ struct Snapshot {
 }
 
 #[derive(Deserialize)]
-struct Conflict {
-    site: String,
-    uid: u32,
-}
-
-#[derive(Deserialize)]
 struct Usage {
     site: String,
     uid: u32,
@@ -104,45 +99,6 @@ fn candidate_ids(items: &[Candidate]) -> String {
         .map(|u| u.uid.to_string())
         .collect::<Vec<_>>()
         .join(",")
-}
-
-// Different panel URLs can serve the same account. A UID alone is not unique
-// across panels. If the same UID and client IP occur under several URLs, withhold
-// those candidates instead of assuming that the accounts can safely be merged.
-async fn exclude_conflicts(
-    ch: &ClickHouseClient,
-    items: &mut Vec<Candidate>,
-    start_ms: i64,
-    now: i64,
-) -> Result<()> {
-    if items.is_empty() {
-        return Ok(());
-    }
-    let sql = format!(
-        "SELECT DISTINCT uid, arrayJoin(sites) AS site FROM
-            (SELECT uid, client_ip, groupUniqArray(site) AS sites
-             FROM {}.access_logs
-             PREWHERE uid IN ({})
-             WHERE started_at >= fromUnixTimestamp64Milli({{start_ms:Int64}})
-               AND started_at <= fromUnixTimestamp64Milli({{now_ms:Int64}})
-               AND client_ip != toIPv6('::') AND client_ip != toIPv6('0.0.0.0')
-             GROUP BY uid, client_ip HAVING length(sites) > 1)
-         SETTINGS max_threads=8",
-        ch.cfg.database,
-        candidate_ids(items)
-    );
-    let params = [
-        ("start_ms".into(), start_ms.to_string()),
-        ("now_ms".into(), now.to_string()),
-    ];
-    let conflicts = ch.query_rows::<Conflict>(&sql, &params).await?;
-    remove_conflicts(items, &conflicts);
-    Ok(())
-}
-
-fn remove_conflicts(items: &mut Vec<Candidate>, conflicts: &[Conflict]) {
-    let blocked: BTreeSet<_> = conflicts.iter().map(|c| (c.site.as_str(), c.uid)).collect();
-    items.retain(|u| !blocked.contains(&(u.site.as_str(), u.uid)));
 }
 
 // Recheck the small set of matches even on cache hits. A late session can
@@ -181,13 +137,18 @@ async fn recheck_usage(
 
 fn retain_verified(items: &mut Vec<Candidate>, usage: &[Usage], cap: u64) {
     let mut accounts = BTreeMap::new();
+    // A UID may be reused by independent panels. Flag this for the admin,
+    // but never count another site's usage or IP against this account.
+    let mut sites: BTreeMap<u32, BTreeSet<&str>> = BTreeMap::new();
     for row in usage {
+        sites.entry(row.uid).or_default().insert(&row.site);
         accounts
             .entry((row.site.as_str(), row.uid))
             .or_insert_with(Vec::new)
             .push(row);
     }
-    items.retain(|u| {
+    items.retain_mut(|u| {
+        u.same_uid_other_site = sites.get(&u.uid).is_some_and(|s| s.len() > 1);
         let Some(days) = accounts.get(&(u.site.as_str(), u.uid)) else {
             return false;
         };
@@ -282,10 +243,7 @@ impl Cache {
                 // Discard partial days (e.g. access_logs has shorter retention
                 // than user_hourly). A missing day disqualifies the account.
                 let rows = ch.query_rows::<Observation>(&sql, &params).await?;
-                let mut items = classify(rows, &coverage, days);
-                // Check every site before applying the requested display filter.
-                exclude_conflicts(ch, &mut items, start_ms, now).await?;
-                items
+                classify(rows, &coverage, days)
             } else {
                 Vec::new()
             };
@@ -359,6 +317,7 @@ fn classify(rows: Vec<Observation>, coverage: &[Coverage], days: u8) -> Vec<Cand
             .count();
         result.push(Candidate {
             site,
+            same_uid_other_site: false,
             uid,
             pattern,
             regularity,
@@ -511,26 +470,38 @@ mod tests {
     }
 
     #[test]
-    fn conflicts_only_withhold_the_involved_site_and_uid() {
-        let mut items = vec![
-            candidate(),
-            Candidate {
-                site: "other".into(),
-                ..candidate()
-            },
-            Candidate {
-                uid: 11,
-                ..candidate()
-            },
-        ];
-        let collision = Conflict {
-            site: "one".into(),
-            uid: 10,
+    fn identical_uids_on_independent_sites_are_flagged_but_never_combined() {
+        let small = candidate();
+        let large = Candidate {
+            site: "other".into(),
+            ..small.clone()
         };
-        remove_conflicts(&mut items, &[collision]);
-        assert_eq!(items.len(), 2);
-        assert_eq!(items[0].site, "other");
-        assert_eq!(items[1].uid, 11);
+        let mut items = vec![small, large];
+        let mut usage = Vec::new();
+        for item in &items {
+            for d in &item.daily {
+                usage.push(Usage {
+                    site: item.site.clone(),
+                    uid: item.uid,
+                    day: d.day.clone(),
+                    bytes: if item.site == "one" {
+                        d.bytes
+                    } else {
+                        22 * 1024 * MIB
+                    },
+                    connections: d.connections,
+                    today: 0,
+                });
+            }
+        }
+        retain_verified(&mut items, &usage, 10 * MIB);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].site, "one");
+        assert_eq!(items[0].total_bytes, 1536);
+        assert!(items[0].same_uid_other_site);
+        usage.retain(|r| r.site == "one");
+        retain_verified(&mut items, &usage, 10 * MIB);
+        assert!(!items[0].same_uid_other_site);
     }
 
     #[test]
