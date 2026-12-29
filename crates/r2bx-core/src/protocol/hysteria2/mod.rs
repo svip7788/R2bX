@@ -548,9 +548,11 @@ async fn handle_tcp_stream(
     if !cfg.disable_sniffing && !initial.is_empty() {
         if let Some(sniff) = sniff_tcp(&initial) {
             proto = sniff.protocol;
-            if sniff.protocol == "bittorrent" && !cfg.limiter.allow_bt() {
+            if let Some(bt) = sniff.bt
+                && !cfg.limiter.allow_bt()
+            {
                 cfg.limiter
-                    .ban_bittorrent(user.uid, &client_ip_str, &dest.to_string());
+                    .ban_bittorrent(user.uid, &client_ip_str, &dest.to_string(), bt);
                 let _ = send.finish();
                 return;
             }

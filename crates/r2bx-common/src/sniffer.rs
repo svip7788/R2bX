@@ -15,13 +15,48 @@ use rustc_hash::FxHashMap;
 
 pub const BITTORRENT: &str = "bittorrent";
 
+/// Which signature identified the BitTorrent traffic. Reported to the panel with the
+/// ban, so a user's "BT limited" complaint can be traced to what triggered it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BtSignature {
+    /// TCP peer handshake (BEP 3).
+    PeerHandshake,
+    /// Plaintext HTTP tracker announce/scrape (BEP 3 / BEP 48).
+    HttpTracker,
+    /// Mainline DHT query or response (BEP 5).
+    Dht,
+    /// UDP tracker connect (BEP 15).
+    UdpTracker,
+    /// uTP ST_SYN (BEP 29): the only weak signal, see [`Self::is_weak`].
+    Utp,
+}
+
+impl BtSignature {
+    /// Must be confirmed with [`confirm_utp`] before banning, because a single
+    /// 20-byte datagram can collide with game/VoIP traffic.
+    #[inline]
+    pub fn is_weak(self) -> bool {
+        matches!(self, Self::Utp)
+    }
+
+    /// Violation text shown in the panel.
+    pub fn detail(self) -> &'static str {
+        match self {
+            Self::PeerHandshake => "检测到 BitTorrent 协议：TCP 握手",
+            Self::HttpTracker => "检测到 BitTorrent 协议：HTTP Tracker",
+            Self::Dht => "检测到 BitTorrent 协议：DHT",
+            Self::UdpTracker => "检测到 BitTorrent 协议：UDP Tracker",
+            Self::Utp => "检测到 BitTorrent 协议：uTP（1 分钟内 3 次）",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SniffResult {
     pub protocol: &'static str,
     pub domain: Option<String>,
-    /// Weak BitTorrent signal (uTP SYN): must be confirmed with [`confirm_utp`]
-    /// before banning, because a single 20-byte datagram can collide with game/VoIP traffic.
-    pub weak_bt: bool,
+    /// Set exactly when `protocol` is [`BITTORRENT`].
+    pub bt: Option<BtSignature>,
     /// The TLS ClientHello carries an `encrypted_client_hello` (`0xfe0d`) extension.
     /// On the wire GREASE ECH (sent by Chrome/Firefox on every handshake without an
     /// ECH config: `domain` is the real name) cannot be told from real ECH (`domain`
@@ -35,11 +70,11 @@ impl SniffResult {
         self.protocol == BITTORRENT
     }
 
-    fn bittorrent(domain: Option<String>, weak_bt: bool) -> Self {
+    fn bittorrent(domain: Option<String>, bt: BtSignature) -> Self {
         Self {
             protocol: BITTORRENT,
             domain,
-            weak_bt,
+            bt: Some(bt),
             ech: false,
         }
     }
@@ -80,16 +115,16 @@ pub fn sniff_tcp(data: &[u8]) -> Option<SniffResult> {
         return None;
     }
     if is_http_tracker_request(data) {
-        return Some(SniffResult::bittorrent(sniff_http_host(data), false));
+        return Some(SniffResult::bittorrent(sniff_http_host(data), BtSignature::HttpTracker));
     }
     if is_bittorrent_tcp(data) {
-        return Some(SniffResult::bittorrent(None, false));
+        return Some(SniffResult::bittorrent(None, BtSignature::PeerHandshake));
     }
     if let Some((sni, is_ech)) = sniff_tls_sni_info(data) {
         return Some(SniffResult {
             protocol: "tls",
             domain: sni,
-            weak_bt: false,
+            bt: None,
             ech: is_ech,
         });
     }
@@ -97,7 +132,7 @@ pub fn sniff_tcp(data: &[u8]) -> Option<SniffResult> {
         return Some(SniffResult {
             protocol: "http",
             domain: Some(host),
-            weak_bt: false,
+            bt: None,
             ech: false,
         });
     }
@@ -105,13 +140,16 @@ pub fn sniff_tcp(data: &[u8]) -> Option<SniffResult> {
 }
 
 /// Sniff a UDP datagram for BitTorrent: DHT and UDP tracker connect (strong, they stay
-/// plaintext under MSE/PE) and uTP ST_SYN (weak, `weak_bt = true`).
+/// plaintext under MSE/PE) and uTP ST_SYN (weak, see [`BtSignature::is_weak`]).
 pub fn sniff_udp(data: &[u8]) -> Option<SniffResult> {
-    if is_dht_message(data) || is_udp_tracker_connect(data) {
-        return Some(SniffResult::bittorrent(None, false));
+    if is_dht_message(data) {
+        return Some(SniffResult::bittorrent(None, BtSignature::Dht));
+    }
+    if is_udp_tracker_connect(data) {
+        return Some(SniffResult::bittorrent(None, BtSignature::UdpTracker));
     }
     if is_utp_syn(data) && is_strict_utp_syn(data) {
-        return Some(SniffResult::bittorrent(None, true));
+        return Some(SniffResult::bittorrent(None, BtSignature::Utp));
     }
     None
 }
@@ -704,14 +742,13 @@ mod tests {
 
         let bt = b"\x13BitTorrent protocol\x00\x00\x00\x00\x00\x00\x00\x00";
         let r = sniff_tcp(bt).unwrap();
-        assert!(r.is_bittorrent());
-        assert!(!r.weak_bt);
+        assert_eq!((r.protocol, r.bt), (BITTORRENT, Some(BtSignature::PeerHandshake)));
     }
 
     const ID: &str = "abcdefghij0123456789";
 
-    fn strong_bt(r: Option<SniffResult>) -> bool {
-        r.is_some_and(|r| r.is_bittorrent() && !r.weak_bt)
+    fn bt(r: Option<SniffResult>) -> Option<BtSignature> {
+        r.filter(SniffResult::is_bittorrent)?.bt
     }
 
     #[test]
@@ -721,7 +758,7 @@ mod tests {
             b"GET /announce?info_hash=%12&peer_id=-TR4050-abcdefghijkl HTTP/1.1\r\nHost: t.example.com:6969\r\n\r\n",
         )
         .unwrap();
-        assert!(r.is_bittorrent() && !r.weak_bt);
+        assert_eq!(bt(Some(r.clone())), Some(BtSignature::HttpTracker));
         assert_eq!(r.domain.as_deref(), Some("t.example.com"));
 
         let r = sniff_tcp(
@@ -731,9 +768,8 @@ mod tests {
         assert!(r.is_bittorrent());
         assert_eq!(r.domain.as_deref(), Some("tracker.example.org"));
 
-        assert!(strong_bt(sniff_tcp(
-            b"GET /scrape?info_hash=%aa%bb HTTP/1.1\r\nHost: t.example.com\r\n\r\n"
-        )));
+        let r = sniff_tcp(b"GET /scrape?info_hash=%aa%bb HTTP/1.1\r\nHost: t.example.com\r\n\r\n");
+        assert_eq!(bt(r), Some(BtSignature::HttpTracker));
     }
 
     #[test]
@@ -761,12 +797,12 @@ mod tests {
     #[test]
     fn dht_messages() {
         let query = format!("d1:ad2:id20:{ID}9:info_hash20:{ID}e1:q9:get_peers1:t2:aa1:y1:qe");
-        assert!(strong_bt(sniff_udp(query.as_bytes())));
+        assert_eq!(bt(sniff_udp(query.as_bytes())), Some(BtSignature::Dht));
         // Non-canonical key order (the old `1:q` window branch could never match).
         let reordered = format!("d1:t2:aa1:y1:q1:q9:get_peers1:ad2:id20:{ID}9:info_hash20:{ID}ee");
-        assert!(strong_bt(sniff_udp(reordered.as_bytes())));
+        assert_eq!(bt(sniff_udp(reordered.as_bytes())), Some(BtSignature::Dht));
         let response = format!("d1:rd2:id20:{ID}5:token8:aoeusnthe1:t2:aa1:y1:re");
-        assert!(strong_bt(sniff_udp(response.as_bytes())));
+        assert_eq!(bt(sniff_udp(response.as_bytes())), Some(BtSignature::Dht));
     }
 
     #[test]
@@ -788,7 +824,7 @@ mod tests {
     #[test]
     fn udp_tracker_connect() {
         let pkt = b"\x00\x00\x04\x17\x27\x10\x19\x80\x00\x00\x00\x00\x12\x34\x56\x78";
-        assert!(strong_bt(sniff_udp(pkt)));
+        assert_eq!(bt(sniff_udp(pkt)), Some(BtSignature::UdpTracker));
         // Announce (action 1) is not a connect; wrong magic; short packet.
         assert!(
             sniff_udp(b"\x00\x00\x04\x17\x27\x10\x19\x80\x00\x00\x00\x01\x12\x34\x56\x78")
@@ -817,13 +853,13 @@ mod tests {
     #[test]
     fn utp_syn_is_weak_bittorrent() {
         let r = sniff_udp(&make_utp_syn(0x0010_0000, 0)).unwrap();
-        assert!(r.is_bittorrent() && r.weak_bt);
+        assert_eq!(bt(Some(r)), Some(BtSignature::Utp));
 
         // uTorrent SYN with an 8-byte extension-bits extension.
         let mut ext = make_utp_syn(0x0010_0000, 0);
         ext[1] = 2;
         ext.extend_from_slice(&[0, 8, 0, 0, 0, 0, 0, 0x10, 0, 0]);
-        assert!(sniff_udp(&ext).is_some_and(|r| r.weak_bt));
+        assert!(bt(sniff_udp(&ext)) == Some(BtSignature::Utp));
     }
 
     #[test]
@@ -860,6 +896,17 @@ mod tests {
         assert!(sniff_udp(&b).is_none());
         // Too short.
         assert!(sniff_udp(&make_utp_syn(0x0010_0000, 0)[..19]).is_none());
+    }
+
+    #[test]
+    fn only_utp_is_weak_and_every_signature_reads_differently() {
+        use BtSignature::*;
+        let all = [PeerHandshake, HttpTracker, Dht, UdpTracker, Utp];
+        assert!(all.iter().all(|s| s.is_weak() == (*s == Utp)));
+        let texts: std::collections::HashSet<_> = all.iter().map(|s| s.detail()).collect();
+        assert_eq!(texts.len(), all.len());
+        // The panel cuts the detail to 64 characters in the ban reason.
+        assert!(texts.iter().all(|t| t.chars().count() <= 64));
     }
 
     #[test]

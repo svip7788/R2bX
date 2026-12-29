@@ -466,9 +466,11 @@ async fn handle_reality_vless(
     if !cfg.disable_sniffing && !initial_plain.is_empty() {
         if let Some(sniff) = sniff_tcp(&initial_plain) {
             proto = sniff.protocol;
-            if sniff.protocol == "bittorrent" && !cfg.limiter.allow_bt() {
+            if let Some(bt) = sniff.bt
+                && !cfg.limiter.allow_bt()
+            {
                 cfg.limiter
-                    .ban_bittorrent(user.uid, &client_ip_str, &req.dest.to_string());
+                    .ban_bittorrent(user.uid, &client_ip_str, &req.dest.to_string(), bt);
                 return Ok(());
             }
             if cfg.limiter.check_protocol_rule(sniff.protocol) {
@@ -1023,9 +1025,11 @@ async fn handle_reality_udp(
             off += 2 + plen;
             // The weak uTP signal only counts on the flow's first datagram.
             let first = std::mem::take(&mut first_pkt);
-            if !cfg.disable_sniffing && udp_bittorrent(&cfg.limiter, user.uid, payload, first) {
+            if !cfg.disable_sniffing
+                && let Some(bt) = udp_bittorrent(&cfg.limiter, user.uid, payload, first)
+            {
                 cfg.limiter
-                    .ban_bittorrent(user.uid, &client_ip_str, &dest.to_string());
+                    .ban_bittorrent(user.uid, &client_ip_str, &dest.to_string(), bt);
                 done.cancel();
                 crate::copy::join_or_abort(down_task, crate::copy::RELAY_TASK_GRACE).await;
                 return Ok(());
@@ -1476,9 +1480,11 @@ where
     if !cfg.disable_sniffing && !initial.is_empty() {
         if let Some(sniff) = sniff_tcp(&initial) {
             proto = sniff.protocol;
-            if sniff.protocol == "bittorrent" && !cfg.limiter.allow_bt() {
+            if let Some(bt) = sniff.bt
+                && !cfg.limiter.allow_bt()
+            {
                 cfg.limiter
-                    .ban_bittorrent(user.uid, &client_ip_str, &req.dest.to_string());
+                    .ban_bittorrent(user.uid, &client_ip_str, &req.dest.to_string(), bt);
                 return Ok(());
             }
             if cfg.limiter.check_protocol_rule(sniff.protocol) {
@@ -1714,9 +1720,11 @@ where
             off += 2 + plen;
             // The weak uTP signal only counts on the flow's first datagram.
             let first = std::mem::take(&mut first_pkt);
-            if !cfg.disable_sniffing && udp_bittorrent(&cfg.limiter, user.uid, payload, first) {
+            if !cfg.disable_sniffing
+                && let Some(bt) = udp_bittorrent(&cfg.limiter, user.uid, payload, first)
+            {
                 cfg.limiter
-                    .ban_bittorrent(user.uid, &client_ip_str, &dest.to_string());
+                    .ban_bittorrent(user.uid, &client_ip_str, &dest.to_string(), bt);
                 done.cancel();
                 crate::copy::join_or_abort(down_task, crate::copy::RELAY_TASK_GRACE).await;
                 return Ok(());

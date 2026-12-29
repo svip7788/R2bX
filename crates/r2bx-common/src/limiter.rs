@@ -15,6 +15,7 @@ use crate::config::LimitConfig;
 use crate::ipwatch::{is_non_public_ip, IpPrefix, IpWatchMonitor};
 use crate::outbound::{parse_outbound, ParsedOutbound};
 use crate::ratelimit::{now_unix, BucketHolder, TokenBucket};
+use crate::sniffer::BtSignature;
 use crate::sshguard::SshGuard;
 use crate::types::{
     DynamicSpeedLimit, IPWatch, NodeRules, OnlineUser, UserEgress, UserInfo, UserTraffic,
@@ -1149,7 +1150,7 @@ impl NodeLimiter {
         n
     }
 
-    pub fn ban_bittorrent(&self, uid: i64, ip: &str, dest: &str) {
+    pub fn ban_bittorrent(&self, uid: i64, ip: &str, dest: &str, signature: BtSignature) {
         let now = now_unix();
         self.bt_banned
             .write()
@@ -1159,7 +1160,7 @@ impl NodeLimiter {
             kind: "bt".to_string(),
             ip: ip.to_string(),
             target: dest.to_string(),
-            detail: "检测到 BitTorrent 协议".to_string(),
+            detail: signature.detail().to_string(),
             at: now,
         });
         self.close_user_conns(uid);

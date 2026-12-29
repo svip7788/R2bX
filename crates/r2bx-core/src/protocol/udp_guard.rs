@@ -9,7 +9,7 @@
 
 use r2bx_common::addr::{Destination, Host};
 use r2bx_common::limiter::NodeLimiter;
-use r2bx_common::sniffer::{confirm_utp, sniff_udp};
+use r2bx_common::sniffer::{BtSignature, confirm_utp, sniff_udp};
 use rustc_hash::FxHashSet;
 
 /// Upper bound on destinations remembered per UDP session. On overflow the set is
@@ -37,8 +37,8 @@ impl SeenDests {
     }
 }
 
-/// True when `payload` must be treated as BitTorrent for `uid` (BT not allowed on
-/// this node). Strong signatures (DHT, UDP tracker) match on any datagram; the weak
+/// The matched signature when `payload` must be treated as BitTorrent for `uid`
+/// (BT not allowed on this node). Strong signatures (DHT, UDP tracker) match on any datagram; the weak
 /// uTP SYN only on the first datagram of a flow and only after [`confirm_utp`]
 /// (3 hits within 1 minute for the same user), as in V2bX-pro.
 pub(crate) fn udp_bittorrent(
@@ -46,14 +46,12 @@ pub(crate) fn udp_bittorrent(
     uid: i64,
     payload: &[u8],
     first_of_flow: bool,
-) -> bool {
+) -> Option<BtSignature> {
     if limiter.allow_bt() {
-        return false;
+        return None;
     }
-    match sniff_udp(payload) {
-        Some(s) if s.is_bittorrent() => !s.weak_bt || (first_of_flow && confirm_utp(uid)),
-        _ => false,
-    }
+    let bt = sniff_udp(payload)?.bt?;
+    (!bt.is_weak() || (first_of_flow && confirm_utp(uid))).then_some(bt)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -91,8 +89,8 @@ pub(crate) fn check_udp_packet(
     payload: &[u8],
 ) -> UdpVerdict {
     let first = seen.first_sight(dest);
-    if sniffing && udp_bittorrent(limiter, uid, payload, first) {
-        limiter.ban_bittorrent(uid, client_ip, &dest.to_string());
+    if sniffing && let Some(bt) = udp_bittorrent(limiter, uid, payload, first) {
+        limiter.ban_bittorrent(uid, client_ip, &dest.to_string(), bt);
         return UdpVerdict::Ban;
     }
     if blocked_quic(dest, allow_quic) {
@@ -208,6 +206,7 @@ mod tests {
         let v = l.drain_violations();
         assert_eq!(v.len(), 1);
         assert_eq!(v[0].kind, "bt");
+        assert_eq!(v[0].detail, BtSignature::UdpTracker.detail());
 
         // Sniffing disabled or BT allowed: forwarded.
         let mut seen = SeenDests::default();
@@ -283,7 +282,9 @@ mod tests {
             ),
             UdpVerdict::Ban
         );
-        assert_eq!(l.drain_violations()[0].kind, "bt");
+        let v = l.drain_violations();
+        assert_eq!(v[0].kind, "bt");
+        assert_eq!(v[0].detail, BtSignature::Utp.detail());
     }
 
     #[test]
