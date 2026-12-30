@@ -590,15 +590,15 @@ async fn handle_reality_vless(
     // Flush initial uplink payload
     if !initial_plain.is_empty() {
         user.add_up(initial_plain.len() as u64);
-        if let Some(bh) = &bucket {
-            bh.wait(initial_plain.len()).await;
+        if !crate::copy::wait_or_stop(bucket.as_deref(), initial_plain.len(), cancel.cancelled()).await {
+            return Ok(());
         }
         tcp_wr.write_all(&initial_plain).await?;
     }
     if !initial_direct_leftover.is_empty() {
         user.add_up(initial_direct_leftover.len() as u64);
-        if let Some(bh) = &bucket {
-            bh.wait(initial_direct_leftover.len()).await;
+        if !crate::copy::wait_or_stop(bucket.as_deref(), initial_direct_leftover.len(), cancel.cancelled()).await {
+            return Ok(());
         }
         tcp_wr.write_all(&initial_direct_leftover).await?;
     }
@@ -719,8 +719,16 @@ async fn handle_reality_vless(
                         up_filter_done = f.packets_remaining <= 0;
                     }
                     up_user.add_up(plain.len() as u64);
-                    if let Some(bh) = &up_bucket {
-                        bh.wait(plain.len()).await;
+                    if !crate::copy::wait_or_stop(up_bucket.as_deref(), plain.len(), async {
+                        tokio::select! {
+                            biased;
+                            _ = up_cancel.cancelled() => {}
+                            _ = up_done.cancelled() => {}
+                        }
+                    })
+                    .await
+                    {
+                        break;
                     }
                     if tcp_wr.write_all(&plain).await.is_err() {
                         up_err_tx.cancel();
@@ -729,8 +737,16 @@ async fn handle_reality_vless(
                 }
                 if !leftover.is_empty() {
                     up_user.add_up(leftover.len() as u64);
-                    if let Some(bh) = &up_bucket {
-                        bh.wait(leftover.len()).await;
+                    if !crate::copy::wait_or_stop(up_bucket.as_deref(), leftover.len(), async {
+                        tokio::select! {
+                            biased;
+                            _ = up_cancel.cancelled() => {}
+                            _ = up_done.cancelled() => {}
+                        }
+                    })
+                    .await
+                    {
+                        break;
                     }
                     if tcp_wr.write_all(&leftover).await.is_err() {
                         up_err_tx.cancel();
@@ -744,8 +760,16 @@ async fn handle_reality_vless(
                     up_filter_done = f.packets_remaining <= 0;
                 }
                 up_user.add_up(n as u64);
-                if let Some(bh) = &up_bucket {
-                    bh.wait(n).await;
+                if !crate::copy::wait_or_stop(up_bucket.as_deref(), n, async {
+                    tokio::select! {
+                        biased;
+                        _ = up_cancel.cancelled() => {}
+                        _ = up_done.cancelled() => {}
+                    }
+                })
+                .await
+                {
+                    break;
                 }
                 if tcp_wr.write_all(&buf[..n]).await.is_err() {
                     up_err_tx.cancel();
@@ -816,8 +840,16 @@ async fn handle_reality_vless(
         };
         act.touch();
         user.add_down(n as u64);
-        if let Some(bh) = &bucket {
-            bh.wait(n).await;
+        if !crate::copy::wait_or_stop(bucket.as_deref(), n, async {
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {}
+                _ = up_err.cancelled() => {}
+            }
+        })
+        .await
+        {
+            break;
         }
 
         if is_vision && padder.is_padding {
@@ -989,8 +1021,16 @@ async fn handle_reality_udp(
             }
             down_user.add_down(pkt.len() as u64);
             crate::live::udp_audit_down(&down_audit, &down_dest, pkt.len() as u64);
-            if let Some(bh) = &down_bucket {
-                bh.wait(pkt.len()).await;
+            if !crate::copy::wait_or_stop(down_bucket.as_deref(), pkt.len(), async {
+                tokio::select! {
+                    biased;
+                    _ = down_cancel.cancelled() => {}
+                    _ = down_done.cancelled() => {}
+                }
+            })
+            .await
+            {
+                break;
             }
             let mut out = Vec::with_capacity(4 + pkt.len());
             if !sent_hdr {
@@ -1045,8 +1085,10 @@ async fn handle_reality_udp(
                 user.live_open("udp", &dest, crate::live::udp_proto(payload), live_out);
             }
             user.add_up(payload.len() as u64);
-            if let Some(bh) = &bucket {
-                bh.wait(payload.len()).await;
+            if !crate::copy::wait_or_stop(bucket.as_deref(), payload.len(), cancel.cancelled()).await {
+                done.cancel();
+                crate::copy::join_or_abort(down_task, crate::copy::RELAY_TASK_GRACE).await;
+                return Ok(());
             }
             if let Some(q) = quic.as_mut() {
                 match q.feed(payload, &dest, &cfg.limiter, &cfg.dial_cfg).await {
@@ -1193,8 +1235,16 @@ async fn handle_reality_xudp(
             }
             down_user.add_down(pkt.len() as u64);
             crate::live::udp_audit_down(&down_audit, &from, pkt.len() as u64);
-            if let Some(bh) = &down_bucket {
-                bh.wait(pkt.len()).await;
+            if !crate::copy::wait_or_stop(down_bucket.as_deref(), pkt.len(), async {
+                tokio::select! {
+                    biased;
+                    _ = &mut cancelled => {}
+                    _ = &mut finished => {}
+                }
+            })
+            .await
+            {
+                break;
             }
             let from_ip = match from.host {
                 Host::Ip(ip) => normalize_ip(ip),
@@ -1340,8 +1390,11 @@ async fn handle_reality_xudp(
                     &payload,
                 );
                 user.add_up(payload.len() as u64);
-                if let Some(bh) = &bucket {
-                    bh.wait(payload.len()).await;
+                if !crate::copy::wait_or_stop(bucket.as_deref(), payload.len(), cancel.cancelled()).await {
+                    done.cancel();
+                    router.shutdown().await;
+                    crate::copy::join_or_abort(down_task, crate::copy::RELAY_TASK_GRACE).await;
+                    return Ok(());
                 }
                 let peer = router
                     .send(
@@ -1571,8 +1624,8 @@ where
     stream.write_all(&VLESS_RESPONSE_HEADER).await?;
     if !initial.is_empty() {
         user.add_up(initial.len() as u64);
-        if let Some(bh) = &bucket {
-            bh.wait(initial.len()).await;
+        if !crate::copy::wait_or_stop(bucket.as_deref(), initial.len(), cancel.cancelled()).await {
+            return Ok(());
         }
         tcp.write_all(&initial).await?;
     }
@@ -1691,8 +1744,16 @@ where
             }
             down_user.add_down(pkt.len() as u64);
             crate::live::udp_audit_down(&down_audit, &down_dest, pkt.len() as u64);
-            if let Some(bh) = &down_bucket {
-                bh.wait(pkt.len()).await;
+            if !crate::copy::wait_or_stop(down_bucket.as_deref(), pkt.len(), async {
+                tokio::select! {
+                    biased;
+                    _ = down_cancel.cancelled() => {}
+                    _ = down_done.cancelled() => {}
+                }
+            })
+            .await
+            {
+                break;
             }
             let mut out = Vec::with_capacity(4 + pkt.len());
             if !sent_hdr {
@@ -1746,8 +1807,10 @@ where
                 user.live_open("udp", &dest, crate::live::udp_proto(payload), live_out);
             }
             user.add_up(payload.len() as u64);
-            if let Some(bh) = &bucket {
-                bh.wait(payload.len()).await;
+            if !crate::copy::wait_or_stop(bucket.as_deref(), payload.len(), cancel.cancelled()).await {
+                done.cancel();
+                crate::copy::join_or_abort(down_task, crate::copy::RELAY_TASK_GRACE).await;
+                return Ok(());
             }
             if let Some(q) = quic.as_mut() {
                 match q.feed(payload, &dest, &cfg.limiter, &cfg.dial_cfg).await {
@@ -1880,8 +1943,16 @@ where
             }
             down_user.add_down(pkt.len() as u64);
             crate::live::udp_audit_down(&down_audit, &from, pkt.len() as u64);
-            if let Some(bh) = &down_bucket {
-                bh.wait(pkt.len()).await;
+            if !crate::copy::wait_or_stop(down_bucket.as_deref(), pkt.len(), async {
+                tokio::select! {
+                    biased;
+                    _ = &mut cancelled => {}
+                    _ = &mut finished => {}
+                }
+            })
+            .await
+            {
+                break;
             }
             let from_ip = match from.host {
                 Host::Ip(ip) => normalize_ip(ip),
@@ -1997,8 +2068,11 @@ where
                     &payload,
                 );
                 user.add_up(payload.len() as u64);
-                if let Some(bh) = &bucket {
-                    bh.wait(payload.len()).await;
+                if !crate::copy::wait_or_stop(bucket.as_deref(), payload.len(), cancel.cancelled()).await {
+                    done.cancel();
+                    router.shutdown().await;
+                    crate::copy::join_or_abort(down_task, crate::copy::RELAY_TASK_GRACE).await;
+                    return Ok(());
                 }
                 let peer = router
                     .send(

@@ -660,8 +660,9 @@ async fn handle_tcp_stream(
     let (tcp_rd, mut tcp_wr) = tcp.into_split();
     if !initial.is_empty() {
         user.add_up(initial.len() as u64);
-        if let Some(bh) = &bucket {
-            bh.wait(initial.len()).await;
+        if !crate::copy::wait_or_stop(bucket.as_deref(), initial.len(), cancel.cancelled()).await {
+            let _ = send.finish();
+            return;
         }
         if tcp_wr.write_all(&initial).await.is_err() {
             let _ = send.finish();
@@ -699,8 +700,16 @@ async fn handle_tcp_stream(
                     }
                     up_act.touch();
                     up_user.add_up(n as u64);
-                    if let Some(bh) = &up_bucket {
-                        bh.wait(n).await;
+                    if !crate::copy::wait_or_stop(up_bucket.as_deref(), n, async {
+                        tokio::select! {
+                            biased;
+                            _ = up_cancel.cancelled() => {}
+                            _ = up_done.cancelled() => {}
+                        }
+                    })
+                    .await
+                    {
+                        break;
                     }
                     if tcp_wr.write_all(&chunk.bytes).await.is_err() {
                         break;
@@ -749,8 +758,17 @@ async fn handle_tcp_stream(
         };
         act.touch();
         user.add_down(n as u64);
-        if let Some(bh) = &bucket {
-            bh.wait(n).await;
+        if !crate::copy::wait_or_stop(bucket.as_deref(), n, async {
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {}
+                _ = up_err.cancelled() => {}
+                _ = &mut stopped => {}
+            }
+        })
+        .await
+        {
+            break;
         }
         // Bounded like the idle timeout: a client that stops granting flow-control
         // credit on this stream while keeping the connection alive would otherwise
@@ -987,8 +1005,16 @@ async fn run_udp_session_worker(
             let n = payload.len();
             down_user.add_down(n as u64);
             crate::live::udp_audit_down(&down_audit, &from, n as u64);
-            if let Some(bh) = &down_bucket {
-                bh.wait(n).await;
+            if !crate::copy::wait_or_stop(down_bucket.as_deref(), n, async {
+                tokio::select! {
+                    biased;
+                    _ = &mut cancelled => {}
+                    _ = &mut finished => {}
+                }
+            })
+            .await
+            {
+                break;
             }
             let pkt_id = next_pkt_id;
             next_pkt_id = next_pkt_id.wrapping_add(1).max(1);
@@ -1063,8 +1089,8 @@ async fn run_udp_session_worker(
         }
         crate::live::open_udp(&user, &cfg.limiter, user_egress.is_some(), &dest, &payload);
         user.add_up(payload.len() as u64);
-        if let Some(bh) = &bucket {
-            bh.wait(payload.len()).await;
+        if !crate::copy::wait_or_stop(bucket.as_deref(), payload.len(), &mut cancelled).await {
+            break;
         }
         let peer = router
             .send(&dest, &payload, &cfg.limiter, &cfg.dial_cfg, &done, &cancel, &act)

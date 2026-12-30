@@ -67,6 +67,23 @@ impl Activity {
     }
 }
 
+/// Wait for `n` bytes from `bucket`, returning `false` if `stop` resolves first.
+#[inline]
+pub(crate) async fn wait_or_stop(
+    bucket: Option<&BucketHolder>,
+    n: usize,
+    stop: impl std::future::Future<Output = ()>,
+) -> bool {
+    let Some(bh) = bucket else {
+        return true;
+    };
+    tokio::select! {
+        biased;
+        _ = stop => false,
+        _ = bh.wait(n) => true,
+    }
+}
+
 /// Copy `rd` → `wr` until EOF, borrowing a pooled buffer only while data is in
 /// hand (idle connections hold no I/O buffer), then half-close `wr`.
 pub(crate) async fn pump_tcp_half<W: AsyncWrite + Unpin>(
@@ -232,8 +249,8 @@ where
 
         act.touch();
         user.add_down(n as u64);
-        if let Some(bh) = &bucket {
-            bh.wait(n).await;
+        if !wait_or_stop(bucket.as_deref(), n, &mut stop).await {
+            return Ok(());
         }
         on_chunk(buf, headroom + n).await?;
     }
@@ -518,6 +535,64 @@ mod tests {
         assert!(!act.is_idle(idle), "8 s since the last touch");
         tokio::time::advance(Duration::from_secs(3)).await;
         assert!(act.is_idle(idle));
+    }
+
+    #[tokio::test]
+    async fn pump_tcp_readable_stops_promptly_while_waiting_on_slow_bucket() {
+        use r2bx_common::ratelimit::{BucketHolder, TokenBucket};
+        use r2bx_common::types::UserInfo;
+        use r2bx_common::user_table::UserSlot;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let sender = tokio::spawn(async move {
+            let mut s = TcpStream::connect(addr).await.unwrap();
+            let _ = s.write_all(&vec![0xab; 16 * 1024]).await;
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+        let (sock, _) = listener.accept().await.unwrap();
+        let (rd, _wr) = sock.into_split();
+
+        // 8 bps = 1 B/s; waiting for 16 KiB takes hours unless stop interrupts bh.wait.
+        let slow = TokenBucket::from_mbps(1, 0).unwrap();
+        slow.take(10_000_000); // exhaust burst + queue 80 s of debt
+        let bucket = Arc::new(BucketHolder::new(Some(slow), None));
+        let user = Arc::new(UserSlot::new(&UserInfo {
+            id: 1,
+            uuid: String::new(),
+            speed_limit: 0,
+            device_limit: 0,
+            conn_limit: 0,
+        }));
+        let stop = Arc::new(Cancel::new());
+        let act = Activity::new();
+        let pump_stop = stop.clone();
+        let pump_bucket = bucket.clone();
+        let pump = tokio::spawn(async move {
+            pump_tcp_readable(
+                rd,
+                user,
+                Some(pump_bucket),
+                pump_stop.cancelled(),
+                Duration::from_secs(30),
+                act,
+                0,
+                4096,
+                16 * 1024,
+                |_buf, _len| async { Ok(()) },
+            )
+            .await
+        });
+        // Give pump_tcp_readable time to read from socket and park in bh.wait(n).
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        stop.cancel();
+        tokio::time::timeout(Duration::from_millis(200), pump)
+            .await
+            .expect("pump_tcp_readable hung inside bh.wait after stop")
+            .unwrap()
+            .unwrap();
+        sender.abort();
     }
 
     #[cfg(target_os = "linux")]

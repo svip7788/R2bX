@@ -63,13 +63,14 @@ const MAX_SESSION_QUEUE_BYTES: usize = 4 * 1024 * 1024;
 const UPLINK_BATCH: usize = 16;
 const UPLINK_BATCH_BYTES: usize = 256 * 1024;
 
-/// Stop adding frames at ~80 ms of this UID's budget. Draining a 256 KiB
-/// batch on every slow stream can otherwise exceed STREAM_SEND_STALL.
+/// Stop adding frames at ~8 ms (one rate-limiter quantum) of this UID's budget
+/// so steady-state batches fit a single grant and stay on `writev`, while
+/// oversized single frames still stream in pieces within STREAM_SEND_STALL.
 fn uplink_batch_target(bps: u64) -> usize {
     if bps == 0 {
         UPLINK_BATCH_BYTES
     } else {
-        (bps / 100).clamp(1, UPLINK_BATCH_BYTES as u64) as usize
+        (bps / 1000).clamp(1, UPLINK_BATCH_BYTES as u64) as usize
     }
 }
 
@@ -331,7 +332,6 @@ impl UpChunk {
 
 struct QueueInner {
     chunks: VecDeque<UpChunk>,
-    last_limited_write: Option<tokio::time::Instant>,
     bytes: usize,
     eof: bool,
     closed: bool,
@@ -342,6 +342,9 @@ struct QueueInner {
 /// flooded stream can never starve a newly opened stream's header or probe.
 struct StreamQueue {
     inner: Mutex<QueueInner>,
+    created: tokio::time::Instant,
+    /// `elapsed_ms + 1` of the last throttled write (`0` means none), lock-free.
+    last_limited_write_ms: AtomicU64,
     session_bytes: Arc<AtomicUsize>,
     has_data: Notify,
     session_space: Arc<Notify>,
@@ -352,11 +355,12 @@ impl StreamQueue {
         Arc::new(Self {
             inner: Mutex::new(QueueInner {
                 chunks: VecDeque::new(),
-                last_limited_write: None,
                 bytes: 0,
                 eof: false,
                 closed: false,
             }),
+            created: tokio::time::Instant::now(),
+            last_limited_write_ms: AtomicU64::new(0),
             session_bytes,
             has_data: Notify::new(),
             session_space,
@@ -392,7 +396,16 @@ impl StreamQueue {
     }
 
     fn note_limited_write(&self) {
-        self.inner.lock().last_limited_write = Some(tokio::time::Instant::now());
+        let ms = tokio::time::Instant::now()
+            .saturating_duration_since(self.created)
+            .as_millis()
+            .min((u64::MAX - 1) as u128) as u64;
+        self.last_limited_write_ms.store(ms + 1, Ordering::Relaxed);
+    }
+
+    fn last_limited_write(&self) -> Option<tokio::time::Instant> {
+        let raw = self.last_limited_write_ms.load(Ordering::Relaxed);
+        (raw > 0).then(|| self.created + Duration::from_millis(raw - 1))
     }
 
     async fn push_or_wait(&self, chunk: UpChunk, session_closed: &Cancel) -> bool {
@@ -417,7 +430,7 @@ impl StreamQueue {
             // actual writes can extend its deadline, never a token reservation.
             let now = tokio::time::Instant::now();
             if now >= deadline {
-                let Some(last) = self.inner.lock().last_limited_write else {
+                let Some(last) = self.last_limited_write() else {
                     return false;
                 };
                 deadline = hard_deadline.min(last + STREAM_SEND_STALL);
@@ -453,9 +466,13 @@ impl StreamQueue {
         self.session_space.notify_one();
     }
 
-    fn try_pop(&self) -> Result<UpChunk, bool> {
+    fn try_pop_up_to(&self, max_len: usize) -> Result<UpChunk, bool> {
         let mut q = self.inner.lock();
-        if let Some(chunk) = q.chunks.pop_front() {
+        if let Some(front) = q.chunks.front() {
+            if front.len() > max_len {
+                return Err(false);
+            }
+            let chunk = q.chunks.pop_front().unwrap();
             let n = chunk.len();
             q.bytes -= n;
             drop(q);
@@ -471,7 +488,7 @@ impl StreamQueue {
             let data = self.has_data.notified();
             tokio::pin!(data);
             data.as_mut().enable();
-            match self.try_pop() {
+            match self.try_pop_up_to(usize::MAX) {
                 Ok(chunk) => return Some(chunk),
                 Err(true) => return None,
                 Err(false) => {}
@@ -491,12 +508,13 @@ impl StreamRx {
     }
 
     /// Add frames that are already queued to `batch`, up to [`UPLINK_BATCH`] frames
-    /// or the current byte target. Returns the batch's total bytes and whether the
-    /// stream has ended.
+    /// or the current byte target without overshooting once non-empty. Returns the
+    /// batch's total bytes and whether the stream has ended.
     fn fill_batch(&mut self, batch: &mut Vec<UpChunk>, target: usize) -> (usize, bool) {
         let mut total: usize = batch.iter().map(UpChunk::len).sum();
         while batch.len() < UPLINK_BATCH && total < target {
-            match self.0.try_pop() {
+            let max_len = if batch.is_empty() { usize::MAX } else { target - total };
+            match self.0.try_pop_up_to(max_len) {
                 Ok(chunk) => {
                     total += chunk.len();
                     batch.push(chunk);
@@ -1832,8 +1850,17 @@ async fn run_uot_v2_stream<W: AsyncWrite + Unpin + Send + 'static>(
             }
             down_user.add_down(n as u64);
             crate::live::udp_audit_down(&down_audit, &from, n as u64);
-            if let Some(bh) = &down_bucket {
-                bh.wait(n).await;
+            if !crate::copy::wait_or_stop(down_bucket.as_deref(), n, async {
+                tokio::select! {
+                    biased;
+                    _ = &mut sess_c => {}
+                    _ = &mut lim_c => {}
+                    _ = &mut done_c => {}
+                }
+            })
+            .await
+            {
+                break;
             }
             let mut frame_body = Vec::with_capacity(n + 24);
             if !is_connect {
@@ -1907,8 +1934,18 @@ async fn run_uot_v2_stream<W: AsyncWrite + Unpin + Send + 'static>(
 
             crate::live::open_udp(&user, &cfg.limiter, user_egress.is_some(), pkt_dest, payload);
             user.add_up(payload.len() as u64);
-            if let Some(bh) = &bucket {
-                bh.wait(payload.len()).await;
+            if !crate::copy::wait_or_stop(bucket.as_deref(), payload.len(), async {
+                tokio::select! {
+                    biased;
+                    _ = session_closed.cancelled() => {}
+                    _ = lim_cancel.cancelled() => {}
+                    _ = st_cancel.cancelled() => {}
+                }
+            })
+            .await
+            {
+                malformed = true;
+                break;
             }
 
             let peer = router
@@ -2354,7 +2391,7 @@ mod tests {
                 _ = &mut send => panic!("upload should be blocked"),
                 _ = std::future::ready(()) => {}
             }
-            assert!(q.inner.lock().last_limited_write.is_none());
+            assert!(q.last_limited_write().is_none());
             stop.cancel();
             let err = tokio::time::timeout(Duration::from_millis(100), send)
                 .await.expect("cancelled upload hung").unwrap_err();
@@ -2385,6 +2422,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn steady_state_rate_limited_batch_fits_one_quantum_and_keeps_fast_path() {
+        use r2bx_common::ratelimit::TokenBucket;
+        // 30 Mbps typical dynamic limit: 1 quantum (8 ms) = 30_000 bytes.
+        let token = TokenBucket::from_mbps(30, 0).unwrap();
+        // Spend the 1-second burst so we test steady-state pacing.
+        assert_eq!(token.take(3_750_000), Duration::ZERO);
+        let bucket = BucketHolder::new(Some(token), None);
+        let q = StreamQueue::new(Arc::new(AtomicUsize::new(0)), Arc::new(Notify::new()));
+        let mut rx = StreamRx(q.clone());
+        for i in 0..8u8 {
+            assert!(q.try_push(UpChunk::Owned(vec![i; 4096])).is_ok());
+        }
+        let target = uplink_batch_target(bucket.active().unwrap().rate_bps());
+        let mut batch = vec![rx.recv().await.unwrap()];
+        let (total, fin) = rx.fill_batch(&mut batch, target);
+        assert!(!fin);
+        assert!(total <= 30_000, "batch {total} B exceeds one 8 ms quantum (30_000 B)");
+        let (mut wr, mut reader) = tokio::io::duplex(total);
+        let act = Activity::new();
+        let next_target = write_uplink(
+            &mut wr, &batch, total, Some(&bucket), &act, &q, std::future::pending(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(next_target, 30_000);
+        // Entire batch fit in one grant (writev fast path, never split via partial loop).
+        assert!(q.last_limited_write().is_none());
+        let mut got = vec![0; total];
+        reader.read_exact(&mut got).await.unwrap();
+    }
+
+    #[tokio::test]
     async fn slow_upload_streams_the_first_grant_and_preserves_cross_frame_order() {
         use r2bx_common::ratelimit::TokenBucket;
         let bucket = BucketHolder::new(TokenBucket::from_mbps(1, 0), None);
@@ -2411,7 +2480,7 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(1), reader.read_exact(&mut received[..125_000]))
             .await.unwrap().unwrap();
         assert_eq!(&received[..125_000], &expected[..125_000]);
-        assert!(q.inner.lock().last_limited_write.is_some());
+        assert!(q.last_limited_write().is_some());
         bucket.update(None, None);
         send.await.unwrap();
         reader.read_exact(&mut received[125_000..]).await.unwrap();

@@ -310,22 +310,11 @@ impl DynamicState {
     }
 }
 
+#[derive(Default)]
 struct DynTraffic {
-    last: Instant,
     period_start: i64,
     elapsed_ms: u64,
     users: FxHashMap<i64, DynHistory>,
-}
-
-impl Default for DynTraffic {
-    fn default() -> Self {
-        Self {
-            last: Instant::now(),
-            period_start: 0,
-            elapsed_ms: 0,
-            users: FxHashMap::default(),
-        }
-    }
 }
 
 #[derive(Default)]
@@ -494,11 +483,6 @@ impl NodeLimiter {
             .cfg
             .as_ref()
             .map(|c| (c.enable, c.version.clone()))
-    }
-
-    pub fn speed_ack(&self) -> Option<(String, u64)> {
-        let state = self.dynamic.lock();
-        Some((state.cfg.as_ref()?.version.clone(), state.watermark?))
     }
 
     /// A watermark alone is insufficient to skip a full reconciliation after
@@ -689,11 +673,14 @@ impl NodeLimiter {
     pub fn update_rules(&self, rules: &NodeRules) {
         self.set_allow_bt(rules.allow_bt);
         // Compile case-insensitively so uppercase domains (e.g. WWW.PORNHUB.COM) never bypass block rules.
-        let valid: Vec<&String> = rules
-            .regexp
-            .iter()
-            .filter(|p| RegexBuilder::new(p).case_insensitive(true).build().is_ok())
-            .collect();
+        let mut valid = Vec::with_capacity(rules.regexp.len());
+        for p in &rules.regexp {
+            if RegexBuilder::new(p).case_insensitive(true).build().is_ok() {
+                valid.push(p.as_str());
+            } else {
+                tracing::warn!(rule = %p, "Skip invalid block rule (not a valid regex)");
+            }
+        }
         let domain_rules = if valid.is_empty() {
             None
         } else {
@@ -707,11 +694,6 @@ impl NodeLimiter {
             .iter()
             .map(|p| p.to_ascii_lowercase())
             .collect();
-        for p in &rules.regexp {
-            if RegexBuilder::new(p).case_insensitive(true).build().is_err() {
-                tracing::warn!(rule = %p, "Skip invalid block rule (not a valid regex)");
-            }
-        }
         let mut relay_rules = Vec::new();
         for r in &rules.relay {
             // An outbound we can't honour keeps its rule (as `Invalid`) so matching
@@ -909,16 +891,6 @@ impl NodeLimiter {
         }
     }
 
-    pub fn record_local_traffic(
-        &self,
-        traffic: &[UserTraffic],
-        ws_connected: bool,
-        slack: Duration,
-    ) {
-        let elapsed = self.dynamic.lock().traffic.last.elapsed();
-        self.record_local_traffic_sample(traffic, ws_connected, elapsed, slack);
-    }
-
     /// Use fresh byte deltas and the interval measured at collection time,
     /// independently of HTTP latency. Empty intervals age the rolling window too.
     pub fn record_local_traffic_sample(
@@ -959,7 +931,6 @@ impl NodeLimiter {
                 ..DynTraffic::default()
             };
         }
-        state.traffic.last = Instant::now();
         let end_ms = state.traffic.elapsed_ms.saturating_add(elapsed_ms);
         state.traffic.elapsed_ms = end_ms;
         let since = |at| (now.saturating_sub(at).max(0) as u64).saturating_mul(1000);
@@ -2243,23 +2214,28 @@ mod tests {
         }
     }
 
+    fn watermark(l: &NodeLimiter) -> Option<(String, u64)> {
+        let state = l.dynamic.lock();
+        Some((state.cfg.as_ref()?.version.clone(), state.watermark?))
+    }
+
     #[test]
     fn snapshots_preserve_later_deltas_and_tombstones_per_uid() {
         let l = NodeLimiter::new(&LimitConfig::default());
         let mut cfg = rule();
         cfg.snapshot = Some(batch(1, true, vec![item(1, 1, 123_456)]));
         l.update_dynamic_config(Some(cfg.clone()));
-        assert_eq!(l.speed_ack(), Some(("v1".into(), 1)));
+        assert_eq!(watermark(&l), Some(("v1".into(), 1)));
         assert!(l.apply_speed_batch(batch(6, false, vec![item(1, 6, 0), item(2, 5, 123_457)])));
         assert!(l.apply_speed_batch(batch(4, false, vec![item(3, 4, 123_458)])));
         assert_eq!(l.policies.read().get(&3).unwrap().dynamic_bps, 123_458);
         assert!(l.apply_speed_batch(batch(4, true, vec![item(1, 1, 111_111)])));
-        assert_eq!(l.speed_ack(), Some(("v1".into(), 4)));
+        assert_eq!(watermark(&l), Some(("v1".into(), 4)));
         assert_eq!(l.policies.read().get(&2).unwrap().dynamic_bps, 123_457);
         assert!(!l.policies.read().contains_key(&1));
         assert!(!l.policies.read().contains_key(&3));
         l.update_dynamic_config(Some(cfg)); // replayed config snapshot
-        assert_eq!(l.speed_ack(), Some(("v1".into(), 4)));
+        assert_eq!(watermark(&l), Some(("v1".into(), 4)));
         assert!(l.apply_speed_batch(batch(6, false, vec![item(1, 6, 123_459)])));
         assert!(l.apply_speed_batch(batch(7, true, vec![])));
         assert!(l.apply_speed_batch(batch(5, false, vec![item(2, 5, 123_457)])));
@@ -2325,7 +2301,7 @@ mod tests {
                 .unwrap(),
         ] {
             assert!(!l.apply_speed_batch(invalid));
-            assert_eq!(l.speed_ack(), Some(("v1".into(), 1)));
+            assert_eq!(watermark(&l), Some(("v1".into(), 1)));
             assert_eq!(l.policies.read().get(&7).unwrap().dynamic_bps, 8);
         }
         assert!(
@@ -2350,7 +2326,7 @@ mod tests {
             )
         );
         assert_eq!(l.policies.read().get(&7).unwrap().dynamic_bps, 2_000_000);
-        assert!(l.speed_ack().is_none());
+        assert!(watermark(&l).is_none());
         l.update_dynamic_config(None);
         assert!(l.policies.read().is_empty());
     }

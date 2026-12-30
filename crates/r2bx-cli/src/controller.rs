@@ -63,7 +63,7 @@ impl NodeController {
         };
 
         let limiter = NodeLimiter::new(&cfg.options.limit_config);
-        apply_node_policies(&limiter, &info, &cfg);
+        apply_node_policies(&limiter, &info, None, &cfg);
 
         if let Ok(alive) = client.get_user_alive().await {
             limiter.update_alive_counts(
@@ -203,22 +203,18 @@ async fn run_node_loop(
     let mut seen_ws_overflow = ws_handle().map(|w| w.overflow_count()).unwrap_or(0);
     let mut push_interval = normalize_interval(cur_info.push_interval, 60);
     let mut pull_interval = normalize_interval(cur_info.pull_interval, 60);
-    let mut push_tick = tokio::time::interval(push_interval);
-    let mut pull_tick = tokio::time::interval(pull_interval);
+    let mut push_tick = make_interval(push_interval);
+    let mut pull_tick = make_interval(pull_interval);
     // BT / SSH reports drive the panel's auto-ban; V2bX-pro flushes them every few
     // seconds instead of waiting for the next traffic report.
-    let mut violation_tick = tokio::time::interval(VIOLATION_FLUSH);
-    violation_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    push_tick.tick().await;
-    pull_tick.tick().await;
-    violation_tick.tick().await;
+    let mut violation_tick = make_interval(VIOLATION_FLUSH);
 
     // Applies a panel-changed interval; called after every path that can replace
     // `cur_info` (WS push and HTTP poll), not only the WS one.
     fn retime(cur: &mut Duration, tick: &mut tokio::time::Interval, new: Duration) {
         if new != *cur {
             *cur = new;
-            *tick = tokio::time::interval_at(tokio::time::Instant::now() + new, new);
+            *tick = make_interval(new);
         }
     }
     // The initial user list was fetched just before this loop started.
@@ -504,8 +500,9 @@ const WS_FALLBACK_POLL: Duration = Duration::from_secs(300);
 /// Slack when comparing a WebSocket push with a polled snapshot's time (request
 /// round trip, push delay): within it the push is treated as the newer one.
 const WS_GRACE: Duration = Duration::from_secs(5);
-/// Report-tick jitter allowance for the local dynamic speed limit window.
-const DYN_SLACK: Duration = Duration::from_secs(5);
+/// Initial sample boundary tolerance for the local dynamic speed detector
+/// (matches the panel's 25 ms window boundary slack).
+const DYN_SLACK: Duration = Duration::from_millis(25);
 /// Upper bound for one regular report cycle (all of its panel calls together).
 const REPORT_DEADLINE: Duration = Duration::from_secs(15);
 /// A proxy rollout can briefly return 404/405/501. Re-probe with a new
@@ -650,7 +647,7 @@ async fn apply_node_update(
     }
     let need_rebuild = cur_info.core_hash != new_info.core_hash;
     apply_panel_cert_override(cfg, &new_info);
-    apply_node_policies(limiter, &new_info, cfg);
+    apply_node_policies(limiter, &new_info, Some(cur_info), cfg);
 
     if need_rebuild {
         info!(tag, "Core node config changed, rebuilding inbound seamlessly");
@@ -672,15 +669,24 @@ async fn apply_node_update(
     *cur_info = new_info;
 }
 
-fn apply_node_policies(limiter: &NodeLimiter, info: &NodeInfo, cfg: &NodeConfig) {
-    limiter.update_rules(&info.rules);
+fn apply_node_policies(
+    limiter: &NodeLimiter,
+    info: &NodeInfo,
+    prev: Option<&NodeInfo>,
+    cfg: &NodeConfig,
+) {
+    if prev.is_none_or(|p| p.rules != info.rules) {
+        limiter.update_rules(&info.rules);
+    }
     // The panel's setting wins when it sends one; otherwise the local config's.
     let dynamic = info
         .dynamic_speed_limit
         .clone()
         .or_else(|| cfg.options.limit_config.local_dynamic());
     limiter.update_dynamic_config(dynamic);
-    limiter.update_egress(info.user_egress.as_ref());
+    if prev.is_none_or(|p| p.user_egress != info.user_egress) {
+        limiter.update_egress(info.user_egress.as_ref());
+    }
     limiter.update_ip_watch(info.ip_watch.as_ref());
     if let Some(cl) = info.conn_limit {
         limiter.set_conn_limit(cl);
@@ -1167,6 +1173,12 @@ fn apply_user_list_update(
     }
 }
 
+fn make_interval(period: Duration) -> tokio::time::Interval {
+    let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    tick
+}
+
 fn normalize_interval(d: Duration, fallback_secs: u64) -> Duration {
     if d.is_zero() {
         Duration::from_secs(fallback_secs)
@@ -1217,8 +1229,54 @@ mod tests {
             }
         }"#).unwrap();
         let limiter = NodeLimiter::new(&cfg.options.limit_config);
-        apply_node_policies(&limiter, &info, &cfg);
+        apply_node_policies(&limiter, &info, None, &cfg);
         (cfg, info, limiter)
+    }
+
+    #[tokio::test]
+    async fn report_interval_delays_after_slow_cycle_instead_of_bursting() {
+        let mut tick = make_interval(Duration::from_millis(30));
+        tick.tick().await;
+        // Simulate a slow report blocking past the next scheduled tick.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        // First tick fires immediately; the following one must wait a full
+        // period rather than bursting a near-zero-ms sample right behind it.
+        let t0 = Instant::now();
+        tick.tick().await;
+        assert!(t0.elapsed() < Duration::from_millis(15));
+        tick.tick().await;
+        assert!(t0.elapsed() >= Duration::from_millis(25));
+    }
+
+    #[tokio::test]
+    async fn hot_reload_with_only_speed_snapshot_change_skips_rebuilding_unchanged_rules() {
+        let (mut cfg, mut cur_info, limiter) = speed_node();
+        assert!(!limiter.allow_bt());
+        // Sentinel: if update_rules() runs unnecessarily, allow_bt resets to false.
+        limiter.set_allow_bt(true);
+
+        let next_info = r2bx_panel::client::parse_node_info(1, "vless", br#"{
+            "server_port":0,
+            "dynamic_speed_limit":{
+                "enable":true,"global":true,"version":"v","trigger_time":10,"trigger_speed":8,
+                "limit_time":60,"limit_speed":1,
+                "snapshot":{"version":"v","revision":2,"full":true,"users":[{
+                    "id":7,"limit_bps":1000000,"expires_at":2000000000,"revision":2
+                }]}
+            }
+        }"#).unwrap();
+        let engine = Engine::new();
+        let resync = AtomicBool::new(false);
+        apply_node_update("test", &mut cfg, &mut cur_info, next_info, &engine, &limiter, &resync).await;
+        assert!(limiter.allow_bt(), "unchanged rules should not be recompiled");
+        assert_eq!(limiter.speed_checkpoint(), Some(("v".into(), 2, 1)));
+
+        // When rules actually change, update_rules() must run.
+        let mut changed_rules = cur_info.clone();
+        changed_rules.rules.regexp.push("blocked\\.example".into());
+        apply_node_update("test", &mut cfg, &mut cur_info, changed_rules, &engine, &limiter, &resync).await;
+        assert!(!limiter.allow_bt());
+        assert!(limiter.check_domain_rule("a.blocked.example"));
     }
 
     #[tokio::test]
@@ -1244,7 +1302,6 @@ mod tests {
             &mut UserSync::default(), push.clone(),
         ).await;
         assert!(holder.active().is_some());
-        assert_eq!(limiter.speed_ack(), Some(("v".into(), 1)));
         assert!(limiter.speed_checkpoint().is_none(), "unconfirmed WS delta needs a full snapshot");
         let mut confirmed = serde_json::from_value::<WSSpeedLimitData>(push.data.clone()).unwrap();
         confirmed.full = true;
@@ -1273,7 +1330,7 @@ mod tests {
         let changed = WSSpeedLimitData { version: "next".into(), ..full };
         state.apply_speed_response(&limiter, Some(changed), true);
         assert!(state.refresh_config);
-        assert_eq!(limiter.speed_ack(), Some(("v".into(), 3)));
+        assert_eq!(limiter.speed_checkpoint(), Some(("v".into(), 3, 0)));
     }
 
     #[tokio::test]
@@ -1337,7 +1394,7 @@ mod tests {
                 ).await;
                 assert_eq!(state.v2_retry_at.is_some(), bytes <= 2);
             }
-            assert_eq!(limiter.speed_ack(), Some(("v".into(), 5)));
+            assert_eq!(limiter.speed_checkpoint(), Some(("v".into(), 5, 0)));
             assert!(engine.take_traffic("test", 0).is_empty());
         };
         tokio::time::timeout(Duration::from_secs(8), async {
@@ -1387,7 +1444,7 @@ mod tests {
             };
             assert!(state.apply_speed_response(&limiter, Some(batch), false));
             assert!(std::mem::take(&mut state.refresh_config));
-            assert_eq!(limiter.speed_ack(), Some(("v".into(), 1)));
+            assert_eq!(limiter.speed_checkpoint(), Some(("v".into(), 1, 0)));
         }
     }
 

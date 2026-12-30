@@ -146,14 +146,14 @@ pub struct IPWatch {
     pub threshold: usize,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EgressOutbound {
     pub id: i64,
     #[serde(default, deserialize_with = "de_null_default")]
     pub outbound: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UserEgress {
     #[serde(default, deserialize_with = "de_null_default")]
     pub outbounds: Vec<EgressOutbound>,
@@ -163,14 +163,14 @@ pub struct UserEgress {
     pub strict: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RelayRule {
     pub id: i64,
     pub matches: Vec<String>,
     pub outbound: String,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct NodeRules {
     pub allow_bt: bool,
     pub regexp: Vec<String>,
@@ -180,7 +180,7 @@ pub struct NodeRules {
 }
 
 /// Panel route `action: dns`: names matching `matches` resolve through `server`.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DnsRule {
     pub id: i64,
     pub matches: Vec<String>,
