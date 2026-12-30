@@ -15,7 +15,7 @@ use r2bx_common::sniffer::BITTORRENT;
 use r2bx_common::types::{
     de_null_default, AnyTlsConfig, DynamicSpeedLimit, Hysteria2Config, IPWatch, NodeInfo,
     DnsRule, NodeRules, PanelCertConfig, ProtocolConfig, RealityExtraConfig, RelayRule, SecurityMode,
-    TlsSettings, UserEgress, UserInfo, UserTraffic, ViolationItem, VlessConfig,
+    SpeedLimitBatch, TlsSettings, UserEgress, UserInfo, UserTraffic, ViolationItem, VlessConfig,
 };
 
 use crate::ws::HandshakeResponse;
@@ -62,6 +62,31 @@ struct UserListJson {
 }
 
 #[derive(Debug, Serialize)]
+pub struct SpeedAck {
+    pub version: String,
+    pub revision: u64,
+    pub active: usize,
+}
+
+/// Only versioned panels receive these fields. The accounting payload always
+/// contains all billable bytes, even when a sample excludes a previous retry.
+#[derive(Debug, Serialize)]
+pub struct SpeedReport<'a> {
+    pub speed_version: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub speed_sample_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub speed_ack: Option<SpeedAck>,
+    #[serde(skip_serializing_if = "HashMap::is_empty")]
+    pub speed_replayed: &'a HashMap<i64, [u64; 2]>,
+}
+
+#[derive(Deserialize)]
+struct ReportResponse {
+    speed_limit: Option<SpeedLimitBatch>,
+}
+
+#[derive(Debug, Serialize)]
 struct ReportRequest<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     traffic: Option<HashMap<i64, [u64; 2]>>,
@@ -69,6 +94,8 @@ struct ReportRequest<'a> {
     alive: Option<&'a HashMap<i64, Vec<String>>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     online: Option<&'a HashMap<i64, usize>>,
+    #[serde(flatten)]
+    speed: Option<SpeedReport<'a>>,
 }
 
 #[derive(Debug)]
@@ -252,9 +279,10 @@ impl PanelClient {
         if hash == self.node_body_hash {
             return Ok(None);
         }
+        let info = parse_node_info(self.node_id, &self.node_type, &body)?;
+        // A failed parse must not commit a validator for a policy we never applied.
         self.node_body_hash = hash;
         self.node_etag = etag;
-        let info = parse_node_info(self.node_id, &self.node_type, &body)?;
         Ok(Some(info))
     }
 
@@ -405,6 +433,16 @@ impl PanelClient {
         alive: &HashMap<i64, Vec<String>>,
         online: &HashMap<i64, usize>,
     ) -> Result<()> {
+        self.report_v2_with_speed(traffic, alive, online, None).await.map(drop)
+    }
+
+    pub async fn report_v2_with_speed(
+        &self,
+        traffic: &[UserTraffic],
+        alive: &HashMap<i64, Vec<String>>,
+        online: &HashMap<i64, usize>,
+        speed: Option<SpeedReport<'_>>,
+    ) -> Result<Option<SpeedLimitBatch>> {
         let traffic_map = if traffic.is_empty() {
             None
         } else {
@@ -420,6 +458,7 @@ impl PanelClient {
             traffic: traffic_map,
             alive: if alive.is_empty() { None } else { Some(alive) },
             online: if online.is_empty() { None } else { Some(online) },
+            speed,
         };
         let url = format!("{}/api/v2/server/report", self.api_host);
         let resp = self
@@ -445,7 +484,21 @@ impl PanelClient {
                 err_body(body.as_bytes(), &self.token)
             )));
         }
-        Ok(())
+        // The 2xx status settles billing. A malformed or truncated control
+        // response must never become a delivery error and replay these bytes.
+        if req.speed.is_none() {
+            return Ok(None);
+        }
+        match resp.json::<ReportResponse>().await {
+            Ok(response) => Ok(response.speed_limit),
+            Err(e) => {
+                tracing::warn!(
+                    node_id = self.node_id,
+                    "report accepted but speed snapshot unreadable: {}", e.without_url()
+                );
+                Ok(None)
+            }
+        }
     }
 
     pub async fn report_user_traffic_v1(&self, traffic: &[UserTraffic]) -> Result<()> {
@@ -511,8 +564,23 @@ impl PanelClient {
     }
 }
 
+fn parse_speed_policy(mut raw: Value) -> Result<DynamicSpeedLimit> {
+    // A bad snapshot must not erase the current limits, prevent node startup,
+    // or block a valid policy change. The next V2 response can repair it.
+    let snapshot = raw.as_object_mut().and_then(|obj| obj.remove("snapshot"));
+    let mut cfg: DynamicSpeedLimit = serde_json::from_value(raw)
+        .context("invalid dynamic_speed_limit in node config")?;
+    if let Some(value) = snapshot.filter(|s| !s.is_null()) {
+        match serde_json::from_value::<SpeedLimitBatch>(value) {
+            Ok(batch) if batch.full && batch.version == cfg.version => cfg.snapshot = Some(batch),
+            _ => tracing::warn!("Ignoring invalid speed snapshot in node config"),
+        }
+    }
+    Ok(cfg)
+}
+
 pub fn parse_node_info(node_id: i64, node_type: &str, body: &[u8]) -> Result<NodeInfo> {
-    let v: Value = serde_json::from_slice(body).context("parse node config json")?;
+    let mut v: Value = serde_json::from_slice(body).context("parse node config json")?;
 
     // VLESS and AnyTLS are served over plain TCP only. A ws / grpc / xhttp /
     // httpupgrade node used to start as raw TCP anyway: up, but every client
@@ -721,8 +789,10 @@ pub fn parse_node_info(node_id: i64, node_type: &str, body: &[u8]) -> Result<Nod
         .and_then(|x| serde_json::from_value::<PanelCertConfig>(x.clone()).ok())
         .filter(|c| !c.cert_mode.is_empty() && c.cert_mode != "none");
     let dynamic_speed_limit = v
-        .get("dynamic_speed_limit")
-        .and_then(|x| serde_json::from_value::<DynamicSpeedLimit>(x.clone()).ok());
+        .get_mut("dynamic_speed_limit")
+        .filter(|x| !x.is_null())
+        .map(|x| parse_speed_policy(x.take()))
+        .transpose()?;
     let ip_watch = v
         .get("ip_watch")
         .and_then(|x| serde_json::from_value::<IPWatch>(x.clone()).ok());
@@ -871,6 +941,22 @@ mod tests {
         assert_eq!(j.users.map(|u| u.len()), Some(0));
     }
 
+    #[test]
+    fn malformed_dynamic_policy_must_not_silently_restore_local_defaults() {
+        let parse = |cfg| {
+            let value = serde_json::json!({"server_port":443, "dynamic_speed_limit":cfg});
+            parse_node_info(1, "vless", &serde_json::to_vec(&value).unwrap())
+        };
+        assert!(parse(Value::Null).unwrap().dynamic_speed_limit.is_none());
+        assert!(parse(serde_json::json!({"enable":true,"limit_speed":"broken"})).is_err());
+        let off = parse(serde_json::json!({"enable":false})).unwrap();
+        assert!(!off.dynamic_speed_limit.unwrap().enable);
+        let broken = parse(serde_json::json!({
+            "enable":true,"version":"v","snapshot":{"full":true,"version":"v"}
+        })).unwrap().dynamic_speed_limit.unwrap();
+        assert!(broken.enable && broken.snapshot.is_none());
+    }
+
     fn test_client(port: u16) -> PanelClient {
         let cfg: ApiConfig = serde_json::from_value(serde_json::json!({
             "ApiHost": format!("http://127.0.0.1:{port}"),
@@ -886,6 +972,13 @@ mod tests {
     /// One-request HTTP server: answers with `status`, or never answers when `None`.
     /// Returns its port and the request body it received.
     async fn serve_once(status: Option<u16>) -> (u16, tokio::sync::oneshot::Receiver<String>) {
+        serve_with_response(status, "").await
+    }
+
+    async fn serve_with_response(
+        status: Option<u16>,
+        response: &'static str,
+    ) -> (u16, tokio::sync::oneshot::Receiver<String>) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -914,7 +1007,10 @@ mod tests {
             let _ = tx.send(body);
             match status {
                 Some(code) => {
-                    let resp = format!("HTTP/1.1 {code} X\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
+                    let resp = format!(
+                        "HTTP/1.1 {code} X\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{response}",
+                        response.len()
+                    );
                     let _ = sock.write_all(resp.as_bytes()).await;
                 }
                 None => tokio::time::sleep(Duration::from_secs(30)).await,
@@ -931,6 +1027,59 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(body.await.unwrap(), "{}");
+    }
+
+    #[tokio::test]
+    async fn speed_snapshot_round_trip_keeps_billing_and_sample_separate() {
+        let (port, body) = serve_with_response(
+            Some(200),
+            r#"{"data":true,"speed_limit":{"version":"v","revision":5,"full":true,"users":[{"id":7,"limit_bps":4500000,"expires_at":2000000000,"revision":5}]}}"#,
+        ).await;
+        let replayed = HashMap::from([(7, [1, 2])]);
+        let speed = SpeedReport {
+            speed_version: "v",
+            speed_sample_ms: Some(12_345),
+            speed_ack: Some(SpeedAck { version: "v".into(), revision: 4, active: 2 }),
+            speed_replayed: &replayed,
+        };
+        let result = test_client(port).report_v2_with_speed(
+            &[UserTraffic { uid: 7, upload: 11, download: 22 }],
+            &HashMap::new(), &HashMap::new(), Some(speed),
+        ).await.unwrap().unwrap();
+        assert!(result.full);
+        assert_eq!(result.revision, 5);
+        assert_eq!(result.users[0].limit_bps, 4_500_000);
+        assert_eq!(
+            serde_json::from_str::<Value>(&body.await.unwrap()).unwrap(),
+            serde_json::json!({
+                "traffic":{"7":[11,22]}, "speed_replayed":{"7":[1,2]},
+                "speed_version":"v", "speed_sample_ms":12345,
+                "speed_ack":{"version":"v","revision":4,"active":2}
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn broken_control_body_cannot_retry_an_accepted_traffic_report() {
+        for response in [
+            "", "not-json", r#"{"data":true}"#,
+            r#"{"speed_limit":{"version":"v","revision":2,"full":true}}"#,
+        ] {
+            let (port, body) = serve_with_response(Some(200), response).await;
+            let got = test_client(port).report_v2_with_speed(
+                &[UserTraffic { uid: 7, upload: 1, download: 2 }],
+                &HashMap::new(), &HashMap::new(),
+                Some(SpeedReport {
+                    speed_version: "v", speed_sample_ms: None, speed_ack: None,
+                    speed_replayed: &HashMap::new(),
+                }),
+            ).await.unwrap();
+            assert!(got.is_none());
+            assert_eq!(
+                serde_json::from_str::<Value>(&body.await.unwrap()).unwrap(),
+                serde_json::json!({"traffic":{"7":[1,2]}, "speed_version":"v"})
+            );
+        }
     }
 
     #[tokio::test]

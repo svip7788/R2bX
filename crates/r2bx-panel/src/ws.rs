@@ -57,20 +57,8 @@ pub struct WSUserDeltaData {
     pub users: Vec<UserInfo>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
-pub struct WSSpeedLimitItem {
-    pub id: i64,
-    #[serde(default, deserialize_with = "de_null_default")]
-    pub limit_speed: u64,
-    #[serde(default, deserialize_with = "de_null_default")]
-    pub limit_time: i64,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct WSSpeedLimitData {
-    #[serde(default, deserialize_with = "de_null_default")]
-    pub users: Vec<WSSpeedLimitItem>,
-}
+// HTTP reports, config snapshots and WS pushes must decode the same wire format.
+pub use r2bx_common::types::{SpeedLimitBatch as WSSpeedLimitData, SpeedLimitItem as WSSpeedLimitItem};
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct WSSpeedShareItem {

@@ -118,9 +118,13 @@ mod tests {
 
     #[tokio::test]
     async fn failures_are_cached_briefly() {
-        let e1 = resolve("does-not-exist.invalid").await;
+        // Some system resolvers return a synthetic IP even for .invalid.
+        // An embedded NUL makes the system lookup fail without relying on DNS.
+        let name = "invalid\0host";
+        let e1 = resolve(name).await;
         assert!(e1.is_err());
-        let e2 = resolve("does-not-exist.invalid").await;
+        assert_eq!(ttl(&e1), NEGATIVE_TTL);
+        let e2 = resolve(name).await;
         assert!(Arc::ptr_eq(&e1.unwrap_err(), &e2.unwrap_err()));
     }
 }

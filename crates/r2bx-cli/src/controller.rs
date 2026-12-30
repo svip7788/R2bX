@@ -14,7 +14,7 @@ use r2bx_common::limiter::{NodeLimiter, WsDeviceUpdate};
 use r2bx_common::types::{NodeInfo, UserInfo, UserTraffic};
 use rustc_hash::{FxHashMap, FxHashSet};
 use r2bx_core::Engine;
-use r2bx_panel::client::{to_fx_map, PanelClient, UserListUpdate};
+use r2bx_panel::client::{to_fx_map, PanelClient, SpeedAck, SpeedReport, UserListUpdate};
 use r2bx_panel::ws::{
     spawn_ws_client, WSDevicesData, WSDevicesDeltaData, WSEvent, WSSpeedLimitData, WSSpeedShareData,
     WSUserDeltaData, WSUsersData, WSHandle,
@@ -72,6 +72,14 @@ impl NodeController {
                 to_fx_map(alive.excess),
             );
         }
+
+        // A controller restart can inherit a table with a failed final flush.
+        // Keep its bytes billable, but outside this controller's first sample.
+        let mut report = ReportState {
+            device_online_min_bytes: (cfg.options.device_online_min_traffic.max(0) as u64) * 1000,
+            ..ReportState::default()
+        };
+        report.observe_policy(&tag, &engine, limiter.dynamic_version());
 
         // 2. Start inbound in Rust engine
         engine
@@ -132,6 +140,7 @@ impl NodeController {
             ws_evt_rx,
             shutdown.clone(),
             resync.clone(),
+            report,
         ));
 
         Ok(Self {
@@ -187,6 +196,7 @@ async fn run_node_loop(
     mut ws_evt_rx: mpsc::Receiver<WSEvent>,
     shutdown: Arc<Cancel>,
     resync: Arc<AtomicBool>,
+    mut report: ReportState,
 ) {
     // Use the same current socket for reports, overflow detection and recovery.
     let ws_handle = || machine_ws.get().or(own_ws.as_ref());
@@ -211,10 +221,6 @@ async fn run_node_loop(
             *tick = tokio::time::interval_at(tokio::time::Instant::now() + new, new);
         }
     }
-    let mut report = ReportState {
-        device_online_min_bytes: (cfg.options.device_online_min_traffic.max(0) as u64) * 1000,
-        ..ReportState::default()
-    };
     // The initial user list was fetched just before this loop started.
     let mut user_sync = UserSync { last_poll: Some(Instant::now()), ..UserSync::default() };
     // Request a full WS `sync.devices` baseline once connected so cross-node
@@ -223,6 +229,7 @@ async fn run_node_loop(
     let min_report_bytes = (cfg.options.min_report_traffic.max(0) as u64) * 1024;
 
     loop {
+        report.observe_policy(&tag, &engine, limiter.dynamic_version());
         device_sync.request_if_due(ws_handle(), cfg.api.node_id);
         tokio::select! {
             _ = shutdown.cancelled() => break,
@@ -274,6 +281,12 @@ async fn run_node_loop(
                     tokio::time::Instant::now() + REPORT_DEADLINE,
                     true,
                 ).await;
+                if std::mem::take(&mut report.refresh_config) {
+                    // Recover a missed policy update without resetting unrelated
+                    // user and device tables on every node.
+                    client.reset_node_cache();
+                    pull_tick.reset_immediately();
+                }
             }
             _ = pull_tick.tick() => {
                 let ws_online = ws_handle().map(|w| w.is_connected()).unwrap_or(false);
@@ -495,6 +508,9 @@ const WS_GRACE: Duration = Duration::from_secs(5);
 const DYN_SLACK: Duration = Duration::from_secs(5);
 /// Upper bound for one regular report cycle (all of its panel calls together).
 const REPORT_DEADLINE: Duration = Duration::from_secs(15);
+/// A proxy rollout can briefly return 404/405/501. Re-probe with a new
+/// reporting cycle so a single bad response cannot disable reconciliation forever.
+const V2_RETRY: Duration = Duration::from_secs(300);
 
 /// `f`, unless shutdown is requested first.
 async fn or_shutdown<T>(shutdown: &Cancel, f: impl std::future::Future<Output = T>) -> Option<T> {
@@ -596,13 +612,11 @@ async fn handle_ws_event(
             }
         }
         "speed.limit" => {
-            if let Ok(d) = serde_json::from_value::<WSSpeedLimitData>(evt.data) {
-                for u in d.users {
-                    if limiter.is_dynamic_whitelisted(u.id) {
-                        continue;
-                    }
-                    limiter.apply_dynamic_speed_limit(u.id, u.limit_speed, u.limit_time);
-                }
+            if !serde_json::from_value::<WSSpeedLimitData>(evt.data)
+                .is_ok_and(|d| limiter.apply_speed_batch(d))
+            {
+                // Includes a push arriving before its matching policy version.
+                client.reset_node_cache();
             }
         }
         "speed.share" => {
@@ -709,7 +723,12 @@ fn drop_light_users(online: &mut HashMap<i64, Vec<String>>, traffic: &[UserTraff
 
 /// What one node's report loop carries from cycle to cycle.
 struct ReportState {
-    v2_supported: bool,
+    v2_retry_at: Option<Instant>,
+    /// Dynamic policy and monotonic boundary of the current traffic sample.
+    speed_enabled: bool,
+    speed_version: String,
+    refresh_config: bool,
+    sample_since: Instant,
     /// Traffic handed back after a report that never reached the panel, per uid,
     /// so the next cycle can tell it apart from fresh traffic.
     restored: HashMap<i64, [u64; 2]>,
@@ -724,11 +743,138 @@ struct ReportState {
 impl Default for ReportState {
     fn default() -> Self {
         Self {
-            v2_supported: true,
+            v2_retry_at: None,
+            speed_enabled: false,
+            speed_version: String::new(),
+            refresh_config: false,
+            sample_since: Instant::now(),
             restored: HashMap::new(),
             devices_on_panel: false,
             device_online_min_bytes: 0,
         }
+    }
+}
+
+impl ReportState {
+    fn observe_policy(&mut self, tag: &str, engine: &Engine, policy: Option<(bool, String)>) {
+        let (enabled, version) = policy.unwrap_or_default();
+        if enabled && (!self.speed_enabled || self.speed_version != version) {
+            // An old rule (or a MinReportTraffic threshold) may have accumulated
+            // bytes before activation. Snapshot only on policy transitions.
+            let pending = engine.take_traffic(tag, 0);
+            engine.restore_traffic(tag, &pending);
+            self.restored = pending.iter().map(|t| (t.uid, [t.upload, t.download])).collect();
+            self.sample_since = Instant::now();
+        }
+        self.speed_enabled = enabled;
+        self.speed_version = version;
+    }
+
+    // A failed traffic report is only sent again when it provably never reached
+    // the panel. The panel does not de-duplicate, and a resend is merged with the
+    // next interval's traffic, so retrying a report the panel did book (it was
+    // just slow to answer) billed the same bytes again every cycle.
+    fn settle_failed(
+        &mut self,
+        engine: &Engine,
+        tag: &str,
+        what: &str,
+        e: &anyhow::Error,
+        traffic: &[UserTraffic],
+    ) {
+        if safe_to_resend(e) {
+            warn!(tag, "{what} not delivered, traffic kept for the next report: {e:#}");
+            engine.restore_traffic(tag, traffic);
+            for t in traffic {
+                let r = self.restored.entry(t.uid).or_insert([0, 0]);
+                r[0] = r[0].saturating_add(t.upload);
+                r[1] = r[1].saturating_add(t.download);
+            }
+        } else if traffic.is_empty() {
+            warn!(tag, "{what} failed: {e:#}");
+        } else {
+            let bytes: u64 = traffic
+                .iter()
+                .map(|t| t.upload.saturating_add(t.download))
+                .fold(0, u64::saturating_add);
+            warn!(
+                tag,
+                users = traffic.len(),
+                bytes,
+                "{what} failed after it was sent; the panel may already have booked it, \
+                 so this traffic is not sent again (avoids double billing): {e:#}"
+            );
+        }
+    }
+
+    fn take_replayed(&mut self, traffic: &[UserTraffic]) -> HashMap<i64, [u64; 2]> {
+        if self.restored.is_empty() {
+            return HashMap::new();
+        }
+        traffic.iter().filter_map(|t| self.restored.remove(&t.uid).map(|r| (t.uid, r))).collect()
+    }
+
+    fn speed_report<'a>(
+        &'a self,
+        limiter: &NodeLimiter,
+        elapsed: Duration,
+        replayed: &'a HashMap<i64, [u64; 2]>,
+    ) -> Option<SpeedReport<'a>> {
+        if self.speed_version.is_empty() {
+            return None;
+        }
+        Some(SpeedReport {
+            speed_version: &self.speed_version,
+            speed_sample_ms: self.speed_enabled.then(|| elapsed.as_millis().max(1) as u64),
+            speed_ack: limiter.speed_checkpoint()
+                .filter(|(version, _, _)| self.speed_enabled && *version == self.speed_version)
+                .map(|(version, revision, active)| SpeedAck { version, revision, active }),
+            speed_replayed: replayed,
+        })
+    }
+
+    fn apply_speed_response(
+        &mut self,
+        limiter: &NodeLimiter,
+        snapshot: Option<WSSpeedLimitData>,
+        ws_connected: bool,
+    ) -> bool {
+        if self.speed_version.is_empty() {
+            // A legacy panel cannot return snapshots. Keep its original WS fallback.
+            return ws_connected;
+        }
+        let Some(batch) = snapshot else {
+            // A connected socket cannot compensate for a failed traffic submission.
+            return false;
+        };
+        // An empty delta at our confirmed watermark is a conditional HTTP
+        // response. It leaves current policies in place, unlike an empty full.
+        if !batch.full && batch.users.is_empty() && self.speed_enabled && batch.revision > 0
+            && batch.version == self.speed_version
+            && limiter.speed_checkpoint().is_some_and(|(v, r, _)| v == batch.version && r == batch.revision)
+        {
+            return true;
+        }
+        if !batch.full || batch.version.is_empty() || (batch.revision == 0 && !batch.users.is_empty()) {
+            self.refresh_config = true;
+            return false;
+        }
+        // A changed parent can alter this node's eligibility without changing the
+        // site-wide policy version. The panel reserves revision 0 for disabled nodes.
+        if batch.version != self.speed_version || self.speed_enabled != (batch.revision > 0) {
+            self.refresh_config = true;
+            // A newer config may have disabled the rule or exempted a user.
+            // Do not start a local penalty under the superseded config.
+            return true;
+        }
+        if !self.speed_enabled {
+            return true;
+        }
+        if !limiter.apply_speed_batch(batch) {
+            self.refresh_config = true;
+            return false;
+        }
+        true
     }
 }
 
@@ -778,58 +924,13 @@ async fn report_cycle(
             .unwrap_or_else(|_| Err(anyhow::anyhow!("panel report timed out")))
     }
 
-    let traffic = engine.take_traffic(tag, min_report_bytes);
-    // The local dynamic speed limit must only see each byte once. Traffic handed
-    // back after a failed report comes round again in the next `take`; counting
-    // it again every cycle of a panel outage throttled users for traffic they
-    // never sent.
-    let ws_connected = ws.is_some_and(|w| w.is_connected());
-    if state.restored.is_empty() {
-        limiter.record_local_traffic(&traffic, ws_connected, DYN_SLACK);
-    } else {
-        let fresh: Vec<UserTraffic> = traffic
-            .iter()
-            .map(|t| {
-                let prev = state.restored.remove(&t.uid).unwrap_or([0, 0]);
-                UserTraffic {
-                    uid: t.uid,
-                    upload: t.upload.saturating_sub(prev[0]),
-                    download: t.download.saturating_sub(prev[1]),
-                }
-            })
-            .collect();
-        limiter.record_local_traffic(&fresh, ws_connected, DYN_SLACK);
-    }
-    let restored = &mut state.restored;
-    // A failed traffic report is only sent again when it provably never reached
-    // the panel. The panel does not de-duplicate, and a resend is merged with the
-    // next interval's traffic, so retrying a report the panel did book (it was
-    // just slow to answer) billed the same bytes again every cycle.
-    let mut settle_failed = |what: &str, e: &anyhow::Error, traffic: &[UserTraffic]| {
-        if safe_to_resend(e) {
-            warn!(tag, "{what} not delivered, traffic kept for the next report: {e:#}");
-            engine.restore_traffic(tag, traffic);
-            for t in traffic {
-                let r = restored.entry(t.uid).or_insert([0, 0]);
-                r[0] = r[0].saturating_add(t.upload);
-                r[1] = r[1].saturating_add(t.download);
-            }
-        } else if traffic.is_empty() {
-            warn!(tag, "{what} failed: {e:#}");
-        } else {
-            let bytes: u64 = traffic
-                .iter()
-                .map(|t| t.upload.saturating_add(t.download))
-                .fold(0, u64::saturating_add);
-            warn!(
-                tag,
-                users = traffic.len(),
-                bytes,
-                "{what} failed after it was sent; the panel may already have booked it, \
-                 so this traffic is not sent again (avoids double billing): {e:#}"
-            );
-        }
-    };
+    // A user below MinReportTraffic would otherwise be charged several cycles'
+    // bytes against one cycle's sample. Bill small deltas promptly while enabled.
+    let threshold = if state.speed_enabled { 0 } else { min_report_bytes };
+    let now = Instant::now();
+    let elapsed = now.duration_since(std::mem::replace(&mut state.sample_since, now));
+    let mut traffic = engine.take_traffic(tag, threshold);
+    let replayed = state.take_replayed(&traffic);
     let mut online: HashMap<i64, Vec<String>> = limiter.take_online_users();
     if state.device_online_min_bytes > 0 && !online.is_empty() {
         drop_light_users(&mut online, &traffic, state.device_online_min_bytes);
@@ -845,40 +946,59 @@ async fn report_cycle(
     if !online.is_empty() {
         state.devices_on_panel = true;
     }
-    if let Some(w) = ws {
-        if w.is_connected() && state.devices_on_panel {
-            w.send_device_report(client.node_id, &online);
-            state.devices_on_panel = !online.is_empty();
-        }
+    if let Some(w) = ws
+        && w.is_connected() && state.devices_on_panel
+    {
+        w.send_device_report(client.node_id, &online);
+        state.devices_on_panel = !online.is_empty();
     }
 
     let idle = traffic.is_empty() && online.is_empty() && online_conns.is_empty();
-    if idle && !(heartbeat && state.v2_supported) {
-        return;
+    let mut snapshot = None;
+    if state.v2_retry_at.is_some_and(|at| now >= at) {
+        state.v2_retry_at = None;
     }
-
-    if state.v2_supported {
-        match bounded(deadline, client.report_v2(&traffic, &online, &online_conns)).await {
-            Ok(()) => return,
+    if state.v2_retry_at.is_none() && (!idle || heartbeat) {
+        let speed = state.speed_report(limiter, elapsed, &replayed);
+        let report = client.report_v2_with_speed(&traffic, &online, &online_conns, speed);
+        match bounded(deadline, report).await {
+            Ok(batch) => snapshot = batch,
             Err(e) if e.is::<r2bx_panel::client::UnsupportedReportError>() => {
-                state.v2_supported = false;
+                state.v2_retry_at = Some(Instant::now() + V2_RETRY);
             }
-            Err(e) => {
-                settle_failed("V2 report", &e, &traffic);
-                return;
-            }
+            Err(e) => state.settle_failed(engine, tag, "V2 report", &e, &traffic),
         }
     }
 
-    if !traffic.is_empty() {
-        if let Err(e) = bounded(deadline, client.report_user_traffic_v1(&traffic)).await {
-            settle_failed("V1 traffic report", &e, &traffic);
+    // Only an explicitly unsupported endpoint can send this same report via V1.
+    // A failed probe with an ambiguous billing outcome must not fall through.
+    if state.v2_retry_at.is_some() {
+        if !traffic.is_empty()
+            && let Err(e) = bounded(deadline, client.report_user_traffic_v1(&traffic)).await
+        {
+            state.settle_failed(engine, tag, "V1 traffic report", &e, &traffic);
         }
-    }
-    if !online.is_empty() {
-        if let Err(e) = bounded(deadline, client.report_online_users_v1(&online)).await {
+        if !online.is_empty()
+            && let Err(e) = bounded(deadline, client.report_online_users_v1(&online)).await
+        {
             warn!(tag, "V1 online users report failed: {e}");
         }
+    }
+
+    let ws_connected = ws.is_some_and(|w| w.is_connected());
+    let healthy = state.apply_speed_response(limiter, snapshot, ws_connected);
+    if state.speed_enabled {
+        // Only after accounting (including any restore) can we reuse the buffer.
+        // A retry must never feed the same bytes into the local detector twice.
+        if !replayed.is_empty() {
+            for t in &mut traffic {
+                if let Some(prev) = replayed.get(&t.uid) {
+                    t.upload = t.upload.saturating_sub(prev[0]);
+                    t.download = t.download.saturating_sub(prev[1]);
+                }
+            }
+        }
+        limiter.record_local_traffic_sample(&traffic, healthy, elapsed, DYN_SLACK);
     }
 }
 
@@ -1082,6 +1202,209 @@ mod tests {
             data,
             timestamp: None,
         }
+    }
+
+    fn speed_node() -> (NodeConfig, NodeInfo, Arc<NodeLimiter>) {
+        let cfg: NodeConfig = serde_json::from_value(json!({
+            "ApiHost":"http://127.0.0.1:1", "NodeID":1, "NodeType":"vless", "ListenIP":"127.0.0.1"
+        })).unwrap();
+        let info = r2bx_panel::client::parse_node_info(1, "vless", br#"{
+            "server_port":0,
+            "dynamic_speed_limit":{
+                "enable":true,"global":true,"version":"v","trigger_time":10,"trigger_speed":8,
+                "limit_time":60,"limit_speed":1,
+                "snapshot":{"version":"v","revision":1,"full":true,"users":[]}
+            }
+        }"#).unwrap();
+        let limiter = NodeLimiter::new(&cfg.options.limit_config);
+        apply_node_policies(&limiter, &info, &cfg);
+        (cfg, info, limiter)
+    }
+
+    #[tokio::test]
+    async fn snapshot_repairs_missed_ws_revoke_and_ack_is_sent_only_after_apply() {
+        use r2bx_common::limiter::LimitCheck;
+        let (mut cfg, mut info, limiter) = speed_node();
+        let mut client = PanelClient::new(&cfg.api, 0).unwrap();
+        let engine = Engine::new();
+        let mut state = ReportState::default();
+        state.observe_policy("test", &engine, limiter.dynamic_version());
+        let resync = AtomicBool::new(false);
+        let LimitCheck::Allowed { bucket: Some(holder), guard: _guard, .. } =
+            limiter.check_and_register(7, "192.0.2.7".parse().unwrap(), false)
+        else { panic!("connection should be registered") };
+        let push = ev("speed.limit", json!({
+            "version":"v","revision":2,"users":[{
+                "id":7,"limit_bps":1_000_000,
+                "expires_at":r2bx_common::ratelimit::now_unix()+60,"revision":2
+            }]
+        }));
+        handle_ws_event(
+            "test", &mut cfg, &mut client, &mut info, &engine, &limiter, &resync,
+            &mut UserSync::default(), push.clone(),
+        ).await;
+        assert!(holder.active().is_some());
+        assert_eq!(limiter.speed_ack(), Some(("v".into(), 1)));
+        assert!(limiter.speed_checkpoint().is_none(), "unconfirmed WS delta needs a full snapshot");
+        let mut confirmed = serde_json::from_value::<WSSpeedLimitData>(push.data.clone()).unwrap();
+        confirmed.full = true;
+        assert!(state.apply_speed_response(&limiter, Some(confirmed), false));
+        assert_eq!(limiter.speed_checkpoint(), Some(("v".into(), 2, 1)));
+        assert!(state.apply_speed_response(&limiter, Some(WSSpeedLimitData {
+            version: "v".into(), revision: 2, full: false, users: Vec::new(),
+        }), false));
+        assert!(holder.active().is_some(), "an unchanged reply must not revoke a limit");
+        let full = WSSpeedLimitData {
+            version: "v".into(), revision: 3, full: true, users: Vec::new(),
+        };
+        assert!(state.apply_speed_response(&limiter, Some(full.clone()), false));
+        assert!(holder.active().is_none());
+        handle_ws_event(
+            "test", &mut cfg, &mut client, &mut info, &engine, &limiter, &resync,
+            &mut UserSync::default(), push,
+        ).await;
+        assert!(holder.active().is_none(), "stale delta must not revive a revoked penalty");
+        assert!(!resync.load(Ordering::Relaxed));
+        let replayed = HashMap::new();
+        let report = state.speed_report(&limiter, Duration::from_millis(12_345), &replayed).unwrap();
+        assert_eq!(report.speed_sample_ms, Some(12_345));
+        assert_eq!(report.speed_ack.unwrap().revision, 3);
+        assert!(!state.apply_speed_response(&limiter, None, true));
+        let changed = WSSpeedLimitData { version: "next".into(), ..full };
+        state.apply_speed_response(&limiter, Some(changed), true);
+        assert!(state.refresh_config);
+        assert_eq!(limiter.speed_ack(), Some(("v".into(), 3)));
+    }
+
+    #[tokio::test]
+    async fn unsupported_v2_is_retried_without_double_posting_an_ambiguous_probe() {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (mut cfg, info, limiter) = speed_node();
+        cfg.api.api_host = format!("http://{}", listener.local_addr().unwrap());
+        let client = PanelClient::new(&cfg.api, 0).unwrap();
+        let engine = Engine::new();
+        let table = engine.add_node("test".into(), &info, &cfg.options, limiter.clone()).await.unwrap();
+        engine.replace_users("test", &[user(7, "00000000-0000-0000-0000-000000000007")]).unwrap();
+        let slot = table.get_by_uid(7).unwrap();
+        let mut state = ReportState::default();
+        state.observe_policy("test", &engine, limiter.dynamic_version());
+
+        let mock_panel = async {
+            // Cycle 1 explicitly rejects V2, cycle 2 uses V1 during cooldown.
+            // Cycle 3 might have been billed. Cycle 4 must carry only its new bytes.
+            for (v2, status, bytes) in [
+                (true, 404, 1), (false, 200, 1), (false, 200, 2),
+                (true, 500, 3), (true, 200, 4),
+            ] {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut io = BufReader::new(socket);
+                let mut line = String::new();
+                io.read_line(&mut line).await.unwrap();
+                let path = if v2 { "/api/v2/server/report?" } else { "/api/v1/server/UniProxy/push?" };
+                assert!(line.starts_with(&format!("POST {path}")), "{line}");
+                let mut len = 0;
+                loop {
+                    line.clear();
+                    assert!(io.read_line(&mut line).await.unwrap() > 0);
+                    if line == "\r\n" { break; }
+                    if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        len = value.trim().parse::<usize>().unwrap();
+                    }
+                }
+                let mut body = vec![0; len];
+                io.read_exact(&mut body).await.unwrap();
+                let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                let traffic = if v2 { &payload["traffic"] } else { &payload };
+                assert_eq!(*traffic, json!({"7":[bytes,0]}));
+                let response = r#"{"data":true,"speed_limit":{"version":"v","revision":5,"full":true,"users":[]}}"#;
+                let reply = format!(
+                    "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",
+                    response.len()
+                );
+                io.write_all(reply.as_bytes()).await.unwrap();
+            }
+        };
+        let send = async {
+            for bytes in 1..=4 {
+                if bytes == 3 {
+                    state.v2_retry_at = Some(Instant::now());
+                }
+                slot.add_up(bytes);
+                report_cycle(
+                    "test", &client, &engine, &limiter, None, 0, &mut state,
+                    tokio::time::Instant::now() + Duration::from_secs(2), true,
+                ).await;
+                assert_eq!(state.v2_retry_at.is_some(), bytes <= 2);
+            }
+            assert_eq!(limiter.speed_ack(), Some(("v".into(), 5)));
+            assert!(engine.take_traffic("test", 0).is_empty());
+        };
+        tokio::time::timeout(Duration::from_secs(8), async {
+            tokio::join!(mock_panel, send);
+        }).await.unwrap();
+        engine.close_all().await;
+    }
+
+    #[tokio::test]
+    async fn report_retry_and_pre_activation_bytes_are_billed_but_not_resampled() {
+        let (cfg, info, limiter) = speed_node();
+        let engine = Engine::new();
+        let table = engine.add_node("test".into(), &info, &cfg.options, limiter.clone()).await.unwrap();
+        engine.replace_users("test", &[user(7, "00000000-0000-0000-0000-000000000007")]).unwrap();
+        let slot = table.get_by_uid(7).unwrap();
+        let mut state = ReportState::default();
+        slot.add_down(100_000_000);
+        state.observe_policy("test", &engine, limiter.dynamic_version());
+        let client = PanelClient::new(&cfg.api, 0).unwrap();
+        for n in 1..=2 {
+            slot.add_up(1_000);
+            state.sample_since = Instant::now() - Duration::from_secs(10);
+            // An expired deadline makes this a definite non-delivery, no network.
+            report_cycle(
+                "test", &client, &engine, &limiter, None, u64::MAX, &mut state,
+                tokio::time::Instant::now(), true,
+            ).await;
+            assert_eq!(state.restored[&7], [n * 1_000, 100_000_000]);
+            assert!(!limiter.has_violations(), "replayed bytes inflated local speed");
+        }
+        let traffic = engine.take_traffic("test", 0);
+        assert_eq!(traffic, [UserTraffic { uid: 7, upload: 2_000, download: 100_000_000 }]);
+        assert_eq!(state.take_replayed(&traffic)[&7], [2_000, 100_000_000]);
+        assert!(state.take_replayed(&traffic).is_empty());
+        engine.close_all().await;
+    }
+
+    #[test]
+    fn same_version_eligibility_changes_reload_config_without_starting_local_penalties() {
+        let (_, _, limiter) = speed_node();
+        let mut state = ReportState::default();
+        let engine = Engine::new();
+        for enabled in [true, false] {
+            state.observe_policy("test", &engine, Some((enabled, "v".into())));
+            let batch = WSSpeedLimitData {
+                version: "v".into(), revision: if enabled { 0 } else { 5 }, full: true, users: vec![],
+            };
+            assert!(state.apply_speed_response(&limiter, Some(batch), false));
+            assert!(std::mem::take(&mut state.refresh_config));
+            assert_eq!(limiter.speed_ack(), Some(("v".into(), 1)));
+        }
+    }
+
+    #[test]
+    fn old_panels_keep_ws_fallback_and_disabled_policies_advertise_version_only() {
+        let (_, _, limiter) = speed_node();
+        let mut state = ReportState::default();
+        let replayed = HashMap::new();
+        assert!(state.speed_report(&limiter, Duration::ZERO, &replayed).is_none());
+        for connected in [false, true] {
+            assert_eq!(state.apply_speed_response(&limiter, None, connected), connected);
+        }
+        state.observe_policy("test", &Engine::new(), Some((false, "disabled".into())));
+        let report = state.speed_report(&limiter, Duration::ZERO, &replayed).unwrap();
+        assert_eq!(report.speed_version, "disabled");
+        assert!(report.speed_sample_ms.is_none());
+        assert!(report.speed_ack.is_none());
     }
 
     /// Generated by Xboard-pro DeviceSync and NodeRegistry with documentation

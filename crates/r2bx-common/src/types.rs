@@ -73,7 +73,7 @@ pub struct PanelCertConfig {
     pub reject_unknown_sni: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DynamicSpeedLimit {
     #[serde(default, deserialize_with = "de_null_default")]
     pub enable: bool,
@@ -91,6 +91,49 @@ pub struct DynamicSpeedLimit {
     pub white_user_ids: String,
     #[serde(default, deserialize_with = "de_null_default")]
     pub global: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot: Option<SpeedLimitBatch>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub exempt_uid_from: i64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpeedLimitBatch {
+    #[serde(default)]
+    pub version: String,
+    #[serde(default)]
+    pub revision: u64,
+    #[serde(default)]
+    pub full: bool,
+    // A malformed full snapshot must never be treated as an empty list.
+    pub users: Vec<SpeedLimitItem>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpeedLimitItem {
+    pub id: i64,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub limit_speed: u64,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub limit_time: i64,
+    // On a versioned panel only an explicit 0/0 pair lifts a limit. Keep
+    // missing fields distinguishable from that pair for legacy messages.
+    #[serde(default = "missing_limit_bps")]
+    pub limit_bps: u64,
+    #[serde(default = "missing_expiry")]
+    pub expires_at: i64,
+    #[serde(default)]
+    pub revision: u64,
+}
+
+fn missing_limit_bps() -> u64 {
+    u64::MAX
+}
+
+fn missing_expiry() -> i64 {
+    -1
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

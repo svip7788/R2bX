@@ -450,6 +450,7 @@ impl LimitConfig {
             limit_time: c.limit_time,
             white_user_ids: c.white_user_ids.clone(),
             global: false,
+            ..Default::default()
         })
     }
 }

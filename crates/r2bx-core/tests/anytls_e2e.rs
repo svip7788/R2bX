@@ -1,4 +1,5 @@
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -13,7 +14,10 @@ use tokio_rustls::TlsConnector;
 use r2bx_common::addr::{parse_uot_addr, write_socksaddr, write_uot_addr, Host};
 use r2bx_common::config::{CertConfig, LimitConfig, NodeOptions};
 use r2bx_common::limiter::NodeLimiter;
-use r2bx_common::types::{AnyTlsConfig, NodeInfo, NodeRules, ProtocolConfig, SecurityMode, UserInfo};
+use r2bx_common::types::{
+    AnyTlsConfig, DynamicSpeedLimit, NodeInfo, NodeRules, ProtocolConfig, SecurityMode, SpeedLimitBatch,
+    SpeedLimitItem, UserInfo,
+};
 use r2bx_core::Engine;
 
 #[derive(Debug)]
@@ -62,6 +66,72 @@ fn insecure_tls_connector() -> TlsConnector {
     TlsConnector::from(Arc::new(cfg))
 }
 
+const USER_UUID: &str = "11111111-2222-3333-4444-555555555555";
+
+async fn start_test_node(
+    engine: &Engine,
+    tag: &str,
+    id: i64,
+    fallback_port: u16,
+    speed_limit: u64,
+) -> (u16, Arc<NodeLimiter>) {
+    let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let anytls_port = probe.local_addr().unwrap().port();
+    drop(probe);
+
+    let limiter = NodeLimiter::new(&LimitConfig::default());
+    let options = NodeOptions {
+        allow_private_outbound: true, // tests dial 127.0.0.1
+        listen_ip: "127.0.0.1".to_string(),
+        send_ip: "0.0.0.0".to_string(),
+        cert_config: CertConfig {
+            cert_mode: "self".to_string(),
+            cert_domain: "localhost".to_string(),
+            ..CertConfig::default()
+        },
+        ..NodeOptions::default()
+    };
+    let node_info = NodeInfo {
+        id,
+        node_type: "anytls".to_string(),
+        server_port: anytls_port,
+        security: SecurityMode::Tls,
+        push_interval: Duration::from_secs(60),
+        pull_interval: Duration::from_secs(60),
+        rules: NodeRules::default(),
+        cert_config: None,
+        dynamic_speed_limit: None,
+        ip_watch: None,
+        conn_limit: None,
+        user_egress: None,
+        core_hash: "test".to_string(),
+        protocol: ProtocolConfig::AnyTls(AnyTlsConfig {
+            padding_scheme: vec!["stop=4".to_string()],
+            fallback_addr: "127.0.0.1".to_string(),
+            fallback_port,
+            server_name: "localhost".to_string(),
+        }),
+    };
+
+    engine
+        .add_node(tag.into(), &node_info, &options, limiter.clone())
+        .await
+        .unwrap();
+    engine
+        .replace_users(
+            tag,
+            &[UserInfo {
+                id: 42,
+                uuid: USER_UUID.to_string(),
+                speed_limit,
+                device_limit: 0,
+                conn_limit: 0,
+            }],
+        )
+        .unwrap();
+    (anytls_port, limiter)
+}
+
 #[tokio::test]
 async fn anytls_v2_proxy_and_fallback_e2e() {
     // 1. Start an upstream echo server
@@ -96,65 +166,11 @@ async fn anytls_v2_proxy_and_fallback_e2e() {
         }
     });
 
-    // 3. Pick a free port for AnyTLS
-    let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let anytls_port = probe.local_addr().unwrap().port();
-    drop(probe);
-
+    // 3. Start a node with the fallback HTTP server.
     let engine = Engine::new();
-    let limiter = NodeLimiter::new(&LimitConfig::default());
-    let options = NodeOptions {
-        allow_private_outbound: true, // tests dial 127.0.0.1
-        listen_ip: "127.0.0.1".to_string(),
-        send_ip: "0.0.0.0".to_string(),
-        cert_config: CertConfig {
-            cert_mode: "self".to_string(),
-            cert_domain: "localhost".to_string(),
-            ..CertConfig::default()
-        },
-        ..NodeOptions::default()
-    };
-    let node_info = NodeInfo {
-        id: 1,
-        node_type: "anytls".to_string(),
-        server_port: anytls_port,
-        security: SecurityMode::Tls,
-        push_interval: Duration::from_secs(60),
-        pull_interval: Duration::from_secs(60),
-        rules: NodeRules::default(),
-        cert_config: None,
-        dynamic_speed_limit: None,
-        ip_watch: None,
-        conn_limit: None,
-        user_egress: None,
-        core_hash: "test".to_string(),
-        protocol: ProtocolConfig::AnyTls(AnyTlsConfig {
-            padding_scheme: vec!["stop=4".to_string()],
-            fallback_addr: "127.0.0.1".to_string(),
-            fallback_port: fb_addr.port(),
-            server_name: "localhost".to_string(),
-        }),
-    };
-
     let tag = "test-anytls".to_string();
-    let limiter_for_kick = limiter.clone();
-    engine
-        .add_node(tag.clone(), &node_info, &options, limiter)
-        .await
-        .unwrap();
-    let user_uuid = "11111111-2222-3333-4444-555555555555";
-    engine
-        .replace_users(
-            &tag,
-            &[UserInfo {
-                id: 42,
-                uuid: user_uuid.to_string(),
-                speed_limit: 0,
-                device_limit: 0,
-                conn_limit: 0,
-            }],
-        )
-        .unwrap();
+    let (anytls_port, limiter_for_kick) = start_test_node(&engine, &tag, 1, fb_addr.port(), 0).await;
+    let user_uuid = USER_UUID;
 
     // Admin live view watching uid 42 on this node's "panel" (tag prefix).
     let live: Arc<std::sync::Mutex<Vec<serde_json::Value>>> = Arc::default();
@@ -809,4 +825,168 @@ fn big_client_hello(sni: &str) -> Vec<u8> {
     rec.extend_from_slice(&(hs.len() as u16).to_be_bytes());
     rec.extend_from_slice(&hs);
     rec
+}
+
+/// Start one real TLS connection and wait for an upstream byte. The data pump
+/// starts only after all six sessions are open and the first snapshot is applied.
+async fn open_download(
+    port: u16,
+    mut go: tokio::sync::watch::Receiver<bool>,
+    tasks: &mut tokio::task::JoinSet<()>,
+) -> Arc<AtomicU64> {
+    let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = server.local_addr().unwrap();
+    tasks.spawn(async move {
+        let (mut socket, _) = server.accept().await.unwrap();
+        let mut hello = [0; 5];
+        socket.read_exact(&mut hello).await.unwrap();
+        assert_eq!(&hello, b"hello");
+        socket.write_all(b"K").await.unwrap();
+        go.wait_for(|v| *v).await.unwrap();
+        let payload = vec![42; 32 * 1024];
+        while socket.write_all(&payload).await.is_ok() {}
+    });
+
+    let tcp = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let mut tls = insecure_tls_connector()
+        .connect(ServerName::try_from("localhost").unwrap(), tcp)
+        .await
+        .unwrap();
+    let mut hello = Sha256::digest(USER_UUID.as_bytes()).to_vec();
+    hello.extend_from_slice(&0u16.to_be_bytes());
+    hello.extend_from_slice(&frame(4, 0, b"v=2\npadding-md5=deadbeef"));
+    hello.extend_from_slice(&frame(1, 1, b""));
+    let mut first = Vec::new();
+    write_socksaddr(&Host::Ip(addr.ip()), addr.port(), &mut first).unwrap();
+    first.extend_from_slice(b"hello");
+    hello.extend_from_slice(&frame(2, 1, &first));
+    tls.write_all(&hello).await.unwrap();
+
+    let mut header = [0; 7];
+    let mut data = vec![0; u16::MAX as usize];
+    loop {
+        tls.read_exact(&mut header).await.unwrap();
+        let n = u16::from_be_bytes([header[5], header[6]]) as usize;
+        tls.read_exact(&mut data[..n]).await.unwrap();
+        if header[0] == 2 {
+            assert_eq!(&data[..n], b"K");
+            break;
+        }
+    }
+    let received = Arc::new(AtomicU64::new(0));
+    let count = received.clone();
+    tasks.spawn(async move {
+        while tls.read_exact(&mut header).await.is_ok() {
+            let n = u16::from_be_bytes([header[5], header[6]]) as usize;
+            if tls.read_exact(&mut data[..n]).await.is_err() {
+                return;
+            }
+            // Count only delivered AnyTLS PSH payload, excluding TLS / frame overhead.
+            if header[0] == 2 {
+                count.fetch_add(n as u64, Ordering::Relaxed);
+            }
+        }
+    });
+    received
+}
+
+async fn check_download_rates(counters: &[Arc<AtomicU64>], phase: &str, expected: [f64; 3]) {
+    // Discard the initial one-second burst and allow buffered frames to drain.
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let snapshot = || {
+        counters
+            .iter()
+            .map(|n| n.load(Ordering::Relaxed))
+            .collect::<Vec<_>>()
+    };
+    let before = snapshot();
+    let started = std::time::Instant::now();
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    let after = snapshot();
+    let seconds = started.elapsed().as_secs_f64();
+    let flows: Vec<_> = after
+        .iter()
+        .zip(before)
+        .map(|(&end, start)| (end - start) as f64 * 8.0 / seconds / 1e6)
+        .collect();
+    let nodes: Vec<f64> = flows
+        .chunks_exact(2)
+        .map(|pair| pair.iter().sum())
+        .collect();
+    let total: f64 = nodes.iter().sum();
+    eprintln!("{phase}: Mbps per session {flows:.3?}, per node {nodes:.3?}, total {total:.3}");
+    assert!(
+        flows.iter().all(|&v| v > 0.0),
+        "{phase}: a connection stalled"
+    );
+    let target: f64 = expected.iter().sum();
+    assert!(
+        (total - target).abs() <= target * 0.08,
+        "{phase}: {total} vs {target}"
+    );
+    for (actual, share) in nodes.iter().zip(expected) {
+        assert!(
+            (actual - share).abs() <= share * 0.15,
+            "{phase}: {actual} vs {share}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn anytls_dynamic_speed_across_live_nodes() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let engine = Engine::new();
+        let (start, go) = tokio::sync::watch::channel(false);
+        let mut tasks = tokio::task::JoinSet::new();
+        let mut counters = Vec::new();
+        let mut nodes = Vec::new();
+        for id in 1..=3 {
+            // A permanent per-node cap makes the post-revoke rate reproducible.
+            let (port, limiter) = start_test_node(&engine, &format!("dsl-{id}"), id, 0, 24).await;
+            limiter.update_dynamic_config(Some(DynamicSpeedLimit {
+                enable: true,
+                global: true,
+                version: "policy".into(),
+                ..Default::default()
+            }));
+            for _ in 0..2 {
+                counters.push(open_download(port, go.clone(), &mut tasks).await);
+            }
+            nodes.push(limiter);
+        }
+
+        let expiry = r2bx_common::ratelimit::now_unix() + 120;
+        let apply = |revision, full, rates: [u64; 3]| {
+            for (limiter, limit_bps) in nodes.iter().zip(rates) {
+                let users = if limit_bps == 0 {
+                    vec![]
+                } else {
+                    vec![SpeedLimitItem {
+                        id: 42,
+                        limit_bps,
+                        expires_at: expiry,
+                        revision,
+                        ..Default::default()
+                    }]
+                };
+                assert!(limiter.apply_speed_batch(SpeedLimitBatch {
+                    version: "policy".into(),
+                    revision,
+                    full,
+                    users,
+                }));
+            }
+        };
+        apply(1, true, [10_000_000; 3]);
+        start.send(true).unwrap();
+        check_download_rates(&counters, "snapshot", [10.0; 3]).await;
+        apply(2, false, [5_000_000, 8_750_000, 16_250_000]);
+        check_download_rates(&counters, "redistributed", [5.0, 8.75, 16.25]).await;
+        apply(3, true, [0; 3]);
+        check_download_rates(&counters, "revoked", [24.0; 3]).await;
+        tasks.shutdown().await;
+        engine.close_all().await;
+    })
+    .await
+    .expect("AnyTLS speed test timed out");
 }

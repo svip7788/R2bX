@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -14,12 +14,12 @@ use crate::addr::normalize_ip;
 use crate::config::LimitConfig;
 use crate::ipwatch::{is_non_public_ip, IpPrefix, IpWatchMonitor};
 use crate::outbound::{parse_outbound, ParsedOutbound};
-use crate::ratelimit::{now_unix, BucketHolder, TokenBucket};
+use crate::ratelimit::{now_unix, BucketHolder, SpeedPlan};
 use crate::sniffer::{BtConfirmer, BtSignature};
 use crate::sshguard::SshGuard;
 use crate::types::{
-    DynamicSpeedLimit, IPWatch, NodeRules, OnlineUser, UserEgress, UserInfo, UserTraffic,
-    ViolationItem,
+    DynamicSpeedLimit, IPWatch, NodeRules, OnlineUser, SpeedLimitBatch, UserEgress, UserInfo,
+    UserTraffic, ViolationItem,
 };
 
 const ALIVE_IPS_MAX_AGE: Duration = Duration::from_secs(600);
@@ -67,56 +67,37 @@ struct UserPolicy {
     speed_limit: u64,
     device_limit: usize,
     conn_limit: usize,
-    dynamic_speed_limit: u64,
+    dynamic_bps: u64,
     dynamic_expire: i64,
     share_divisor: u64,
     share_expire: i64,
 }
 
 impl UserPolicy {
-    fn shared_speed_limit(&self, now: i64) -> u64 {
-        if self.speed_limit == 0 || self.share_divisor <= 1 || self.share_expire <= now {
-            return self.speed_limit;
-        }
-        ((self.speed_limit + self.share_divisor - 1) / self.share_divisor).max(1)
-    }
-
-    fn base_speed_limit(&self, node_limit: u64) -> u64 {
-        match (self.speed_limit, node_limit) {
+    fn speed_plan(&self, node_limit: u64) -> SpeedPlan {
+        let base_mbps = match (self.speed_limit, node_limit) {
             (0, n) => n,
             (u, 0) => u,
             (u, n) => u.min(n),
-        }
-    }
-
-    /// Returns `(base_mbps, override_mbps, override_expire)`.
-    fn speed_buckets_spec(&self, node_limit: u64, now: i64) -> (u64, u64, i64) {
-        let base = self.base_speed_limit(node_limit);
-        let shared = self.shared_speed_limit(now);
-        let mut ov = 0u64;
-        let mut ov_exp = 0i64;
-        if self.share_divisor > 1 && self.share_expire > now && shared > 0 && (base == 0 || shared < base) {
-            ov = shared;
-            ov_exp = self.share_expire;
-        }
-        if self.dynamic_speed_limit > 0 && self.dynamic_expire > now {
-            let candidate = self.dynamic_speed_limit;
-            let eff_cur = if ov > 0 { ov } else { base };
-            if eff_cur == 0 || candidate < eff_cur {
-                ov = candidate;
-                ov_exp = self.dynamic_expire;
-            }
-        }
-        (base, ov, ov_exp)
-    }
-
-    fn effective_speed_limit(&self, node_limit: u64, now: i64) -> (u64, i64) {
-        let (base, ov, ov_exp) = self.speed_buckets_spec(node_limit, now);
-        if ov > 0 {
-            (ov, ov_exp)
+        };
+        let shared = if self.speed_limit > 0 && self.share_divisor > 1 {
+            (self.speed_limit.saturating_mul(1_000_000) / self.share_divisor).max(8)
         } else {
-            (base, 0)
+            0
+        };
+        SpeedPlan {
+            base_bps: base_mbps.saturating_mul(1_000_000),
+            share: (shared, self.share_expire),
+            dynamic: (self.dynamic_bps, self.dynamic_expire),
         }
+    }
+
+    fn empty(&self, now: i64) -> bool {
+        self.speed_limit == 0
+            && self.device_limit == 0
+            && self.conn_limit == 0
+            && self.dynamic_expire <= now
+            && self.share_expire <= now
     }
 }
 
@@ -288,18 +269,102 @@ impl AliveState {
     }
 }
 
-/// Traffic accumulated for the node-local dynamic speed limit since `since`.
+/// Only control-plane operations use this state, never the relay hot path.
+/// Lock order: dynamic -> policies -> buckets. A full snapshot is a watermark;
+/// only per-user changes newer than it need tombstones.
+#[derive(Default)]
+struct DynamicState {
+    cfg: Option<DynamicSpeedLimit>,
+    exempt: FxHashSet<i64>,
+    ranges: Vec<(i64, i64)>,
+    watermark: Option<u64>,
+    // A local fallback or user removal can diverge from the last full snapshot
+    // even when the number of policies is unchanged.
+    needs_snapshot: bool,
+    revisions: FxHashMap<i64, u64>,
+    active: FxHashMap<i64, i64>,
+    traffic: DynTraffic,
+}
+
+impl DynamicState {
+    fn new(cfg: Option<DynamicSpeedLimit>) -> Self {
+        let mut state = Self::default();
+        if let Some(c) = cfg.as_ref() {
+            state.exempt = c
+                .white_user_ids
+                .split(|ch: char| ch == ',' || ch == '，' || ch.is_whitespace())
+                .filter_map(|id| id.parse().ok())
+                .collect();
+            state.ranges = parse_time_ranges(&c.periods);
+        }
+        state.cfg = cfg;
+        state
+    }
+
+    fn exempt(&self, uid: i64) -> bool {
+        self.exempt.contains(&uid)
+            || self
+                .cfg
+                .as_ref()
+                .is_some_and(|c| c.exempt_uid_from > 0 && uid >= c.exempt_uid_from)
+    }
+}
+
 struct DynTraffic {
-    since: Instant,
-    bytes: FxHashMap<i64, u64>,
+    last: Instant,
+    period_start: i64,
+    elapsed_ms: u64,
+    users: FxHashMap<i64, DynHistory>,
 }
 
 impl Default for DynTraffic {
     fn default() -> Self {
         Self {
-            since: Instant::now(),
-            bytes: FxHashMap::default(),
+            last: Instant::now(),
+            period_start: 0,
+            elapsed_ms: 0,
+            users: FxHashMap::default(),
         }
+    }
+}
+
+#[derive(Default)]
+struct DynHistory {
+    samples: VecDeque<DynSample>,
+    since_ms: u64,
+    total: u128,
+}
+
+struct DynSample {
+    end_ms: u64,
+    duration_ms: u64,
+    bytes: u64,
+}
+
+impl DynHistory {
+    fn push(&mut self, end_ms: u64, duration_ms: u64, bytes: u64) {
+        if self.samples.is_empty() {
+            self.since_ms = end_ms - duration_ms;
+        }
+        self.total += bytes as u128;
+        self.samples.push_back(DynSample {
+            end_ms,
+            duration_ms,
+            bytes,
+        });
+    }
+
+    /// The boundary sample may straddle the window. Interpolate just that
+    /// sample; a node cannot infer sub-interval bursts from a report delta.
+    fn bytes_since(&mut self, start_ms: u64) -> u128 {
+        while self.samples.front().is_some_and(|s| s.end_ms <= start_ms) {
+            self.total -= self.samples.pop_front().unwrap().bytes as u128;
+        }
+        let Some(first) = self.samples.front() else {
+            return 0;
+        };
+        let outside = first.duration_ms.saturating_sub(first.end_ms - start_ms);
+        self.total - first.bytes as u128 * outside as u128 / first.duration_ms as u128
     }
 }
 
@@ -325,8 +390,7 @@ pub struct NodeLimiter {
     egress: ArcSwap<Option<EgressTable>>,
     ip_watch: ArcSwap<Option<IpWatchMonitor>>,
     ip_watch_cfg: Mutex<Option<IPWatch>>,
-    dynamic_cfg: RwLock<Option<DynamicSpeedLimit>>,
-    local_dyn_traffic: Mutex<DynTraffic>,
+    dynamic: Mutex<DynamicState>,
     violations: Mutex<Vec<ViolationItem>>,
     /// (uid, kind) -> unix time of the last queued report, for dedupe.
     violation_seen: Mutex<FxHashMap<(i64, String), i64>>,
@@ -380,8 +444,7 @@ impl NodeLimiter {
             egress: ArcSwap::from_pointee(None),
             ip_watch: ArcSwap::from_pointee(None),
             ip_watch_cfg: Mutex::new(None),
-            dynamic_cfg: RwLock::new(None),
-            local_dyn_traffic: Mutex::new(DynTraffic::default()),
+            dynamic: Mutex::new(DynamicState::default()),
             violations: Mutex::new(Vec::new()),
             violation_seen: Mutex::new(FxHashMap::default()),
             ssh_guard: SshGuard::new(),
@@ -421,18 +484,167 @@ impl NodeLimiter {
         self.allow_bt.load(Ordering::Relaxed)
     }
 
-    /// On the dynamic speed limit's whitelist (`white_user_ids`): such users are
-    /// never throttled by it, whether the node or the panel (`speed.limit`) judges.
     pub fn is_dynamic_whitelisted(&self, uid: i64) -> bool {
-        self.dynamic_cfg.read().as_ref().is_some_and(|c| {
-            c.white_user_ids
-                .split(',')
-                .any(|s| s.trim().parse::<i64>().ok() == Some(uid))
-        })
+        self.dynamic.lock().exempt(uid)
     }
 
-    pub fn update_dynamic_config(&self, cfg: Option<DynamicSpeedLimit>) {
-        *self.dynamic_cfg.write() = cfg;
+    pub fn dynamic_version(&self) -> Option<(bool, String)> {
+        self.dynamic
+            .lock()
+            .cfg
+            .as_ref()
+            .map(|c| (c.enable, c.version.clone()))
+    }
+
+    pub fn speed_ack(&self) -> Option<(String, u64)> {
+        let state = self.dynamic.lock();
+        Some((state.cfg.as_ref()?.version.clone(), state.watermark?))
+    }
+
+    /// A watermark alone is insufficient to skip a full reconciliation after
+    /// local changes, or while newer WebSocket deltas are still unconfirmed.
+    pub fn speed_checkpoint(&self) -> Option<(String, u64, usize)> {
+        let state = self.dynamic.lock();
+        if state.needs_snapshot || !state.revisions.is_empty() {
+            return None;
+        }
+        Some((state.cfg.as_ref()?.version.clone(), state.watermark?, state.active.len()))
+    }
+
+    pub fn update_dynamic_config(&self, mut cfg: Option<DynamicSpeedLimit>) {
+        let snapshot = cfg.as_mut().and_then(|c| c.snapshot.take());
+        let mut state = self.dynamic.lock();
+        let now = now_unix();
+        if state.cfg != cfg {
+            // Reconcile against the new snapshot directly. Clearing then
+            // reapplying would briefly release sleepers and refill bursts.
+            let mut next = DynamicState::new(cfg);
+            if let (Some(old), Some(new)) = (&state.cfg, &next.cfg)
+                && new.enable
+                && old.enable
+                && !new.version.is_empty()
+                && old.version == new.version
+            {
+                next.watermark = state.watermark;
+                next.revisions = std::mem::take(&mut state.revisions);
+                next.needs_snapshot = true;
+            }
+            state.active.retain(|uid, _| {
+                if next.exempt(*uid) {
+                    self.set_dynamic(*uid, 0, 0, now);
+                    return false;
+                }
+                true
+            });
+            next.active = std::mem::take(&mut state.active);
+            *state = next;
+            // If only exemptions changed, keep the other UIDs in force even
+            // when Redis was unavailable or the config snapshot was stale.
+            if !snapshot.is_some_and(|batch| batch.full && self.apply_batch(&mut state, batch, now))
+                && !state.needs_snapshot
+            {
+                for (uid, _) in state.active.drain() {
+                    self.set_dynamic(uid, 0, 0, now);
+                }
+            }
+        } else if let Some(batch) = snapshot.filter(|batch| batch.full) {
+            self.apply_batch(&mut state, batch, now);
+        }
+    }
+
+    /// Versioned updates use absolute times. A delayed or repeated event must
+    /// never extend an expiry. Reject malformed snapshots before clearing any UID.
+    pub fn apply_speed_batch(&self, batch: SpeedLimitBatch) -> bool {
+        self.apply_batch(&mut self.dynamic.lock(), batch, now_unix())
+    }
+
+    fn apply_batch(&self, state: &mut DynamicState, batch: SpeedLimitBatch, now: i64) -> bool {
+        let Some(cfg) = state.cfg.as_ref() else {
+            return false;
+        };
+        if cfg.version != batch.version
+            || !cfg.global
+            || !(cfg.enable || batch.full && batch.users.is_empty())
+        {
+            return false;
+        }
+        let legacy = cfg.version.is_empty();
+        if legacy && (batch.full || batch.revision != 0) {
+            return false;
+        }
+        if batch.full && state.watermark.is_some_and(|floor| batch.revision < floor) {
+            return false;
+        }
+        let mut seen = FxHashSet::default();
+        for u in &batch.users {
+            if u.id <= 0 || !seen.insert(u.id) {
+                return false;
+            }
+            if legacy {
+                if u.revision != 0 || u.limit_time < 0 {
+                    return false;
+                }
+            } else if u.revision == 0
+                || u.revision > batch.revision
+                || !((u.limit_bps == 0 && u.expires_at == 0)
+                    || ((8..u64::MAX).contains(&u.limit_bps) && u.expires_at > 0))
+            {
+                return false;
+            }
+        }
+        let period_end = current_period(&state.ranges, now).map_or(0, |(_, end)| end);
+        if batch.full {
+            // Replaying a snapshot at the same revision repairs a local fallback.
+            // A later WS delta, including a revocation, must still win.
+            state.active.retain(|uid, _| {
+                if seen.contains(uid)
+                    || state
+                        .revisions
+                        .get(uid)
+                        .is_some_and(|&r| r > batch.revision)
+                {
+                    return true;
+                }
+                self.set_dynamic(*uid, 0, 0, now);
+                false
+            });
+        }
+        for u in batch.users {
+            let prev = state.revisions.get(&u.id).copied().unwrap_or(0);
+            if batch.full {
+                if prev > batch.revision {
+                    continue;
+                }
+            } else if !legacy {
+                if u.revision <= prev.max(state.watermark.unwrap_or(0)) {
+                    continue;
+                }
+                state.revisions.insert(u.id, u.revision);
+            }
+            let (bps, until) = if legacy {
+                (
+                    u.limit_speed.saturating_mul(1_000_000),
+                    now.saturating_add(u.limit_time),
+                )
+            } else {
+                (u.limit_bps, u.expires_at)
+            };
+            let until = until.min(period_end);
+            state.traffic.users.remove(&u.id);
+            if bps == 0 || until <= now || state.exempt(u.id) {
+                state.active.remove(&u.id);
+                self.set_dynamic(u.id, 0, 0, now);
+            } else {
+                state.active.insert(u.id, until);
+                self.set_dynamic(u.id, bps, until, now);
+            }
+        }
+        if batch.full {
+            state.revisions.retain(|_, r| *r > batch.revision);
+            state.watermark = Some(batch.revision);
+            state.needs_snapshot = false;
+        }
+        true
     }
 
     pub fn update_ip_watch(&self, cfg: Option<&IPWatch>) {
@@ -600,212 +812,225 @@ impl NodeLimiter {
         self.apply_user_policies(users, false);
     }
 
-    /// Sparse + incremental:
-    /// - users with no limits (0/0/0) and no active override have no policy entry;
-    /// - buckets are created lazily on first connection, so only already-active
-    ///   holders are updated here;
-    /// - users whose limits did not change are skipped entirely (bucket state kept,
-    ///   no burst refill), so a sync costs O(changed) instead of O(all users).
+    /// Zero-limit users have no policy entry. Keep the policy lock through
+    /// publication to avoid a first connection racing an in-flight update.
     fn apply_user_policies(&self, users: &[UserInfo], full: bool) {
         let now = now_unix();
-        let mut changed: Vec<(i64, u64, u64, i64)> = Vec::new();
-        {
-            let mut policies = self.policies.write();
-            for u in users {
-                let has_base = u.speed_limit > 0 || u.device_limit > 0 || u.conn_limit > 0;
-                let spec = match policies.get_mut(&u.id) {
-                    Some(p) => {
-                        let has_override = (p.dynamic_speed_limit > 0 && p.dynamic_expire > now)
-                            || (p.share_divisor > 1 && p.share_expire > now);
-                        let same = p.speed_limit == u.speed_limit
-                            && p.device_limit == u.device_limit
-                            && p.conn_limit == u.conn_limit;
-                        if !has_base && !has_override {
-                            // Back to 0/0/0: drop the entry (no limits == absent).
-                            policies.remove(&u.id);
-                            if same {
-                                continue;
-                            }
-                            (self.node_speed_limit, 0, 0)
-                        } else if same {
-                            continue;
-                        } else {
-                            p.speed_limit = u.speed_limit;
-                            p.device_limit = u.device_limit;
-                            p.conn_limit = u.conn_limit;
-                            p.speed_buckets_spec(self.node_speed_limit, now)
-                        }
-                    }
-                    None if !has_base => continue,
-                    None => {
-                        let p = UserPolicy {
-                            speed_limit: u.speed_limit,
-                            device_limit: u.device_limit,
-                            conn_limit: u.conn_limit,
-                            ..UserPolicy::default()
-                        };
-                        let spec = p.speed_buckets_spec(self.node_speed_limit, now);
-                        policies.insert(u.id, p);
-                        spec
-                    }
-                };
-                changed.push((u.id, spec.0, spec.1, spec.2));
-            }
-            if full {
-                let alive: FxHashSet<i64> = users.iter().map(|u| u.id).collect();
-                policies.retain(|uid, _| alive.contains(uid));
-                drop(policies);
-                self.buckets.write().retain(|uid, _| alive.contains(uid));
-            }
-        }
-        if changed.is_empty() {
-            return;
-        }
-        // Only already-active holders; offline users create theirs lazily on connect.
+        let mut dynamic = full.then(|| self.dynamic.lock());
+        let mut policies = self.policies.write();
         let buckets = self.buckets.read();
-        for (uid, base_mbps, ov_mbps, ov_exp) in changed {
-            if let Some(holder) = buckets.get(&uid) {
-                holder.update(
-                    TokenBucket::from_mbps(base_mbps, 0),
-                    TokenBucket::from_mbps(ov_mbps, ov_exp),
-                );
+        for u in users {
+            if u.speed_limit == 0
+                && u.device_limit == 0
+                && u.conn_limit == 0
+                && !policies.contains_key(&u.id)
+            {
+                continue;
             }
+            let p = policies.entry(u.id).or_default();
+            let speed_changed = p.speed_limit != u.speed_limit;
+            p.speed_limit = u.speed_limit;
+            p.device_limit = u.device_limit;
+            p.conn_limit = u.conn_limit;
+            if speed_changed && let Some(holder) = buckets.get(&u.id) {
+                holder.set_plan(p.speed_plan(self.node_speed_limit), now);
+            }
+            if p.empty(now) {
+                policies.remove(&u.id);
+            }
+        }
+        drop(buckets);
+        if let Some(state) = dynamic.as_mut() {
+            let alive: FxHashSet<i64> = users.iter().map(|u| u.id).collect();
+            policies.retain(|uid, _| alive.contains(uid));
+            self.buckets.write().retain(|uid, _| alive.contains(uid));
+            let before = state.active.len();
+            state.active.retain(|uid, _| alive.contains(uid));
+            state.needs_snapshot |= before != state.active.len();
+            state.traffic.users.retain(|uid, _| alive.contains(uid));
         }
     }
 
     /// Immediately remove policies & buckets for deleted UIDs (used by WS `sync.user.delta` remove).
     pub fn remove_uids(&self, uids: &[i64]) {
+        let mut state = self.dynamic.lock();
         let mut policies = self.policies.write();
         let mut buckets = self.buckets.write();
         for uid in uids {
             policies.remove(uid);
             buckets.remove(uid);
+            if state.active.remove(uid).is_some() {
+                state.needs_snapshot = true;
+            }
+            state.traffic.users.remove(uid);
         }
     }
 
     pub fn update_speed_share(&self, uid: i64, divisor: u64, ttl_secs: i64) -> bool {
         let now = now_unix();
         let mut policies = self.policies.write();
-        // Sparse storage: a user with 0/0/0 limits has no entry but can still be
-        // subject to the node-wide limit, so the share must apply to them too.
         let p = policies.entry(uid).or_default();
-        let old_eff = p.effective_speed_limit(self.node_speed_limit, now).0;
+        let old_eff = p.speed_plan(self.node_speed_limit).effective_bps(now);
         if divisor <= 1 || ttl_secs <= 0 {
             p.share_divisor = 0;
             p.share_expire = 0;
         } else {
             p.share_divisor = divisor;
-            p.share_expire = now + ttl_secs;
+            p.share_expire = now.saturating_add(ttl_secs);
         }
-        let (base_mbps, ov_mbps, ov_exp) = p.speed_buckets_spec(self.node_speed_limit, now);
-        let new_eff = if ov_mbps > 0 { ov_mbps } else { base_mbps };
-        drop(policies);
-        self.apply_buckets(uid, base_mbps, ov_mbps, ov_exp);
+        let plan = p.speed_plan(self.node_speed_limit);
+        if p.empty(now) {
+            policies.remove(&uid);
+        }
+        if let Some(holder) = self.buckets.read().get(&uid) {
+            holder.set_plan(plan, now);
+        }
+        let new_eff = plan.effective_bps(now);
         new_eff > 0 && (old_eff == 0 || new_eff < old_eff)
     }
 
-    pub fn apply_dynamic_speed_limit(&self, uid: i64, limit_mbps: u64, duration_secs: i64) {
-        let now = now_unix();
+    fn set_dynamic(&self, uid: i64, bps: u64, until: i64, now: i64) {
         let mut policies = self.policies.write();
-        let p = policies.entry(uid).or_default();
-        if limit_mbps == 0 || duration_secs <= 0 {
-            p.dynamic_speed_limit = 0;
-            p.dynamic_expire = 0;
-        } else {
-            p.dynamic_speed_limit = limit_mbps;
-            p.dynamic_expire = now + duration_secs;
-        }
-        let (base_mbps, ov_mbps, ov_exp) = p.speed_buckets_spec(self.node_speed_limit, now);
-        drop(policies);
-        self.apply_buckets(uid, base_mbps, ov_mbps, ov_exp);
-    }
-
-    /// Node-local dynamic speed limit (V2bX-pro `checkDynamicSpeed`): the average
-    /// rate since the last check is compared with the trigger once `trigger_time`
-    /// has passed. With `global` the panel judges across nodes and pushes
-    /// `speed.limit` over the WebSocket, so the node only judges itself while the
-    /// WebSocket is down. `slack` absorbs report-tick jitter.
-    pub fn record_local_traffic(&self, traffic: &[UserTraffic], ws_connected: bool, slack: Duration) {
-        let cfg = self.dynamic_cfg.read().clone();
-        let mut acc = self.local_dyn_traffic.lock();
-        let cfg = match cfg {
-            Some(c)
-                if c.enable
-                    && !(c.global && ws_connected)
-                    && in_time_ranges(&c.periods, now_unix()) =>
-            {
-                c
-            }
-            _ => {
-                *acc = DynTraffic::default();
-                return;
-            }
-        };
-        for t in traffic {
-            let delta = t.upload.saturating_add(t.download);
-            if delta > 0 {
-                let b = acc.bytes.entry(t.uid).or_insert(0);
-                *b = b.saturating_add(delta);
-            }
-        }
-        let trigger_time = if cfg.trigger_time > 0 { cfg.trigger_time } else { 60 };
-        let since = acc.since.elapsed();
-        if since + slack < Duration::from_secs(trigger_time) {
+        if bps == 0 && !policies.contains_key(&uid) {
             return;
         }
-        let elapsed = since.as_secs().max(1);
-        let trigger_speed = if cfg.trigger_speed > 0 { cfg.trigger_speed } else { 100 };
-        let limit_speed = if cfg.limit_speed > 0 { cfg.limit_speed } else { 30 };
-        let limit_time = if cfg.limit_time > 0 { cfg.limit_time } else { 600 };
-        let trigger_bps = trigger_speed.saturating_mul(1_000_000) / 8;
-        let whitelist: HashSet<i64> = cfg
-            .white_user_ids
-            .split(',')
-            .filter_map(|s| s.trim().parse::<i64>().ok())
-            .collect();
-        let totals = std::mem::take(&mut *acc).bytes;
-        drop(acc);
+        let p = policies.entry(uid).or_default();
+        if p.dynamic_bps == bps && p.dynamic_expire == until {
+            return;
+        }
+        p.dynamic_bps = bps;
+        p.dynamic_expire = until;
+        let plan = p.speed_plan(self.node_speed_limit);
+        if p.empty(now) {
+            policies.remove(&uid);
+        }
+        if let Some(holder) = self.buckets.read().get(&uid) {
+            holder.set_plan(plan, now);
+        }
+    }
+
+    pub fn record_local_traffic(
+        &self,
+        traffic: &[UserTraffic],
+        ws_connected: bool,
+        slack: Duration,
+    ) {
+        let elapsed = self.dynamic.lock().traffic.last.elapsed();
+        self.record_local_traffic_sample(traffic, ws_connected, elapsed, slack);
+    }
+
+    /// Use fresh byte deltas and the interval measured at collection time,
+    /// independently of HTTP latency. Empty intervals age the rolling window too.
+    pub fn record_local_traffic_sample(
+        &self,
+        traffic: &[UserTraffic],
+        panel_healthy: bool,
+        elapsed: Duration,
+        slack: Duration,
+    ) {
+        let mut state = self.dynamic.lock();
         let now = now_unix();
-        for (uid, total) in totals {
-            if whitelist.contains(&uid) {
+        let Some(cfg) = state.cfg.as_ref() else {
+            return;
+        };
+        let Some((start, end)) = current_period(&state.ranges, now)
+            .filter(|_| cfg.enable && !(cfg.global && panel_healthy))
+        else {
+            state.traffic = DynTraffic::default();
+            return;
+        };
+        let defaulted = |v, fallback| if v == 0 { fallback } else { v };
+        let window_secs = defaulted(cfg.trigger_time, 60);
+        let trigger_bps = defaulted(cfg.trigger_speed, 100).saturating_mul(1_000_000);
+        let limit_mbps = defaulted(cfg.limit_speed, 30);
+        let limit_bps = limit_mbps.saturating_mul(1_000_000);
+        let duration = defaulted(cfg.limit_time, 600).min(i64::MAX as u64) as i64;
+        let until = now.saturating_add(duration).min(end);
+        let window_ms = window_secs.saturating_mul(1000);
+        let elapsed_ms = elapsed.as_millis().min(u64::MAX as u128) as u64;
+        if elapsed_ms == 0 {
+            return;
+        }
+        // Keep only the part of the sample inside the current period and
+        // after any previous limit expired, as in the panel's rolling window.
+        if state.traffic.period_start != start {
+            state.traffic = DynTraffic {
+                period_start: start,
+                ..DynTraffic::default()
+            };
+        }
+        state.traffic.last = Instant::now();
+        let end_ms = state.traffic.elapsed_ms.saturating_add(elapsed_ms);
+        state.traffic.elapsed_ms = end_ms;
+        let since = |at| (now.saturating_sub(at).max(0) as u64).saturating_mul(1000);
+        let available = elapsed_ms.min(since(start));
+        for t in traffic {
+            let bytes = t.upload.saturating_add(t.download);
+            if bytes == 0 || t.uid <= 0 || state.exempt(t.uid) {
                 continue;
             }
-            let avg = total / elapsed;
-            if avg < trigger_bps {
+            let duration = state
+                .active
+                .get(&t.uid)
+                .map_or(available, |&exp| available.min(since(exp)));
+            if duration == 0 {
                 continue;
             }
-            let limited = self
-                .policies
-                .read()
-                .get(&uid)
-                .is_some_and(|p| p.dynamic_speed_limit > 0 && p.dynamic_expire > now);
-            if limited {
-                continue;
+            let bytes = if duration < elapsed_ms {
+                (bytes as u128 * duration as u128 / elapsed_ms as u128) as u64
+            } else {
+                bytes
+            };
+            state
+                .traffic
+                .users
+                .entry(t.uid)
+                .or_default()
+                .push(end_ms, duration, bytes);
+        }
+        state.active.retain(|uid, until| {
+            if *until > now {
+                return true;
             }
-            self.apply_dynamic_speed_limit(uid, limit_speed, limit_time as i64);
-            let avg_mbps = avg * 8 / 1_000_000;
+            self.set_dynamic(*uid, 0, 0, now);
+            false
+        });
+        // Match the panel's 25 ms tolerance at the initial sample boundary.
+        let jitter = slack.as_millis().min(25) as u64;
+        if end_ms.saturating_add(jitter) < window_ms {
+            return;
+        }
+        let start_ms = end_ms.saturating_sub(window_ms);
+        let mut hits = Vec::new();
+        state.traffic.users.retain(|uid, history| {
+            let observed_ms = (end_ms - history.since_ms).min(window_ms);
+            if observed_ms.saturating_add(jitter) < window_ms {
+                return true;
+            }
+            let bytes = history.bytes_since(start_ms);
+            let bps = bytes.saturating_mul(8000) / observed_ms as u128;
+            if bps >= trigger_bps as u128 {
+                hits.push((*uid, bps / 1_000_000));
+                false
+            } else {
+                bytes > 0
+            }
+        });
+        for (uid, avg_mbps) in hits {
+            state.needs_snapshot = true;
+            state.active.insert(uid, until);
+            self.set_dynamic(uid, limit_bps, until, now);
             self.push_violation(ViolationItem {
                 uid,
                 kind: "speed".to_string(),
                 ip: String::new(),
                 target: format!("{avg_mbps}Mbps"),
                 detail: format!(
-                    "{elapsed} 秒均速 {avg_mbps}Mbps，限速 {limit_speed}Mbps {} 分钟",
-                    limit_time.div_ceil(60)
+                    "{window_secs} 秒均速 {avg_mbps}Mbps，限速 {limit_mbps}Mbps {} 分钟",
+                    ((until - now) as u64).div_ceil(60)
                 ),
                 at: now,
             });
-        }
-    }
-
-    fn apply_buckets(&self, uid: i64, base_mbps: u64, ov_mbps: u64, ov_exp: i64) {
-        let base_b = TokenBucket::from_mbps(base_mbps, 0);
-        let ov_b = TokenBucket::from_mbps(ov_mbps, ov_exp);
-        let mut buckets = self.buckets.write();
-        if let Some(holder) = buckets.get(&uid) {
-            holder.update(base_b, ov_b);
-        } else {
-            buckets.insert(uid, Arc::new(BucketHolder::new(base_b, ov_b)));
         }
     }
 
@@ -963,15 +1188,11 @@ impl NodeLimiter {
         let ip_str = ip.to_string();
 
         // 2. Policy lookup (sparse: absent entry means user is authenticated with 0/0/0 limits)
-        let (device_limit, user_conn_limit, bucket_spec) = {
+        let (device_limit, user_conn_limit) = {
             let policies = self.policies.read();
             match policies.get(&uid) {
-                Some(p) => (
-                    p.device_limit,
-                    p.conn_limit,
-                    p.speed_buckets_spec(self.node_speed_limit, now),
-                ),
-                None => (0, 0, (self.node_speed_limit, 0, 0)),
+                Some(p) => (p.device_limit, p.conn_limit),
+                None => (0, 0),
             }
         };
 
@@ -1088,14 +1309,16 @@ impl NodeLimiter {
             if let Some(h) = self.buckets.read().get(&uid).cloned() {
                 Some(h)
             } else {
-                let (base_mbps, ov_mbps, ov_exp) = bucket_spec;
-                let base_b = TokenBucket::from_mbps(base_mbps, 0);
-                let ov_b = TokenBucket::from_mbps(ov_mbps, ov_exp);
+                let policies = self.policies.read();
+                let plan = policies
+                    .get(&uid)
+                    .unwrap_or(&UserPolicy::default())
+                    .speed_plan(self.node_speed_limit);
                 let mut buckets = self.buckets.write();
                 Some(
                     buckets
                         .entry(uid)
-                        .or_insert_with(|| Arc::new(BucketHolder::new(base_b, ov_b)))
+                        .or_insert_with(|| Arc::new(BucketHolder::from_plan(plan, now)))
                         .clone(),
                 )
             }
@@ -1489,33 +1712,80 @@ fn egress_for(table: Option<&EgressTable>, uid: i64) -> Result<Option<&ParsedOut
     }
 }
 
-/// "HH:MM-HH:MM,..." in UTC+8; an end before the start wraps past midnight.
-/// Empty (or nothing parseable) means all day, like V2bX-pro `inTimeRanges`.
-fn in_time_ranges(periods: &str, now_unix: i64) -> bool {
+const DAY: i64 = 86_400;
+
+/// Precompute the union of contiguous UTC+8 ranges, including across midnight.
+/// Empty or unparseable configuration means all day. Equal endpoints mean off.
+fn parse_time_ranges(periods: &str) -> Vec<(i64, i64)> {
     fn hhmm(s: &str) -> Option<i64> {
         let (h, m) = s.trim().split_once(':')?;
         let (h, m): (i64, i64) = (h.trim().parse().ok()?, m.trim().parse().ok()?);
-        ((0..=24).contains(&h) && (0..60).contains(&m) && h * 60 + m <= 1440).then_some(h * 60 + m)
+        ((0..=24).contains(&h) && (0..60).contains(&m) && h * 60 + m <= 1440)
+            .then_some(h * 3600 + m * 60)
     }
-    let ranges: Vec<(i64, i64)> = periods
-        .split(',')
-        .filter_map(|p| {
-            let (a, b) = p.split_once('-')?;
-            Some((hhmm(a)?, hhmm(b)?))
-        })
-        .collect();
+    let mut ranges = Vec::new();
+    for (start, end) in periods.split(',').filter_map(|p| {
+        let (a, b) = p.split_once('-')?;
+        Some((hhmm(a)?, hhmm(b)?))
+    }) {
+        if start <= end {
+            ranges.push((start, end));
+        } else {
+            ranges.push((start, DAY));
+            ranges.push((0, end));
+        }
+    }
     if ranges.is_empty() {
-        return true;
+        return vec![(0, DAY)];
     }
-    let cur = (now_unix + 8 * 3600).rem_euclid(86_400) / 60;
-    ranges
-        .iter()
-        .any(|&(s, e)| if s <= e { cur >= s && cur < e } else { cur >= s || cur < e })
+    ranges.sort_unstable();
+    let mut merged: Vec<(i64, i64)> = Vec::new();
+    for (start, end) in ranges {
+        if start == end {
+            continue;
+        }
+        if let Some(last) = merged.last_mut()
+            && start <= last.1
+        {
+            last.1 = last.1.max(end);
+        } else {
+            merged.push((start, end));
+        }
+    }
+    if merged.len() > 1 && merged[0].0 == 0 && merged.last().unwrap().1 == DAY {
+        merged[0].0 = merged.pop().unwrap().0 - DAY;
+    }
+    merged
+}
+
+fn current_period(ranges: &[(i64, i64)], now: i64) -> Option<(i64, i64)> {
+    if ranges == [(0, DAY)] {
+        return Some((i64::MIN, i64::MAX));
+    }
+    let midnight = now - (now + 8 * 3600).rem_euclid(DAY);
+    for &(start, end) in ranges {
+        let day = if start < 0 && now >= midnight + DAY + start {
+            midnight + DAY
+        } else {
+            midnight
+        };
+        if (day + start..day + end).contains(&now) {
+            return Some((day + start, day + end));
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+fn in_time_ranges(periods: &str, now: i64) -> bool {
+    current_period(&parse_time_ranges(periods), now).is_some()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ratelimit::TokenBucket;
+    use crate::types::SpeedLimitItem;
 
     fn u(id: i64, speed: u64, dev: usize, conn: usize) -> UserInfo {
         UserInfo {
@@ -1910,6 +2180,7 @@ mod tests {
             limit_time: 0,
             white_user_ids: "3, 7,x".into(),
             global: true,
+            ..Default::default()
         }));
         assert!(l.is_dynamic_whitelisted(7) && l.is_dynamic_whitelisted(3));
         assert!(!l.is_dynamic_whitelisted(4));
@@ -1927,16 +2198,301 @@ mod tests {
             limit_time: 60,
             white_user_ids: String::new(),
             global: true,
+            ..Default::default()
         }));
         let heavy = [UserTraffic { uid: 3, upload: 10_000_000, download: 0 }];
         let slack = Duration::from_secs(5);
-        l.record_local_traffic(&heavy, true, slack);
+        l.record_local_traffic_sample(&heavy, true, Duration::from_secs(1), slack);
         assert!(l.policies.read().get(&3).is_none());
-        l.record_local_traffic(&heavy, false, slack);
-        assert_eq!(l.policies.read().get(&3).map(|p| p.dynamic_speed_limit), Some(5));
+        l.record_local_traffic_sample(&heavy, false, Duration::from_secs(1), slack);
+        assert_eq!(l.policies.read().get(&3).map(|p| p.dynamic_bps), Some(5_000_000));
         let v = l.drain_violations();
         assert_eq!(v.len(), 1);
         assert_eq!(v[0].kind, "speed");
+    }
+
+    fn rule() -> DynamicSpeedLimit {
+        DynamicSpeedLimit {
+            enable: true,
+            global: true,
+            trigger_time: 60,
+            trigger_speed: 8,
+            limit_speed: 3,
+            limit_time: 300,
+            version: "v1".into(),
+            ..Default::default()
+        }
+    }
+
+    fn item(id: i64, revision: u64, limit_bps: u64) -> SpeedLimitItem {
+        SpeedLimitItem {
+            id,
+            revision,
+            limit_bps,
+            expires_at: if limit_bps > 0 { now_unix() + 300 } else { 0 },
+            ..Default::default()
+        }
+    }
+
+    fn batch(revision: u64, full: bool, users: Vec<SpeedLimitItem>) -> SpeedLimitBatch {
+        SpeedLimitBatch {
+            version: "v1".into(),
+            revision,
+            full,
+            users,
+        }
+    }
+
+    #[test]
+    fn snapshots_preserve_later_deltas_and_tombstones_per_uid() {
+        let l = NodeLimiter::new(&LimitConfig::default());
+        let mut cfg = rule();
+        cfg.snapshot = Some(batch(1, true, vec![item(1, 1, 123_456)]));
+        l.update_dynamic_config(Some(cfg.clone()));
+        assert_eq!(l.speed_ack(), Some(("v1".into(), 1)));
+        assert!(l.apply_speed_batch(batch(6, false, vec![item(1, 6, 0), item(2, 5, 123_457)])));
+        assert!(l.apply_speed_batch(batch(4, false, vec![item(3, 4, 123_458)])));
+        assert_eq!(l.policies.read().get(&3).unwrap().dynamic_bps, 123_458);
+        assert!(l.apply_speed_batch(batch(4, true, vec![item(1, 1, 111_111)])));
+        assert_eq!(l.speed_ack(), Some(("v1".into(), 4)));
+        assert_eq!(l.policies.read().get(&2).unwrap().dynamic_bps, 123_457);
+        assert!(!l.policies.read().contains_key(&1));
+        assert!(!l.policies.read().contains_key(&3));
+        l.update_dynamic_config(Some(cfg)); // replayed config snapshot
+        assert_eq!(l.speed_ack(), Some(("v1".into(), 4)));
+        assert!(l.apply_speed_batch(batch(6, false, vec![item(1, 6, 123_459)])));
+        assert!(l.apply_speed_batch(batch(7, true, vec![])));
+        assert!(l.apply_speed_batch(batch(5, false, vec![item(2, 5, 123_457)])));
+        assert!(l.policies.read().is_empty());
+        assert!(l.dynamic.lock().revisions.is_empty());
+    }
+
+    #[test]
+    fn local_changes_require_a_full_snapshot_even_if_the_count_is_unchanged() {
+        let l = NodeLimiter::new(&LimitConfig::default());
+        let mut cfg = rule();
+        l.update_dynamic_config(Some(cfg.clone()));
+        let snapshot = batch(5, true, vec![item(1, 5, 7_000), item(2, 5, 9_000)]);
+        assert!(l.apply_speed_batch(snapshot.clone()));
+        assert_eq!(l.speed_checkpoint(), Some(("v1".into(), 5, 2)));
+        cfg.white_user_ids = "1".into();
+        l.update_dynamic_config(Some(cfg)); // seat changed but Redis was unavailable
+        assert!(!l.policies.read().contains_key(&1));
+        assert_eq!(l.policies.read().get(&2).unwrap().dynamic_bps, 9_000);
+        assert!(l.speed_checkpoint().is_none());
+        l.record_local_traffic_sample(
+            &[UserTraffic { uid: 3, upload: 0, download: 90_000_000 }],
+            false,
+            Duration::from_secs(60),
+            Duration::ZERO,
+        );
+        assert_eq!(l.dynamic.lock().active.len(), 2);
+        assert!(l.speed_checkpoint().is_none());
+        assert!(l.apply_speed_batch(snapshot));
+        assert!(!l.policies.read().contains_key(&3));
+        assert_eq!(l.speed_checkpoint(), Some(("v1".into(), 5, 1)));
+        l.remove_uids(&[2]);
+        assert!(l.speed_checkpoint().is_none());
+    }
+
+    #[test]
+    fn reject_invalid_and_wrong_version_batches_atomically() {
+        let l = NodeLimiter::new(&LimitConfig::default());
+        l.update_dynamic_config(Some(rule()));
+        assert!(l.apply_speed_batch(batch(1, true, vec![item(7, 1, 8)])));
+        for invalid in [
+            SpeedLimitBatch {
+                version: "other".into(),
+                ..batch(2, true, vec![])
+            },
+            batch(2, true, vec![item(7, 2, 0), item(8, 2, 1)]),
+            batch(2, true, vec![item(9, 3, 123_456)]),
+            batch(2, true, vec![item(7, 2, 123_456), item(7, 2, 0)]),
+            batch(
+                2,
+                true,
+                vec![SpeedLimitItem {
+                    expires_at: 0,
+                    ..item(1, 2, 1234)
+                }],
+            ),
+            serde_json::from_str(
+                r#"{"version":"v1","revision":2,"full":true,
+                "users":[{"id":7,"revision":2}]}"#,
+            )
+            .unwrap(),
+            serde_json::from_str(r#"{"users":[{"id":7,"limit_speed":1,"limit_time":30}]}"#)
+                .unwrap(),
+        ] {
+            assert!(!l.apply_speed_batch(invalid));
+            assert_eq!(l.speed_ack(), Some(("v1".into(), 1)));
+            assert_eq!(l.policies.read().get(&7).unwrap().dynamic_bps, 8);
+        }
+        assert!(
+            serde_json::from_str::<SpeedLimitBatch>(r#"{"version":"v1","revision":3,"full":true}"#)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn legacy_panel_uses_relative_durations_only_with_legacy_config() {
+        let l = NodeLimiter::new(&LimitConfig::default());
+        let cfg = DynamicSpeedLimit {
+            version: String::new(),
+            ..rule()
+        };
+        l.update_dynamic_config(Some(cfg));
+        assert_eq!(l.dynamic_version(), Some((true, String::new())));
+        assert!(
+            l.apply_speed_batch(
+                serde_json::from_str(r#"{"users":[{"id":7,"limit_speed":2,"limit_time":30}]}"#)
+                    .unwrap()
+            )
+        );
+        assert_eq!(l.policies.read().get(&7).unwrap().dynamic_bps, 2_000_000);
+        assert!(l.speed_ack().is_none());
+        l.update_dynamic_config(None);
+        assert!(l.policies.read().is_empty());
+    }
+
+    #[test]
+    fn config_reload_keeps_connections_and_fixed_share_but_revokes_stale_limits() {
+        let l = NodeLimiter::new(&LimitConfig::default());
+        l.sync_users(&[u(7, 1, 0, 0)]);
+        let _guard = l.check_and_register(7, "1.1.1.1".parse().unwrap(), false);
+        let get = || active_bucket(&l, 7).unwrap();
+        l.update_dynamic_config(Some(rule()));
+        assert!(l.update_speed_share(7, 3, 180));
+        assert_eq!(get().rate_bps(), 333_333);
+        let first = batch(9, true, vec![item(7, 9, 100_003)]);
+        assert!(l.apply_speed_batch(first.clone()));
+        let old = get();
+        assert_eq!(old.rate_bps(), 100_003);
+        assert!(l.apply_speed_batch(first.clone()));
+        assert!(Arc::ptr_eq(&old, &get()));
+        let mut cfg = rule();
+        cfg.white_user_ids = "7".into();
+        cfg.snapshot = Some(first.clone());
+        l.update_dynamic_config(Some(cfg));
+        assert_eq!(get().rate_bps(), 333_333);
+        let disabled = DynamicSpeedLimit {
+            enable: false,
+            version: "v2".into(),
+            ..rule()
+        };
+        l.update_dynamic_config(Some(disabled));
+        assert!(!l.apply_speed_batch(first));
+        assert_eq!(get().rate_bps(), 333_333);
+        l.update_speed_share(7, 1, 0);
+        assert_eq!(get().rate_bps(), 1_000_000);
+    }
+
+    #[test]
+    fn rolling_window_weights_partial_samples_and_ages_out_idle_bytes() {
+        let l = NodeLimiter::new(&LimitConfig::default());
+        l.update_dynamic_config(Some(rule()));
+        let tick = |seconds, bytes: u64| {
+            let row = UserTraffic {
+                uid: 7,
+                upload: bytes / 2,
+                download: bytes / 2,
+            };
+            l.record_local_traffic_sample(
+                &[row],
+                false,
+                Duration::from_secs(seconds),
+                Duration::ZERO,
+            );
+        };
+        tick(40, 32_000_000);
+        tick(30, 30_000_000); // 30/40 * 32 + 30 = 54 MB in 60 s
+        assert!(l.policies.read().is_empty());
+        tick(10, 14_000_000); // 20/40 * 32 + 30 + 14 = 60 MB
+        assert_eq!(l.policies.read().get(&7).unwrap().dynamic_bps, 3_000_000);
+        assert!(l.apply_speed_batch(batch(0, true, vec![])));
+        tick(30, 40_000_000);
+        tick(70, 0);
+        tick(30, 30_000_000);
+        assert!(l.policies.read().is_empty());
+        assert!(l.dynamic.lock().traffic.users.contains_key(&7));
+        l.update_dynamic_config(Some(DynamicSpeedLimit {
+            version: "v2".into(),
+            ..rule()
+        }));
+        assert!(l.dynamic.lock().traffic.users.is_empty());
+    }
+
+    #[test]
+    fn local_window_requires_a_full_observation_for_each_user() {
+        let l = NodeLimiter::new(&LimitConfig::default());
+        l.update_dynamic_config(Some(rule()));
+        let sample = [UserTraffic {
+            uid: 7,
+            upload: 0,
+            download: 60_000_000,
+        }];
+        let tick = |rows: &[UserTraffic], secs| {
+            l.record_local_traffic_sample(rows, false, Duration::from_secs(secs), Duration::ZERO);
+        };
+        tick(&[], 600);
+        tick(&sample, 10);
+        assert!(l.policies.read().is_empty());
+        tick(&[], 50);
+        assert!(l.policies.read().contains_key(&7));
+    }
+
+    #[test]
+    fn fallback_is_reconciled_even_by_a_same_revision_snapshot_and_respects_exemptions() {
+        let l = NodeLimiter::new(&LimitConfig::default());
+        let cfg = DynamicSpeedLimit {
+            white_user_ids: "1，2  3".into(),
+            exempt_uid_from: 100,
+            snapshot: Some(batch(1, true, vec![])),
+            ..rule()
+        };
+        l.update_dynamic_config(Some(cfg));
+        let rows = [1, 2, 3, 4, 100, 101].map(|uid| UserTraffic {
+            uid,
+            upload: 0,
+            download: 100_000_000,
+        });
+        l.record_local_traffic_sample(&rows, false, Duration::from_secs(60), Duration::ZERO);
+        assert_eq!(l.policies.read().len(), 1);
+        assert!(l.policies.read().contains_key(&4));
+        assert!(l.apply_speed_batch(batch(1, true, vec![])));
+        assert!(l.policies.read().is_empty());
+        assert!(l.apply_speed_batch(batch(2, false, vec![item(1, 2, 8), item(100, 2, 8)])));
+        assert!(l.policies.read().is_empty());
+    }
+
+    #[test]
+    fn cross_midnight_union_clips_expiry_and_rejects_out_of_hours_limits() {
+        let t = 1_767_270_600; // 20:30 UTC+8
+        let periods = "20:00-23:00,22:00-00:00,00:00-02:00";
+        let ranges = parse_time_ranges(periods);
+        let until = t + 5 * 3600 + 1800;
+        assert_eq!(current_period(&ranges, t), Some((t - 1800, until)));
+        assert_eq!(current_period(&ranges, until - 1), Some((t - 1800, until)));
+        assert_eq!(current_period(&ranges, until), None);
+        let l = NodeLimiter::new(&LimitConfig::default());
+        l.update_dynamic_config(Some(DynamicSpeedLimit {
+            periods: periods.into(),
+            ..rule()
+        }));
+        let grant = |revision| {
+            batch(
+                revision,
+                false,
+                vec![SpeedLimitItem {
+                    expires_at: until + 60,
+                    ..item(1, revision, 1_000_000)
+                }],
+            )
+        };
+        assert!(l.apply_batch(&mut l.dynamic.lock(), grant(1), t));
+        assert_eq!(l.policies.read().get(&1).unwrap().dynamic_expire, until);
+        assert!(l.apply_batch(&mut l.dynamic.lock(), grant(2), until));
+        assert!(l.policies.read().is_empty());
     }
 
     #[test]
