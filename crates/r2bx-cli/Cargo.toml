@@ -29,3 +29,6 @@ zip.workspace = true
 r2bx-common = { path = "../r2bx-common" }
 r2bx-core = { path = "../r2bx-core" }
 r2bx-panel = { path = "../r2bx-panel" }
+
+[dev-dependencies]
+httpdate.workspace = true

@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, Ipv4Addr};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
@@ -380,6 +380,12 @@ pub struct NodeLimiter {
     ip_watch: ArcSwap<Option<IpWatchMonitor>>,
     ip_watch_cfg: Mutex<Option<IPWatch>>,
     dynamic: Mutex<DynamicState>,
+    /// Panel clock minus this machine's clock, in seconds. Periods and the
+    /// panel's absolute expiries are on the panel's clock; policies and buckets
+    /// are on this machine's, so the hot path never needs the offset.
+    clock_offset: AtomicI64,
+    /// The node's tag, for log lines: several nodes can share one process.
+    label: OnceLock<String>,
     violations: Mutex<Vec<ViolationItem>>,
     /// (uid, kind) -> unix time of the last queued report, for dedupe.
     violation_seen: Mutex<FxHashMap<(i64, String), i64>>,
@@ -434,6 +440,8 @@ impl NodeLimiter {
             ip_watch: ArcSwap::from_pointee(None),
             ip_watch_cfg: Mutex::new(None),
             dynamic: Mutex::new(DynamicState::default()),
+            clock_offset: AtomicI64::new(0),
+            label: OnceLock::new(),
             violations: Mutex::new(Vec::new()),
             violation_seen: Mutex::new(FxHashMap::default()),
             ssh_guard: SshGuard::new(),
@@ -471,6 +479,34 @@ impl NodeLimiter {
 
     pub fn allow_bt(&self) -> bool {
         self.allow_bt.load(Ordering::Relaxed)
+    }
+
+    /// Name this limiter's node in its log lines. Only the first call counts.
+    pub fn set_label(&self, label: &str) {
+        let _ = self.label.set(label.to_string());
+    }
+
+    fn tag(&self) -> &str {
+        self.label.get().map_or("", String::as_str)
+    }
+
+    /// Tell the limiter how far the panel's clock is from this machine's
+    /// (`panel - local`, seconds). Returns the previous offset when it changed.
+    ///
+    /// Expiries applied so far were converted with the old offset, so the next
+    /// report asks the panel for a full snapshot and re-bases them.
+    pub fn set_clock_offset(&self, secs: i64) -> Option<i64> {
+        // Asked on every turn of the node loop: the usual answer takes no lock.
+        if self.clock_offset.load(Ordering::Relaxed) == secs {
+            return None;
+        }
+        let mut state = self.dynamic.lock();
+        let old = self.clock_offset.swap(secs, Ordering::Relaxed);
+        if old == secs {
+            return None;
+        }
+        state.needs_snapshot = true;
+        Some(old)
     }
 
     pub fn is_dynamic_whitelisted(&self, uid: i64) -> bool {
@@ -513,9 +549,25 @@ impl NodeLimiter {
                 next.revisions = std::mem::take(&mut state.revisions);
                 next.needs_snapshot = true;
             }
+            match &next.cfg {
+                Some(c) => tracing::info!(
+                    tag = self.tag(),
+                    enable = c.enable,
+                    global = c.global,
+                    version = %c.version,
+                    periods = %c.periods,
+                    trigger_mbps = c.trigger_speed,
+                    window_secs = c.trigger_time,
+                    limit_mbps = c.limit_speed,
+                    limit_secs = c.limit_time,
+                    "Dynamic speed policy updated"
+                ),
+                None => tracing::info!(tag = self.tag(), "Dynamic speed policy removed"),
+            }
             state.active.retain(|uid, _| {
                 if next.exempt(*uid) {
                     self.set_dynamic(*uid, 0, 0, now);
+                    tracing::info!(tag = self.tag(), uid, "Dynamic speed limit lifted: user is now exempt");
                     return false;
                 }
                 true
@@ -527,8 +579,16 @@ impl NodeLimiter {
             if !snapshot.is_some_and(|batch| batch.full && self.apply_batch(&mut state, batch, now))
                 && !state.needs_snapshot
             {
+                let cleared = state.active.len();
                 for (uid, _) in state.active.drain() {
                     self.set_dynamic(uid, 0, 0, now);
+                }
+                if cleared > 0 {
+                    tracing::info!(
+                        tag = self.tag(),
+                        users = cleared,
+                        "Dynamic speed limits lifted: they belonged to the previous policy"
+                    );
                 }
             }
         } else if let Some(batch) = snapshot.filter(|batch| batch.full) {
@@ -543,44 +603,80 @@ impl NodeLimiter {
     }
 
     fn apply_batch(&self, state: &mut DynamicState, batch: SpeedLimitBatch, now: i64) -> bool {
-        let Some(cfg) = state.cfg.as_ref() else {
-            return false;
+        let Err((malformed, reason)) = self.try_apply_batch(state, &batch, now) else {
+            return true;
         };
-        if cfg.version != batch.version
-            || !cfg.global
-            || !(cfg.enable || batch.full && batch.users.is_empty())
-        {
-            return false;
+        // Nothing of a refused batch is applied; the caller refreshes the config.
+        let have = state.cfg.as_ref().map_or("", |c| c.version.as_str());
+        if malformed {
+            tracing::warn!(
+                tag = self.tag(), reason, version = %batch.version, revision = batch.revision,
+                full = batch.full, users = batch.users.len(),
+                "Dynamic speed limits from the panel refused"
+            );
+        } else {
+            tracing::info!(
+                tag = self.tag(), reason, version = %batch.version, have_version = %have,
+                revision = batch.revision, full = batch.full, users = batch.users.len(),
+                "Dynamic speed limits from the panel not applied"
+            );
+        }
+        false
+    }
+
+    /// `Err((malformed, reason))`: `malformed` when the batch itself is broken,
+    /// as opposed to merely not being for this node's current policy.
+    fn try_apply_batch(
+        &self,
+        state: &mut DynamicState,
+        batch: &SpeedLimitBatch,
+        now: i64,
+    ) -> Result<(), (bool, &'static str)> {
+        let Some(cfg) = state.cfg.as_ref() else {
+            return Err((false, "this node has no dynamic speed policy"));
+        };
+        if cfg.version != batch.version {
+            return Err((false, "policy version differs"));
+        }
+        if !cfg.global {
+            return Err((false, "this node's policy is local, not the panel's"));
+        }
+        if !(cfg.enable || batch.full && batch.users.is_empty()) {
+            return Err((false, "the policy is disabled on this node"));
         }
         let legacy = cfg.version.is_empty();
         if legacy && (batch.full || batch.revision != 0) {
-            return false;
+            return Err((false, "versioned batch under an unversioned policy"));
         }
         if batch.full && state.watermark.is_some_and(|floor| batch.revision < floor) {
-            return false;
+            return Err((false, "snapshot is older than the one already applied"));
         }
         let mut seen = FxHashSet::default();
         for u in &batch.users {
             if u.id <= 0 || !seen.insert(u.id) {
-                return false;
+                return Err((true, "invalid or repeated user id"));
             }
             if legacy {
                 if u.revision != 0 || u.limit_time < 0 {
-                    return false;
+                    return Err((true, "invalid unversioned entry"));
                 }
             } else if u.revision == 0
                 || u.revision > batch.revision
                 || !((u.limit_bps == 0 && u.expires_at == 0)
                     || ((8..u64::MAX).contains(&u.limit_bps) && u.expires_at > 0))
             {
-                return false;
+                return Err((true, "invalid revision, rate or expiry"));
             }
         }
-        let period_end = current_period(&state.ranges, now).map_or(0, |(_, end)| end);
+        // Periods and absolute expiries are on the panel's clock. Convert each
+        // expiry to this machine's clock, which is what the buckets compare with.
+        let offset = self.clock_offset.load(Ordering::Relaxed);
+        let panel_now = now.saturating_add(offset);
+        let period_end = current_period(&state.ranges, panel_now).map(|(_, end)| end);
         if batch.full {
             // Replaying a snapshot at the same revision repairs a local fallback.
             // A later WS delta, including a revocation, must still win.
-            state.active.retain(|uid, _| {
+            state.active.retain(|uid, until| {
                 if seen.contains(uid)
                     || state
                         .revisions
@@ -590,10 +686,18 @@ impl NodeLimiter {
                     return true;
                 }
                 self.set_dynamic(*uid, 0, 0, now);
+                if *until <= now {
+                    tracing::debug!(tag = self.tag(), uid, "Dynamic speed limit expired");
+                } else {
+                    tracing::info!(
+                        tag = self.tag(), uid, reason = "no longer in the panel's list",
+                        remaining_secs = *until - now, "Dynamic speed limit lifted"
+                    );
+                }
                 false
             });
         }
-        for u in batch.users {
+        for u in &batch.users {
             let prev = state.revisions.get(&u.id).copied().unwrap_or(0);
             if batch.full {
                 if prev > batch.revision {
@@ -608,19 +712,53 @@ impl NodeLimiter {
             let (bps, until) = if legacy {
                 (
                     u.limit_speed.saturating_mul(1_000_000),
-                    now.saturating_add(u.limit_time),
+                    panel_now.saturating_add(u.limit_time),
                 )
             } else {
                 (u.limit_bps, u.expires_at)
             };
-            let until = until.min(period_end);
+            // Outside every period nothing is in force, whatever the offset.
+            let until = period_end.map_or(0, |end| until.min(end).saturating_sub(offset));
             state.traffic.users.remove(&u.id);
-            if bps == 0 || until <= now || state.exempt(u.id) {
-                state.active.remove(&u.id);
+            let exempt = state.exempt(u.id);
+            if bps == 0 || until <= now || exempt {
+                let reason = if bps == 0 {
+                    "revoked by the panel"
+                } else if exempt {
+                    "user is exempt"
+                } else if period_end.is_none() {
+                    "outside the limit periods"
+                } else {
+                    "already expired"
+                };
+                if state.active.remove(&u.id).is_some() {
+                    tracing::info!(tag = self.tag(), uid = u.id, reason, "Dynamic speed limit lifted");
+                } else if bps > 0 {
+                    // A limit that never took effect is the one worth finding in
+                    // a log. A skewed clock shows up here as "already expired".
+                    tracing::debug!(
+                        tag = self.tag(), uid = u.id, reason, clock_offset_secs = offset,
+                        "Dynamic speed limit from the panel ignored"
+                    );
+                }
                 self.set_dynamic(u.id, 0, 0, now);
             } else {
-                state.active.insert(u.id, until);
-                self.set_dynamic(u.id, bps, until, now);
+                let renewed = state.active.insert(u.id, until).is_some();
+                let changed = self.set_dynamic(u.id, bps, until, now);
+                // This node's share of the account's limit, so often a fraction.
+                let limit_mbps = bps as f64 / 1e6;
+                let expires_in_secs = until - now;
+                if !renewed {
+                    tracing::info!(
+                        tag = self.tag(), uid = u.id, limit_mbps, expires_in_secs,
+                        "Dynamic speed limit applied by the panel"
+                    );
+                } else if changed {
+                    tracing::debug!(
+                        tag = self.tag(), uid = u.id, limit_mbps, expires_in_secs,
+                        "Dynamic speed limit share updated by the panel"
+                    );
+                }
             }
         }
         if batch.full {
@@ -628,7 +766,7 @@ impl NodeLimiter {
             state.watermark = Some(batch.revision);
             state.needs_snapshot = false;
         }
-        true
+        Ok(())
     }
 
     pub fn update_ip_watch(&self, cfg: Option<&IPWatch>) {
@@ -871,14 +1009,15 @@ impl NodeLimiter {
         new_eff > 0 && (old_eff == 0 || new_eff < old_eff)
     }
 
-    fn set_dynamic(&self, uid: i64, bps: u64, until: i64, now: i64) {
+    /// Returns whether the user's dynamic limit changed.
+    fn set_dynamic(&self, uid: i64, bps: u64, until: i64, now: i64) -> bool {
         let mut policies = self.policies.write();
         if bps == 0 && !policies.contains_key(&uid) {
-            return;
+            return false;
         }
         let p = policies.entry(uid).or_default();
         if p.dynamic_bps == bps && p.dynamic_expire == until {
-            return;
+            return false;
         }
         p.dynamic_bps = bps;
         p.dynamic_expire = until;
@@ -889,6 +1028,7 @@ impl NodeLimiter {
         if let Some(holder) = self.buckets.read().get(&uid) {
             holder.set_plan(plan, now);
         }
+        true
     }
 
     /// Use fresh byte deltas and the interval measured at collection time,
@@ -905,19 +1045,24 @@ impl NodeLimiter {
         let Some(cfg) = state.cfg.as_ref() else {
             return;
         };
-        let Some((start, end)) = current_period(&state.ranges, now)
+        // The period is on the panel's clock; `start` stays there (it only names
+        // the period), everything compared with `now` is brought back to ours.
+        let offset = self.clock_offset.load(Ordering::Relaxed);
+        let Some((start, end)) = current_period(&state.ranges, now.saturating_add(offset))
             .filter(|_| cfg.enable && !(cfg.global && panel_healthy))
         else {
             state.traffic = DynTraffic::default();
             return;
         };
+        let (global, period_start, period_end) =
+            (cfg.global, start.saturating_sub(offset), end.saturating_sub(offset));
         let defaulted = |v, fallback| if v == 0 { fallback } else { v };
         let window_secs = defaulted(cfg.trigger_time, 60);
         let trigger_bps = defaulted(cfg.trigger_speed, 100).saturating_mul(1_000_000);
         let limit_mbps = defaulted(cfg.limit_speed, 30);
         let limit_bps = limit_mbps.saturating_mul(1_000_000);
         let duration = defaulted(cfg.limit_time, 600).min(i64::MAX as u64) as i64;
-        let until = now.saturating_add(duration).min(end);
+        let until = now.saturating_add(duration).min(period_end);
         let window_ms = window_secs.saturating_mul(1000);
         let elapsed_ms = elapsed.as_millis().min(u64::MAX as u128) as u64;
         if elapsed_ms == 0 {
@@ -934,7 +1079,7 @@ impl NodeLimiter {
         let end_ms = state.traffic.elapsed_ms.saturating_add(elapsed_ms);
         state.traffic.elapsed_ms = end_ms;
         let since = |at| (now.saturating_sub(at).max(0) as u64).saturating_mul(1000);
-        let available = elapsed_ms.min(since(start));
+        let available = elapsed_ms.min(since(period_start));
         for t in traffic {
             let bytes = t.upload.saturating_add(t.download);
             if bytes == 0 || t.uid <= 0 || state.exempt(t.uid) {
@@ -964,6 +1109,7 @@ impl NodeLimiter {
                 return true;
             }
             self.set_dynamic(*uid, 0, 0, now);
+            tracing::debug!(tag = self.tag(), uid, "Dynamic speed limit expired");
             false
         });
         // Match the panel's 25 ms tolerance at the initial sample boundary.
@@ -991,6 +1137,12 @@ impl NodeLimiter {
             state.needs_snapshot = true;
             state.active.insert(uid, until);
             self.set_dynamic(uid, limit_bps, until, now);
+            tracing::info!(
+                tag = self.tag(), uid, avg_mbps = avg_mbps as u64, window_secs, limit_mbps,
+                expires_in_secs = until - now,
+                reason = if global { "the panel is not reconciling limits" } else { "local policy" },
+                "Dynamic speed limit applied by this node"
+            );
             self.push_violation(ViolationItem {
                 uid,
                 kind: "speed".to_string(),
@@ -2469,6 +2621,88 @@ mod tests {
         assert_eq!(l.policies.read().get(&1).unwrap().dynamic_expire, until);
         assert!(l.apply_batch(&mut l.dynamic.lock(), grant(2), until));
         assert!(l.policies.read().is_empty());
+    }
+
+    #[test]
+    fn panel_expiries_and_periods_follow_the_panel_clock_on_a_skewed_node() {
+        // The panel's clock reads 20:30 UTC+8; this machine's is 20 minutes ahead.
+        let panel = 1_767_270_600;
+        let local = panel + 1200;
+        let l = NodeLimiter::new(&LimitConfig::default());
+        let mut cfg = DynamicSpeedLimit { periods: "20:00-21:00".into(), ..rule() };
+        cfg.snapshot = Some(batch(1, true, vec![]));
+        l.update_dynamic_config(Some(cfg));
+        let grant = |revision, full, expires_at| {
+            let user = SpeedLimitItem { expires_at, ..item(1, revision, 1_000_000) };
+            batch(revision, full, vec![user])
+        };
+        let expiry = |l: &NodeLimiter| l.policies.read().get(&1).map(|p| p.dynamic_expire);
+
+        // Uncorrected, a ten-minute limit is over before it arrives.
+        assert!(l.apply_batch(&mut l.dynamic.lock(), grant(2, false, panel + 600), local));
+        assert_eq!(expiry(&l), None);
+
+        // A changed offset voids the confirmed snapshot, so the next report
+        // fetches the list again and re-bases it. Setting it again changes nothing.
+        assert!(l.apply_batch(&mut l.dynamic.lock(), batch(3, true, vec![]), local));
+        assert!(l.speed_checkpoint().is_some());
+        assert_eq!(l.set_clock_offset(-1200), Some(0));
+        assert_eq!(l.set_clock_offset(-1200), None);
+        assert!(l.speed_checkpoint().is_none());
+        assert!(l.apply_batch(&mut l.dynamic.lock(), grant(4, true, panel + 600), local));
+        assert_eq!(l.speed_checkpoint(), Some(("v1".into(), 4, 1)));
+        // Ten minutes on the panel's clock are ten minutes on ours.
+        assert_eq!(expiry(&l), Some(local + 600));
+        // 21:00 on the panel, where the period ends, is 21:20 here.
+        assert!(l.apply_batch(&mut l.dynamic.lock(), grant(5, false, panel + 7200), local));
+        assert_eq!(expiry(&l), Some(local + 1800));
+        assert!(l.apply_batch(&mut l.dynamic.lock(), grant(6, false, panel + 7200), local + 1800));
+        assert_eq!(expiry(&l), None);
+        // Out of hours stays out of hours however far the clocks are apart.
+        l.set_clock_offset(-(local + 7200) * 2);
+        assert!(l.apply_batch(&mut l.dynamic.lock(), grant(7, false, i64::MAX), local + 7200));
+        assert_eq!(expiry(&l), None);
+
+        // A clock running behind would otherwise keep the limit 20 minutes too
+        // long, and be out of hours while the panel's period is still open.
+        let l = NodeLimiter::new(&LimitConfig::default());
+        l.update_dynamic_config(Some(DynamicSpeedLimit { periods: "20:00-21:00".into(), ..rule() }));
+        let (panel, local) = (panel + 1500, panel + 1500 - 7200); // 20:55 there, 18:55 here
+        assert!(l.apply_batch(&mut l.dynamic.lock(), grant(1, false, panel + 600), local));
+        assert_eq!(expiry(&l), None);
+        l.set_clock_offset(7200);
+        assert!(l.apply_batch(&mut l.dynamic.lock(), grant(2, false, panel + 600), local));
+        assert_eq!(expiry(&l), Some(local + 300));
+
+        // An unversioned panel sends lifetimes, which no clock can skew.
+        let l = NodeLimiter::new(&LimitConfig::default());
+        l.update_dynamic_config(Some(DynamicSpeedLimit { version: String::new(), ..rule() }));
+        l.set_clock_offset(-1200);
+        let relative = SpeedLimitItem { id: 1, limit_speed: 2, limit_time: 90, ..Default::default() };
+        let legacy = SpeedLimitBatch { users: vec![relative], ..Default::default() };
+        assert!(l.apply_batch(&mut l.dynamic.lock(), legacy, local));
+        assert_eq!(expiry(&l), Some(local + 90));
+    }
+
+    #[test]
+    fn local_detection_survives_any_clock_offset_with_an_all_day_period() {
+        for offset in [-86_400 * 400, -1200, 1200, 86_400 * 400] {
+            let l = NodeLimiter::new(&LimitConfig::default());
+            l.update_dynamic_config(Some(DynamicSpeedLimit {
+                enable: true,
+                trigger_time: 1,
+                trigger_speed: 1,
+                limit_speed: 5,
+                limit_time: 60,
+                ..Default::default()
+            }));
+            l.set_clock_offset(offset);
+            let heavy = [UserTraffic { uid: 3, upload: 10_000_000, download: 0 }];
+            l.record_local_traffic_sample(&heavy, false, Duration::from_secs(1), Duration::from_secs(5));
+            let p = l.policies.read().get(&3).cloned().expect("limited");
+            // The lifetime is measured on this machine's own clock.
+            assert!((58..=60).contains(&(p.dynamic_expire - now_unix())), "offset {offset}");
+        }
     }
 
     #[test]

@@ -1,9 +1,9 @@
 use std::collections::HashMap;
 use std::net::IpAddr;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{anyhow, bail, Context, Result};
-use reqwest::header::{HeaderMap, HeaderValue, IF_NONE_MATCH, USER_AGENT};
+use reqwest::header::{HeaderMap, HeaderValue, AGE, DATE, IF_NONE_MATCH, USER_AGENT};
 use reqwest::{Client as HttpClient, StatusCode};
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
@@ -150,6 +150,74 @@ pub enum UserListUpdate {
     },
 }
 
+/// A response slower than this says too little about when its `Date` was stamped.
+const CLOCK_MAX_ROUND_TRIP: Duration = Duration::from_secs(2);
+/// `Date` has one-second resolution and the round trip adds up to another:
+/// below this the two clocks count as in step and nothing is corrected.
+const CLOCK_DEADBAND_SECS: i64 = 5;
+/// A new estimate replaces the current one only when it differs by at least
+/// this much, and a second sample agrees with it to within the same margin.
+const CLOCK_STEP_SECS: i64 = 2;
+
+/// Panel clock minus this machine's clock, estimated from response `Date`
+/// headers. The panel hands out dynamic speed limits with absolute expiry
+/// times, so a node whose clock runs ahead would drop them early or outright.
+///
+/// The header is stamped by whatever answers the node (the panel's web server,
+/// or a CDN in front of it), which is assumed to keep the same time as the
+/// panel application itself.
+#[derive(Default)]
+struct ClockSync {
+    adopted: i64,
+    candidate: Option<i64>,
+}
+
+impl ClockSync {
+    fn observe(&mut self, sample: i64) -> i64 {
+        let target = if sample.abs() < CLOCK_DEADBAND_SECS { 0 } else { sample };
+        if (target - self.adopted).abs() < CLOCK_STEP_SECS {
+            self.candidate = None;
+        } else if self.candidate.is_some_and(|c| (c - target).abs() < CLOCK_STEP_SECS) {
+            // One odd header (a proxy's stale copy, a stalled request) must not
+            // move every limit on the node: wait for a second matching sample.
+            self.adopted = target;
+            self.candidate = None;
+        } else {
+            self.candidate = Some(target);
+        }
+        self.adopted
+    }
+}
+
+/// When a request left, on both clocks: the wall clock to compare with `Date`,
+/// the monotonic one to time the round trip.
+struct ClockProbe {
+    wall: SystemTime,
+    sent: Instant,
+}
+
+impl ClockProbe {
+    fn start() -> Self {
+        Self { wall: SystemTime::now(), sent: Instant::now() }
+    }
+
+    /// Panel clock minus local clock in whole seconds, when this response can tell.
+    fn offset(&self, headers: &HeaderMap) -> Option<i64> {
+        let round_trip = self.sent.elapsed();
+        // `Age` marks a response replayed from a cache: its `Date` is that old.
+        if round_trip > CLOCK_MAX_ROUND_TRIP || headers.contains_key(AGE) {
+            return None;
+        }
+        let date = httpdate::parse_http_date(headers.get(DATE)?.to_str().ok()?).ok()?;
+        let unix = |t: SystemTime| t.duration_since(SystemTime::UNIX_EPOCH).ok().map(|d| d.as_secs_f64());
+        // `Date` is truncated to the second (hence the half), and was stamped
+        // somewhere between sending the request and reading the answer.
+        let panel = unix(date)? + 0.5;
+        let local = unix(self.wall)? + round_trip.as_secs_f64() / 2.0;
+        Some((panel - local).round() as i64)
+    }
+}
+
 /// Per-node HTTP client for Xboard-pro (supports both standalone V1 and machine-mode V2).
 pub struct PanelClient {
     http: HttpClient,
@@ -165,6 +233,7 @@ pub struct PanelClient {
     user_ver: String,
     last_full_fetch: Option<Instant>,
     user_list_at: Option<Instant>,
+    clock: parking_lot::Mutex<ClockSync>,
 }
 
 pub(crate) fn build_http_client(send_ip: &str, timeout_secs: u64) -> Result<HttpClient> {
@@ -202,7 +271,20 @@ impl PanelClient {
             user_ver: String::new(),
             last_full_fetch: None,
             user_list_at: None,
+            clock: parking_lot::Mutex::new(ClockSync::default()),
         })
+    }
+
+    /// Seconds to add to this machine's clock to get the panel's; 0 while the
+    /// two agree to within a few seconds or nothing has been measured yet.
+    pub fn clock_offset(&self) -> i64 {
+        self.clock.lock().adopted
+    }
+
+    fn observe_clock(&self, probe: &ClockProbe, headers: &HeaderMap) {
+        if let Some(sample) = probe.offset(headers) {
+            self.clock.lock().observe(sample);
+        }
     }
 
     fn api_path(&self, v1_path: &str) -> String {
@@ -260,7 +342,9 @@ impl PanelClient {
         if !self.node_etag.is_empty() {
             req = req.header(IF_NONE_MATCH, &self.node_etag);
         }
+        let probe = ClockProbe::start();
         let resp = req.send().await.map_err(reqwest::Error::without_url).with_context(|| format!("GET {url}"))?;
+        self.observe_clock(&probe, resp.headers());
         if resp.status() == StatusCode::NOT_MODIFIED {
             return Ok(None);
         }
@@ -338,8 +422,10 @@ impl PanelClient {
             req = req.header(IF_NONE_MATCH, &self.user_etag);
         }
 
-        let sent_at = Instant::now();
+        let probe = ClockProbe::start();
+        let sent_at = probe.sent;
         let resp = req.send().await.map_err(reqwest::Error::without_url).with_context(|| format!("GET {url}"))?;
+        self.observe_clock(&probe, resp.headers());
         if resp.status() == StatusCode::NOT_MODIFIED {
             return Ok(None);
         }
@@ -461,6 +547,7 @@ impl PanelClient {
             speed,
         };
         let url = format!("{}/api/v2/server/report", self.api_host);
+        let probe = ClockProbe::start();
         let resp = self
             .http
             .post(&url)
@@ -470,6 +557,8 @@ impl PanelClient {
             .await
             .map_err(reqwest::Error::without_url)
             .with_context(|| format!("POST {url}"))?;
+        // The one call every node makes each push interval, WebSocket or not.
+        self.observe_clock(&probe, resp.headers());
         let status = resp.status();
         if matches!(
             status,
@@ -979,6 +1068,15 @@ mod tests {
         status: Option<u16>,
         response: &'static str,
     ) -> (u16, tokio::sync::oneshot::Receiver<String>) {
+        serve_with_headers(status, String::new(), response).await
+    }
+
+    /// `headers`: extra response header lines, each ending in `\r\n`.
+    async fn serve_with_headers(
+        status: Option<u16>,
+        headers: String,
+        response: &'static str,
+    ) -> (u16, tokio::sync::oneshot::Receiver<String>) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -1008,7 +1106,7 @@ mod tests {
             match status {
                 Some(code) => {
                     let resp = format!(
-                        "HTTP/1.1 {code} X\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{response}",
+                        "HTTP/1.1 {code} X\r\n{headers}content-length: {}\r\nconnection: close\r\n\r\n{response}",
                         response.len()
                     );
                     let _ = sock.write_all(resp.as_bytes()).await;
@@ -1017,6 +1115,56 @@ mod tests {
             }
         });
         (port, rx)
+    }
+
+    #[test]
+    fn clock_offset_ignores_jitter_and_needs_a_second_matching_sample() {
+        let mut clock = ClockSync::default();
+        // Second-resolution headers and network delay on a synced machine.
+        for sample in [0, 2, -3, 4, -4] {
+            assert_eq!(clock.observe(sample), 0);
+        }
+        // One wild header changes nothing, and neither do two that disagree.
+        assert_eq!(clock.observe(900), 0);
+        assert_eq!(clock.observe(0), 0);
+        assert_eq!(clock.observe(900), 0);
+        assert_eq!(clock.observe(-900), 0);
+        assert_eq!(clock.observe(-901), -901);
+        // Reading the same skew a second apart keeps the adopted value...
+        assert_eq!(clock.observe(-900), -901);
+        // ...a clock that keeps drifting is followed...
+        assert_eq!(clock.observe(-905), -901);
+        assert_eq!(clock.observe(-906), -906);
+        // ...and one that was fixed goes back to no correction at all.
+        assert_eq!(clock.observe(1), -906);
+        assert_eq!(clock.observe(-1), 0);
+    }
+
+    #[tokio::test]
+    async fn report_date_header_measures_the_panel_clock_but_not_from_a_cached_reply() {
+        let date = |ahead: bool, secs: u64| {
+            let d = Duration::from_secs(secs);
+            let now = SystemTime::now();
+            format!("date: {}\r\n", httpdate::fmt_http_date(if ahead { now + d } else { now - d }))
+        };
+        let mut client = test_client(0);
+        let mut report = async |headers: String| {
+            let (port, _body) = serve_with_headers(Some(200), headers, "").await;
+            client.api_host = format!("http://127.0.0.1:{port}");
+            client.report_v2(&[], &HashMap::new(), &HashMap::new()).await.unwrap();
+            client.clock_offset()
+        };
+        assert_eq!(report(date(true, 600)).await, 0, "one sample is not enough");
+        let offset = report(date(true, 600)).await;
+        assert!((598..=602).contains(&offset), "panel is 600 s ahead, measured {offset}");
+        // A proxy replaying an hour-old response says nothing about the clock.
+        for _ in 0..2 {
+            assert_eq!(report(date(false, 3600) + "age: 3600\r\n").await, offset);
+        }
+        // No `Date` at all: keep what we know.
+        assert_eq!(report(String::new()).await, offset);
+        assert_eq!(report(date(true, 0)).await, offset);
+        assert_eq!(report(date(true, 0)).await, 0);
     }
 
     #[tokio::test]

@@ -7,7 +7,7 @@ use anyhow::{Context, Result};
 use tokio::sync::mpsc;
 use r2bx_common::cancel::Cancel;
 use tokio::task::JoinHandle;
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 
 use r2bx_common::config::NodeConfig;
 use r2bx_common::limiter::{NodeLimiter, WsDeviceUpdate};
@@ -63,6 +63,10 @@ impl NodeController {
         };
 
         let limiter = NodeLimiter::new(&cfg.options.limit_config);
+        limiter.set_label(&tag);
+        // The two fetches above already timed the panel's clock: know the offset
+        // before the config's speed snapshot, with its absolute expiries, goes in.
+        sync_clock(&tag, &client, &limiter);
         apply_node_policies(&limiter, &info, None, &cfg);
 
         if let Ok(alive) = client.get_user_alive().await {
@@ -225,6 +229,7 @@ async fn run_node_loop(
     let min_report_bytes = (cfg.options.min_report_traffic.max(0) as u64) * 1024;
 
     loop {
+        sync_clock(&tag, &client, &limiter);
         report.observe_policy(&tag, &engine, limiter.dynamic_version());
         device_sync.request_if_due(ws_handle(), cfg.api.node_id);
         tokio::select! {
@@ -609,9 +614,14 @@ async fn handle_ws_event(
             }
         }
         "speed.limit" => {
-            if !serde_json::from_value::<WSSpeedLimitData>(evt.data)
-                .is_ok_and(|d| limiter.apply_speed_batch(d))
-            {
+            let applied = match serde_json::from_value::<WSSpeedLimitData>(evt.data) {
+                Ok(d) => limiter.apply_speed_batch(d),
+                Err(e) => {
+                    warn!(tag, "Unreadable speed.limit push from the panel: {e}");
+                    false
+                }
+            };
+            if !applied {
                 // Includes a push arriving before its matching policy version.
                 client.reset_node_cache();
             }
@@ -734,6 +744,9 @@ struct ReportState {
     speed_enabled: bool,
     speed_version: String,
     refresh_config: bool,
+    /// Whether the last regular report reconciled speed limits with the panel;
+    /// only changes are logged.
+    speed_healthy: Option<bool>,
     sample_since: Instant,
     /// Traffic handed back after a report that never reached the panel, per uid,
     /// so the next cycle can tell it apart from fresh traffic.
@@ -753,6 +766,7 @@ impl Default for ReportState {
             speed_enabled: false,
             speed_version: String::new(),
             refresh_config: false,
+            speed_healthy: None,
             sample_since: Instant::now(),
             restored: HashMap::new(),
             devices_on_panel: false,
@@ -991,8 +1005,27 @@ async fn report_cycle(
         }
     }
 
+    // This reply was timed too: apply its snapshot with the offset it measured.
+    sync_clock(tag, client, limiter);
     let ws_connected = ws.is_some_and(|w| w.is_connected());
+    let refreshing = state.refresh_config;
     let healthy = state.apply_speed_response(limiter, snapshot, ws_connected);
+    if state.refresh_config && !refreshing {
+        info!(tag, "The panel's speed limit reply does not fit this node's policy, fetching the node config again");
+    }
+    // Not on the final flush, where an idle node sends nothing at all.
+    if heartbeat && state.speed_enabled && !state.speed_version.is_empty() {
+        match (state.speed_healthy.replace(healthy), healthy) {
+            (Some(true) | None, false) => warn!(
+                tag,
+                "The panel did not reconcile dynamic speed limits; this node detects them by itself until it does"
+            ),
+            (Some(false), true) => info!(tag, "The panel reconciles dynamic speed limits again"),
+            _ => {}
+        }
+    } else if heartbeat {
+        state.speed_healthy = None;
+    }
     if state.speed_enabled {
         // Only after accounting (including any restore) can we reuse the buffer.
         // A retry must never feed the same bytes into the local detector twice.
@@ -1170,6 +1203,31 @@ fn apply_user_list_update(
                 client.reset_user_ver();
             }
         }
+    }
+}
+
+/// A clock change worth a warning of its own once a skew has been reported.
+const CLOCK_WARN_STEP_SECS: i64 = 30;
+
+/// Hand the limiter the panel-versus-node clock offset the client measured, and
+/// say so when it changes: an unsynchronised clock is the operator's to fix.
+fn sync_clock(tag: &str, client: &PanelClient, limiter: &NodeLimiter) {
+    let offset = client.clock_offset();
+    let Some(prev) = limiter.set_clock_offset(offset) else {
+        return;
+    };
+    if offset == 0 {
+        info!(tag, "This machine's clock agrees with the panel's again");
+    } else if prev == 0 || (offset - prev).abs() >= CLOCK_WARN_STEP_SECS {
+        warn!(
+            tag,
+            "This machine's clock is {} s {} the panel's. Dynamic speed limit times are corrected for it; \
+             turn on time synchronisation (chrony / systemd-timesyncd) on this machine",
+            offset.abs(),
+            if offset < 0 { "ahead of" } else { "behind" },
+        );
+    } else {
+        debug!(tag, offset_secs = offset, "Clock offset to the panel updated");
     }
 }
 
@@ -1400,6 +1458,83 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(8), async {
             tokio::join!(mock_panel, send);
         }).await.unwrap();
+        engine.close_all().await;
+    }
+
+    #[tokio::test]
+    async fn a_fast_clock_is_measured_from_report_replies_before_their_snapshot_is_applied() {
+        use r2bx_common::limiter::LimitCheck;
+        use std::time::{SystemTime, UNIX_EPOCH};
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (mut cfg, info, limiter) = speed_node();
+        cfg.api.api_host = format!("http://{}", listener.local_addr().unwrap());
+        let client = PanelClient::new(&cfg.api, 0).unwrap();
+        let engine = Engine::new();
+        engine.add_node("test".into(), &info, &cfg.options, limiter.clone()).await.unwrap();
+        let mut state = ReportState::default();
+        state.observe_policy("test", &engine, limiter.dynamic_version());
+        let LimitCheck::Allowed { bucket: Some(holder), guard: _guard, .. } =
+            limiter.check_and_register(7, "192.0.2.7".parse().unwrap(), false)
+        else { panic!("connection should be registered") };
+
+        // This machine's clock runs 20 minutes ahead of the panel's. The panel
+        // gives user 7 ten minutes, which by our clock ended ten minutes ago.
+        const AHEAD: Duration = Duration::from_secs(1200);
+        let mock_panel = async {
+            let mut acked = Vec::new();
+            for _ in 0..3 {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut io = BufReader::new(socket);
+                let (mut line, mut len) = (String::new(), 0);
+                loop {
+                    line.clear();
+                    assert!(io.read_line(&mut line).await.unwrap() > 0);
+                    if line == "\r\n" { break; }
+                    if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        len = value.trim().parse::<usize>().unwrap();
+                    }
+                }
+                let mut body = vec![0; len];
+                io.read_exact(&mut body).await.unwrap();
+                let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                acked.push(payload["speed_ack"]["active"].clone());
+                let panel_now = SystemTime::now() - AHEAD;
+                let expires_at = panel_now.duration_since(UNIX_EPOCH).unwrap().as_secs() + 600;
+                let response = json!({"data":true,"speed_limit":{
+                    "version":"v","revision":2,"full":true,
+                    "users":[{"id":7,"limit_bps":1_000_000,"expires_at":expires_at,"revision":2}]
+                }}).to_string();
+                let reply = format!(
+                    "HTTP/1.1 200 X\r\nDate: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",
+                    httpdate::fmt_http_date(panel_now), response.len()
+                );
+                io.write_all(reply.as_bytes()).await.unwrap();
+            }
+            acked
+        };
+        let send = async {
+            let mut cycle = async || report_cycle(
+                "test", &client, &engine, &limiter, None, 0, &mut state,
+                tokio::time::Instant::now() + Duration::from_secs(2), true,
+            ).await;
+            // One reply is not yet proof of a skewed clock: the limit looks expired.
+            cycle().await;
+            assert_eq!(limiter.speed_checkpoint(), Some(("v".into(), 2, 0)));
+            assert!(holder.active().is_none());
+            // The second reply confirms the offset, and its own snapshot is the
+            // first to be read with it.
+            cycle().await;
+            assert_eq!(limiter.speed_checkpoint(), Some(("v".into(), 2, 1)));
+            let left = holder.active().expect("limited").expire_at() - r2bx_common::ratelimit::now_unix();
+            assert!((596..=602).contains(&left), "ten minutes on our clock, got {left} s");
+            cycle().await;
+        };
+        let (acked, ()) = tokio::time::timeout(Duration::from_secs(8), async {
+            tokio::join!(mock_panel, send)
+        }).await.unwrap();
+        // The node tells the panel what it enforces, so the panel can show it.
+        assert_eq!(acked, [json!(0), json!(0), json!(1)]);
         engine.close_all().await;
     }
 
