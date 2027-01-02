@@ -39,7 +39,8 @@ pub struct LogQuery {
     pub end_ms: Option<i64>,
     pub site: Option<String>,
     pub node_id: Option<u32>,
-    pub uid: Option<u32>,
+    /// Single UID (`"42"`) or comma-separated list (`"42,1000000010"`) so panel queries can cover a user and their dedicated IP seats in one scan.
+    pub uid: Option<String>,
     pub client_ip: Option<String>,
     pub net: Option<String>,
     pub host: Option<String>,
@@ -521,9 +522,38 @@ impl ClickHouseClient {
             conds.push("t.node_id = {node_id:UInt32}".into());
             params.push(("node_id".into(), node_id.to_string()));
         }
-        if let Some(uid) = q.uid {
-            conds.push("t.uid = {uid:UInt32}".into());
-            params.push(("uid".into(), uid.to_string()));
+        if let Some(raw_uid) = q.uid.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let mut uids = Vec::new();
+            for part in raw_uid.split(',') {
+                let s = part.trim();
+                if s.is_empty() {
+                    continue;
+                }
+                let parsed: u32 = s
+                    .parse()
+                    .map_err(|_| anyhow::anyhow!("invalid uid filter: {s:?}"))?;
+                if !uids.contains(&parsed) {
+                    uids.push(parsed);
+                }
+                if uids.len() > 256 {
+                    bail!("too many uids in filter (max 256)");
+                }
+            }
+            if uids.is_empty() {
+                bail!("invalid uid filter: {raw_uid:?}");
+            }
+            if uids.len() == 1 {
+                conds.push("t.uid = {uid:UInt32}".into());
+                params.push(("uid".into(), uids[0].to_string()));
+            } else if uids.len() > 1 {
+                let mut holders = Vec::with_capacity(uids.len());
+                for (i, u) in uids.iter().enumerate() {
+                    let key = format!("uid_{i}");
+                    holders.push(format!("{{{key}:UInt32}}"));
+                    params.push((key, u.to_string()));
+                }
+                conds.push(format!("t.uid IN ({})", holders.join(",")));
+            }
         }
         if let Some(net) = q.net.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             let norm = net.to_ascii_lowercase();
@@ -1220,5 +1250,38 @@ mod tests {
         assert_eq!(js["recent_from_cache"], true);
         assert_eq!(js["recent_anomalies"].as_array().unwrap().len(), 1);
         assert_eq!(js["recent_anomalies"][0]["rule"], "probe_watch");
+    }
+
+    #[test]
+    fn build_log_filters_supports_single_and_multi_uid() {
+        let single = LogQuery {
+            uid: Some("42".into()),
+            ..Default::default()
+        };
+        let (sql, params) = ClickHouseClient::build_log_filters(&single).unwrap();
+        assert!(sql.contains("t.uid = {uid:UInt32}"));
+        assert!(params.contains(&("uid".into(), "42".into())));
+
+        let multi = LogQuery {
+            uid: Some("42, 1000000005, 42, 1000000009".into()),
+            ..Default::default()
+        };
+        let (sql, params) = ClickHouseClient::build_log_filters(&multi).unwrap();
+        assert!(sql.contains("t.uid IN ({uid_0:UInt32},{uid_1:UInt32},{uid_2:UInt32})"));
+        assert!(params.contains(&("uid_0".into(), "42".into())));
+        assert!(params.contains(&("uid_1".into(), "1000000005".into())));
+        assert!(params.contains(&("uid_2".into(), "1000000009".into())));
+
+        let invalid = LogQuery {
+            uid: Some("42,abc".into()),
+            ..Default::default()
+        };
+        assert!(ClickHouseClient::build_log_filters(&invalid).is_err());
+
+        let commas_only = LogQuery {
+            uid: Some(",,,".into()),
+            ..Default::default()
+        };
+        assert!(ClickHouseClient::build_log_filters(&commas_only).is_err());
     }
 }
